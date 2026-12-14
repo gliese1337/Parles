@@ -1,0 +1,156 @@
+//! Compiled programs: quotations made of register-machine instructions, and
+//! their text form.
+//!
+//! ```text
+//! 2                    index of the entry quotation
+//! q 3 1 0              a quotation: registers, captured variables, links to skip
+//! r0 = pop             instructions: destination = operation arguments
+//! s = add r0 #1
+//! ```
+//!
+//! A destination is `s` (push on the stack), `rN` (a register of the frame),
+//! `vN` (a captured variable of the frame's own environment) or `n` (none).
+//! An argument is `#N` (an integer), `"...` (a string, base64), `rN` (a
+//! register) or `[D]N` (variable N of the environment D links up the chain).
+
+use crate::ast::Lit;
+use crate::base64;
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dest {
+    Stack,
+    Reg(usize),
+    Var(usize),
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Arg {
+    Unused,
+    Const(Lit),
+    Reg(usize),
+    /// (links up the environment chain, index in that environment)
+    Display(usize, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Mov,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Lt,
+    Gt,
+    Eq,
+    Not,
+    Dmod,
+    Jz,
+    Jmp,
+    Clos,
+    Print,
+    Call,
+    Pop,
+}
+
+const OPS: [(Op, &str); 17] = [
+    (Op::Mov, "mov"),
+    (Op::Add, "add"),
+    (Op::Sub, "sub"),
+    (Op::Mul, "mul"),
+    (Op::Div, "div"),
+    (Op::Mod, "mod"),
+    (Op::Lt, "lt"),
+    (Op::Gt, "gt"),
+    (Op::Eq, "eq"),
+    (Op::Not, "not"),
+    (Op::Dmod, "dmod"),
+    (Op::Jz, "jz"),
+    (Op::Jmp, "jmp"),
+    (Op::Clos, "clos"),
+    (Op::Print, "print"),
+    (Op::Call, "call"),
+    (Op::Pop, "pop"),
+];
+
+impl Op {
+    pub fn name(self) -> &'static str {
+        OPS.iter().find(|(op, _)| *op == self).map(|(_, name)| *name).unwrap()
+    }
+
+    pub fn from_name(name: &str) -> Option<Op> {
+        OPS.iter().find(|(_, n)| *n == name).map(|(op, _)| *op)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instr {
+    pub dest: Dest,
+    pub op: Op,
+    pub arg1: Arg,
+    pub arg2: Arg,
+}
+
+impl Instr {
+    pub fn new(dest: Dest, op: Op, arg1: Arg, arg2: Arg) -> Instr {
+        Instr { dest, op, arg1, arg2 }
+    }
+}
+
+impl fmt::Display for Arg {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Arg::Unused => Ok(()),
+            Arg::Const(Lit::Str(s)) => write!(f, "\"{}", base64::encode(s.as_bytes())),
+            Arg::Const(Lit::Num(n)) => write!(f, "#{}", n),
+            Arg::Reg(n) => write!(f, "r{}", n),
+            Arg::Display(depth, index) => write!(f, "[{}]{}", depth, index),
+        }
+    }
+}
+
+impl fmt::Display for Instr {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.dest {
+            Dest::Stack => write!(f, "s")?,
+            Dest::Reg(n) => write!(f, "r{}", n)?,
+            Dest::Var(n) => write!(f, "v{}", n)?,
+            Dest::None => write!(f, "n")?,
+        }
+        write!(f, " = {}", self.op.name())?;
+        for arg in [&self.arg1, &self.arg2] {
+            if *arg != Arg::Unused {
+                write!(f, " {}", arg)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A function body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quotation {
+    /// The number the code generator gave it; 0 is the main program.  Not
+    /// part of the serialized form.
+    pub id: usize,
+    /// size of the register file
+    pub rsize: usize,
+    /// number of captured variables: the size of the environment that each
+    /// call creates, or 0 if a call creates none
+    pub vsize: usize,
+    pub instrs: Vec<Instr>,
+    /// how many links up from the environment of the frame that makes a
+    /// closure of this quotation the closure's own environment is
+    pub dskip: usize,
+}
+
+impl Quotation {
+    pub fn serialize(&self) -> String {
+        let mut out = format!("q {} {} {}\n", self.rsize, self.vsize, self.dskip);
+        let lines: Vec<String> = self.instrs.iter().map(|i| i.to_string()).collect();
+        out.push_str(&lines.join("\n"));
+        out
+    }
+}

@@ -1,0 +1,233 @@
+//! Type checker tests: each program's inferred type (or the fact that it is
+//! rejected) and, for accepted programs, what the VM leaves on the stack.
+
+use parles::typechecker::show;
+use parles::vm::{format_stack, load, run};
+use parles::{compile, serialize, Error};
+
+/// What a program should do.
+enum Want {
+    /// It does not type check.
+    Reject,
+    /// It has this type.
+    Type(&'static str),
+    /// It has this type and leaves this stack (top first, as the VM prints
+    /// it).
+    Run(&'static str, &'static str),
+}
+use Want::{Reject, Run, Type};
+
+const AP: &str = r"\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; ";
+const BOTH: &str = r#"\both [f : (forall A 'x . A 'x -> A 'x 'x) -> f 1 f "s"]; "#;
+
+fn ap(rest: &str) -> String {
+    format!("{}{}", AP, rest)
+}
+
+fn both(rest: &str) -> String {
+    format!("{}{}", BOTH, rest)
+}
+
+fn s(src: &str) -> String {
+    src.to_string()
+}
+
+#[rustfmt::skip]
+fn cases() -> Vec<(String, Want)> {
+    vec![
+        // ---- words bound to quotes behave like built-ins
+        (s(r"\inc [+ 1]; + inc 5 inc inc 6"), Run("(R -> R num)", "[14]")),
+        (s(r#"\sw [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
+        (s(r#"print swap 1 "x"; + 1 swap "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
+        (s(r"\average [x y -> / + x y 2]; average 6 10"), Run("(R -> R num)", "[8]")),
+        (s(r#"\average [x y -> / + x y 2]; average "a" 10"#), Reject),
+        (s(r"\myif [if]; + myif < 1 2 [+ 1] [+ 2] 5 myif > 1 2 [1] [2]"), Run("(R -> R num)", "[8]")),
+        (s(r#"\myif [if]; myif < 1 2 [1] ["x"]"#), Reject),
+        (s(r#"\dup2 [x -> x x]; + dup2 4; dup2 "s""#), Run("(R -> R str str num)", "['s', 's', 8]")),
+        (s(r"\inc [+ 1]; \add2 [inc inc]; add2 5"), Run("(R -> R num)", "[7]")),
+        (s(r"\drop [1]; drop"), Run("(R -> R num)", "[1]")),
+
+        // ---- signatures on bound words are checked, not just unified
+        (s(r"\swap : (A any any -> A any any) [a : any b : any -> b a]; / swap 3 6"), Run("(R -> R num)", "[2]")),
+        (s(r#"\sw : (A 'x 'y -> A 'y 'x) [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
+        (s(r"\sw : (A 'x 'y -> A 'x 'y) [a b -> b a]; sw 1 2"), Reject),
+        (s(r"\myif : (A bool (A -> B) (A -> B) -> B) [if]; myif < 1 2 [1] [2]"), Run("(R -> R num)", "[1]")),
+        (s(r"\f : (A num -> A num) [print]; f 1"), Reject),
+        (s(r"\f : (A -> B) [x y -> / + x y 2]; f 6 10"), Reject),
+        (s(r"\id : (A 'x -> A 'x) [x -> + x 0]; id 1"), Reject),
+
+        // ---- arguments are monomorphic unless annotated with forall
+        (s(r"\twice [f : (A -> A) -> f f]; twice [+ 1] 5"), Run("(R -> R num)", "[7]")),
+        (s(r"\twice [f -> call f call f]; twice [+ 1] 5"), Run("(R -> R num)", "[7]")),
+        (s(r"\ap [f : (A num -> A num) -> f 1 f 2 3]; ap [+ 1]"), Reject),
+        (s(r#"{x -> + x 1} "s""#), Reject),
+        (s(r#"{x : num -> x} "s""#), Reject),
+
+        // ---- higher-rank arguments
+        (ap("ap [+ 1]"), Run("(R -> R num num num)", "[2, 3, 3]")),
+        (ap(r"\inc [+ 1]; ap [inc]"), Run("(R -> R num num num)", "[2, 3, 3]")),
+        (ap("{x -> ap [+ x]} 10"), Run("(R -> R num num num)", "[11, 12, 3]")),
+        (ap("{g : (forall B . B num -> B num) -> ap [g]} [+ 1]"), Run("(R -> R num num num)", "[2, 3, 3]")),
+        (ap("ap [print]"), Reject),
+        (ap("ap [+]"), Reject),
+        (ap("[g : (B num -> B num) -> ap [g]]"), Reject),
+        (ap("ap swap 5 [+ 1]"), Reject),
+        (both("both [dup]"), Run("(R -> R num num str str)", "[1, 1, 's', 's']")),
+        (both("both [x -> x x]"), Run("(R -> R num num str str)", "[1, 1, 's', 's']")),
+        (both("both [x -> x 1]"), Reject),
+        (s(r#"\poly [f : (forall A 'x . A 'x -> A 'x) -> f 1 f "s"]; [y -> poly [z -> y]]"#), Reject),
+        (both("[both]"), Type("(R -> R (forall S . S (forall T 'a . T 'a -> T 'a 'a) -> S num num str str))")),
+        (s("[ap : (forall R . R (forall A . A num -> A num) -> R num) -> ap [+ 1] ap [* 2]]"),
+         Type("(R -> R (forall S . S (forall T . T (forall U . U num -> U num) -> T num) -> S num num))")),
+
+        // ---- inferred quote types
+        (s("[x y -> / + x y 2]"), Type("(R -> R (forall S . S num num -> S num))")),
+        (s("[x -> x x]"), Type("(R -> R (forall S 'a . S 'a -> S 'a 'a))")),
+        (s("[if]"), Type("(R -> R (forall S T . S bool (S -> T) (S -> T) -> T))")),
+        (s("[f -> call f call f]"), Type("(R -> R (forall S . S (S -> S) -> S))")),
+        (s("call if < 1 2 [[+ 1]] [[+ 2]] 5"), Run("(R -> R num)", "[6]")),
+
+        // ---- built-ins and parsing
+        (s("dup 1"), Run("(R -> R num num)", "[1, 1]")),
+        (s("% 7 3 9"), Run("(R -> R num num)", "[1, 9]")),
+        (s(r"\x 5 6"), Run("(R -> R num)", "[6]")),
+        (s("; 1"), Run("(R -> R num)", "[1]")),
+        (s("(+ 2)"), Reject),
+        (s("((1 |+ 2) |* (3 |+ 4))"), Run("(R -> R num)", "[21]")),
+
+        // ---- recursion: a word bound to a quote is in scope inside the quote
+        (s(r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Run("(R -> R num)", "[120]")),
+        (s(r"\fib [n -> if < n 2 [n] [+ fib - n 1 fib - n 2]]; fib 15"), Run("(R -> R num)", "[610]")),
+        (s(r"\loop [n acc -> if = n 0 [acc] [loop - n 1 + acc n]]; loop 100000 0"), Run("(R -> R num)", "[5000050000]")),
+        (s(r"\gcd [a b -> if = b 0 [a] [gcd b % a b]]; gcd 48 18"), Run("(R -> R num)", "[6]")),
+        (s(r"\ack [m n -> if = m 0 [+ n 1] [if = n 0 [ack - m 1 1] [ack - m 1 ack m - n 1]]]; ack 2 3"), Run("(R -> R num)", "[9]")),
+        (s(r"\rep [n f -> if = n 0 [] [rep - n 1 f call f]]; rep 3 [+ 1] 10"), Run("(R -> R num)", "[13]")),
+        (s(r"\outer [n -> \inner [m -> if = m 0 [n] [inner - m 1]]; inner n]; outer 4"), Run("(R -> R num)", "[4]")),
+        (s(r"\fact : (A num -> A num) [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Run("(R -> R num)", "[120]")),
+        (s(r"\fact : (A num -> A str) [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Reject),
+        (ap(r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; ap [fact]"), Run("(R -> R num num num)", "[1, 2, 3]")),
+        (s(r"\f [n -> if = n 0 [] [f - n 1 n]]; f 3"), Reject),
+        (s(r#"\f [x -> if = x 0 ["done"] [f - x 1]]; + 1 f 2"#), Reject),
+        (s(r"\loop [loop]; [loop]"), Type("(R -> R (forall S T . S -> T))")),
+        (s(r"{\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 4}; fact 3"), Reject),
+
+        // ---- mutual recursion: words defined one after another see each other
+        (s(r"\even [n -> if = n 0 [1] [odd - n 1]]; \odd [n -> if = n 0 [0] [even - n 1]]; even 10 odd 7 even 7"),
+         Run("(R -> R num num num)", "[1, 1, 0]")),
+        (s(r"\a [n -> if = n 0 [0] [+ 1 b - n 1]]; \b [n -> if = n 0 [0] [+ 1 c - n 1]]; \c [n -> if = n 0 [0] [+ 1 a - n 1]]; a 10"),
+         Run("(R -> R num)", "[10]")),
+        (s(r"\even : (A num -> A num) [n -> if = n 0 [1] [odd - n 1]]; \odd [n -> if = n 0 [0] [even - n 1]]; even 10"),
+         Run("(R -> R num)", "[1]")),
+        (s(r#"\even [n -> if = n 0 [1] [odd - n 1]]; \odd [n -> if = n 0 ["no"] [even - n 1]]; even 10"#), Reject),
+        (s(r"\f [g]; \g [1]; f"), Run("(R -> R num)", "[1]")),
+        (s(r"\f [[g]]; \g [5]; call f"), Run("(R -> R num)", "[5]")),
+        (s(r"\f [g]; f; \g [1]"), Reject),
+        (s(r#"\use [id 1 id "s"]; \id [x -> x]; use"#), Run("(R -> R num str)", "[1, 's']")),
+        (s(r#"\f [x -> g x]; \g [x -> x]; f 1 f "s""#), Run("(R -> R num str)", "[1, 's']")),
+        (s(r#"\f [x -> if = x 0 [0] [g x]]; \g [x -> f - x 1]; f 1 f "s""#), Reject),
+        (s(r"\outer [\e [n -> if = n 0 [1] [o - n 1]]; \o [n -> if = n 0 [0] [e - n 1]]; e]; outer 4 outer 3"),
+         Run("(R -> R num num)", "[1, 0]")),
+        (s(r"{g -> \f [g]; \g [2]; f} 1"), Run("(R -> R num)", "[2]")),
+        (s(r"\d1 [+ 1]; \d2 [d1 d1]; \d3 [d2 d2]; \d4 [d3 d3]; \d5 [d4 d4]; \d6 [d5 d5]; \d7 [d6 d6]; \d8 [d7 d7]; \d9 [d8 d8]; \d10 [d9 d9]; d10 0"),
+         Run("(R -> R num)", "[512]")),
+        (s("{a -> {a -> {a1 -> + a a1} 1} 2} 3"), Run("(R -> R num)", "[3]")),
+        (s("{ {f -> f 1} } [f]"), Reject),
+
+        // ---- closures at every nesting depth
+        (s(r"\f [drop [1] 5]; f"), Run("(R -> R num)", "[5]")),
+        (s(r"\k [x -> call [call [x]]]; k 5"), Run("(R -> R num)", "[5]")),
+        (s(r"\adder [n -> [+ n]]; call adder 3 4"), Run("(R -> R num)", "[7]")),
+        (s(r"\adder [n -> [m -> [+ + n m]]]; call call adder 1 2 3"), Run("(R -> R num)", "[6]")),
+        (s(r"\f [x -> {y -> [+ x y]} 2]; call f 1 10"), Run("(R -> R num num)", "[3, 10]")),
+        (s(r"\compose [f g -> [call f call g]]; call compose [+ 1] [* 2] 5"), Run("(R -> R num)", "[11]")),
+        (s(r"\a [x -> if < x 10 [+ x 1] [x]]; \b [a a]; \c [b b]; c 7"), Run("(R -> R num)", "[10]")),
+        (s(r"\f [a -> [b -> [c -> + a + b c]]]; call call f 1 2 3"), Run("(R -> R num)", "[6]")),
+        (s(r#"{f : (A str -> A) -> f "x"} [print]"#), Run("(R -> R)", "[]")),
+
+        // ---- the empty program, and binding what is already on the stack
+        (s(""), Run("(R -> R)", "[]")),
+        (s(r"1 2; \x; + x"), Run("(R -> R num)", "[3]")),
+        (s(r"[+ 1]; \f; call f 2"), Run("(R -> R num)", "[3]")),
+        (s("{ {x ->}; 1 } 2"), Run("(R -> R num)", "[1]")),
+    ]
+}
+
+fn check(src: &str, want: &Want) -> Result<(), String> {
+    let compiled = match compile(src) {
+        Ok(compiled) => compiled,
+        Err(Error::Type(e)) => {
+            return match want {
+                Reject => Ok(()),
+                _ => Err(format!("rejected: {}", e)),
+            }
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let found = show(&compiled.ty);
+    let (want_type, want_stack) = match want {
+        Reject => return Err(format!("accepted with type {}", found)),
+        Type(t) => (*t, None),
+        Run(t, stack) => (*t, Some(*stack)),
+    };
+    if found != want_type {
+        return Err(format!("type {}, expected {}", found, want_type));
+    }
+    if let Some(want_stack) = want_stack {
+        // through the serialized form, as the command line does
+        let (prog, entry) =
+            load(&serialize(&compiled.prog, compiled.entry)).map_err(|e| e.to_string())?;
+        let mut printed = Vec::new();
+        let stack = format_stack(&run(&prog, entry, &mut printed)?);
+        if stack != want_stack {
+            return Err(format!("stack {}, expected {}", stack, want_stack));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn type_cases() {
+    let cases = cases();
+    let mut failed = Vec::new();
+    for (src, want) in &cases {
+        if let Err(problem) = check(src, want) {
+            failed.push(format!("{}\n      {}", src, problem));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {} cases failed:\n{}",
+        failed.len(),
+        cases.len(),
+        failed.join("\n")
+    );
+}
+
+#[test]
+fn syntax_errors() {
+    for src in ["[1", "(1]", "\"abc", ": num", "\\ 1", "x : 5", ".print", "1 . 2",
+                "\\f : (forall . A -> A) [1]", "{x x -> 1} 1 2", "a -> b", "[1 -> 2]",
+                "99999999999999999999", "1 ) 2", "]", "{1}}", "[1] ]; 2"] {
+        match compile(src) {
+            Err(Error::Syntax(_)) => {}
+            Err(e) => panic!("{}: expected a syntax error, got: {}", src, e),
+            Ok(_) => panic!("{}: expected a syntax error, but it compiled", src),
+        }
+    }
+}
+
+#[test]
+fn runtime_errors() {
+    let exec = |src: &str| {
+        let compiled = compile(src).unwrap();
+        run(&compiled.prog, compiled.entry, &mut Vec::new()).map(|stack| format_stack(&stack))
+    };
+    assert_eq!(exec("/ 1 0"), Err("division by zero".to_string()));
+    assert_eq!(exec("+ 1"), Err("stack underflow".to_string()));
+    assert_eq!(exec("* 9223372036854775807 2"), Err("integer overflow".to_string()));
+    // division rounds down and the remainder takes the sign of the divisor
+    assert_eq!(exec("/ -7 2 % -7 2 / 7 -2 % 7 -2"), Ok("[-4, 1, -4, -1]".to_string()));
+    assert_eq!(exec("/% -7 2"), Ok("[-4, 1]".to_string()));
+    // strings are shown as Python shows them
+    assert_eq!(exec(r#""it's" "a\b" "plain""#), Ok(r#"["it's", 'a\\b', 'plain']"#.to_string()));
+}

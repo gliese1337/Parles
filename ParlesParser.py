@@ -235,5 +235,11 @@ def charIterable(input):
 
 def parse(input):
   tokenizer = tokenize(charIterable(input))
-  seq, _ = parseLine(tokenizer)
+  seq, (type, val) = parseLine(tokenizer)
+  #the line ends at the end of input, at a closing bracket or at an arrow;
+  #here no bracket is open and no argument list has begun
+  if type == 'ARG_ARROW':
+    raise Exception("Unexpected '->'")
+  if type != 'EOF':
+    raise Exception("Unmatched '"+str(val)+"'")
   return seq

@@ -1,0 +1,56 @@
+//! Parles: a compiler and a virtual machine for a typed concatenative
+//! language.
+//!
+//! The pipeline is
+//!
+//! ```text
+//! source --parser--> AST --alphavary, merge--> AST --typechecker--> AST
+//!        --flatten--> Func --codegen--> quotations --link--> program
+//! ```
+//!
+//! and the program, serialized as text, is what the virtual machine loads.
+//! The two halves are the binaries `parlesc` and `parlesvm`:
+//!
+//! ```text
+//! parlesc < program.par | parlesvm
+//! ```
+
+pub mod alphavary;
+pub mod ast;
+pub mod base64;
+pub mod builtins;
+pub mod codegen;
+pub mod compiler;
+pub mod parser;
+pub mod program;
+pub mod simplify;
+pub mod typechecker;
+pub mod types;
+pub mod vm;
+
+use std::fmt;
+
+/// Why a program could not be compiled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The source is not well formed.
+    Syntax(String),
+    /// The source is well formed but does not type check.
+    Type(String),
+    /// The compiler met something it believes cannot happen.
+    Internal(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Syntax(m) => write!(f, "Syntax error: {}", m),
+            Error::Type(m) => write!(f, "Type error: {}", m),
+            Error::Internal(m) => write!(f, "Internal compiler error: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub use compiler::{compile, serialize, Compiled};

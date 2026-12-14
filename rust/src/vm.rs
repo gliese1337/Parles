@@ -1,0 +1,371 @@
+//! The virtual machine.
+//!
+//! A program is a list of quotations and the index of the one to start in.
+//! The machine has a value stack, a stack of frames, and for each frame a
+//! register file and an environment chain.
+//!
+//! The global environment holds the quotations.  A closure is a quotation
+//! together with the environment it was made in (its access link).  Calling a
+//! closure makes a frame whose environment is the closure's, with one more
+//! environment below it if the quotation owns captured variables.
+//!
+//! Environments are reference counted.  A word that refers to itself is a
+//! closure stored in the environment it closes over, a cycle that reference
+//! counting never frees: the environment of each scope that defines a
+//! recursive word lives until the machine exits.
+
+use crate::ast::Lit;
+use crate::base64;
+use crate::program::{Arg, Dest, Instr, Op, Quotation};
+use std::cell::RefCell;
+use std::fmt;
+use std::io::Write;
+use std::rc::Rc;
+
+/// Variables that live as long as some closure can reach them.
+pub struct Env {
+    /// access link
+    parent: Option<Rc<Env>>,
+    vars: RefCell<Vec<Value>>,
+}
+
+#[derive(Clone)]
+pub enum Value {
+    /// what a register or variable holds before anything is stored in it
+    None,
+    Int(i64),
+    Str(Rc<str>),
+    /// a quotation, by its index in the program
+    Quot(usize),
+    /// a quotation and its access link
+    Clos(usize, Rc<Env>),
+}
+
+/// Values print as Python prints them, which is the format of the tests'
+/// expected output.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Value::None => write!(f, "None"),
+            Value::Int(n) => write!(f, "{}", n),
+            Value::Str(s) => write!(f, "{}", s),
+            Value::Quot(_) => write!(f, "<quotation>"),
+            Value::Clos(..) => write!(f, "<closure>"),
+        }
+    }
+}
+
+/// A string as a Python literal.
+fn quoted(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) || c == '\u{ad}' => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// A stack as a Python list, strings quoted.
+pub fn format_stack(stack: &[Value]) -> String {
+    let items: Vec<String> = stack
+        .iter()
+        .map(|v| match v {
+            Value::Str(s) => quoted(s),
+            v => v.to_string(),
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// An activation record.
+struct Frame {
+    /// index of the quotation being run
+    quot: usize,
+    env: Rc<Env>,
+    rfile: Vec<Value>,
+    /// where the caller resumes
+    r_ip: usize,
+}
+
+impl Frame {
+    fn new(prog: &[Quotation], quot: usize, penv: Rc<Env>, r_ip: usize) -> Result<Frame, String> {
+        let q = prog.get(quot).ok_or_else(|| format!("no quotation {}", quot))?;
+        // insert an extra display link if this quotation creates captured
+        // variables
+        let env = if q.vsize == 0 {
+            penv
+        } else {
+            Rc::new(Env { parent: Some(penv), vars: RefCell::new(vec![Value::None; q.vsize]) })
+        };
+        Ok(Frame { quot, env, rfile: vec![Value::None; q.rsize], r_ip })
+    }
+}
+
+/// The environment `links` steps up the chain from `env`.
+fn ancestor(env: &Rc<Env>, links: usize) -> Result<&Rc<Env>, String> {
+    let mut env = env;
+    for _ in 0..links {
+        env = env.parent.as_ref().ok_or("environment chain too short")?;
+    }
+    Ok(env)
+}
+
+fn getv(arg: &Arg, frame: &Frame) -> Result<Value, String> {
+    Ok(match arg {
+        Arg::Unused => Value::None,
+        Arg::Const(Lit::Num(n)) => Value::Int(*n),
+        Arg::Const(Lit::Str(s)) => Value::Str(s.as_str().into()),
+        Arg::Reg(n) => frame.rfile.get(*n).ok_or_else(|| format!("no register r{}", n))?.clone(),
+        Arg::Display(links, n) => {
+            let env = ancestor(&frame.env, *links)?;
+            let vars = env.vars.borrow();
+            vars.get(*n).ok_or_else(|| format!("no variable [{}]{}", links, n))?.clone()
+        }
+    })
+}
+
+fn int(v: &Value) -> Result<i64, String> {
+    match v {
+        Value::Int(n) => Ok(*n),
+        v => Err(format!("expected a number, found {}", v)),
+    }
+}
+
+fn truth(b: bool) -> Value {
+    Value::Int(b as i64)
+}
+
+/// Division rounding towards negative infinity, and the remainder that goes
+/// with it (which has the sign of the divisor).
+fn divmod(a: i64, b: i64) -> Result<(i64, i64), String> {
+    if b == 0 {
+        return Err("division by zero".to_string());
+    }
+    let (q, r) = (a.checked_div(b).ok_or("integer overflow")?, a.wrapping_rem(b));
+    Ok(if r != 0 && (r < 0) != (b < 0) { (q - 1, r + b) } else { (q, r) })
+}
+
+/// Runs a program.  What it prints goes to `out`.  Returns the final stack,
+/// top first.
+pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Vec<Value>, String> {
+    // set up the global environment
+    let genv = Rc::new(Env {
+        parent: None,
+        vars: RefCell::new((0..prog.len()).map(Value::Quot).collect()),
+    });
+    // start up the main function
+    let mut frames = vec![Frame::new(prog, entry, genv, 0)?];
+    let mut ip: usize = 0;
+    let mut stack: Vec<Value> = Vec::new();
+
+    while let Some(frame) = frames.last_mut() {
+        let instrs = &prog[frame.quot].instrs;
+        // implicit return
+        if ip >= instrs.len() {
+            ip = frame.r_ip;
+            frames.pop();
+            continue;
+        }
+
+        // decode
+        let Instr { dest, op, arg1, arg2 } = &instrs[ip];
+        let v1 = getv(arg1, frame)?;
+        let v2 = getv(arg2, frame)?;
+
+        // execute
+        ip += 1;
+        let output = match op {
+            Op::Mov => v1,
+            Op::Add => Value::Int(int(&v1)?.checked_add(int(&v2)?).ok_or("integer overflow")?),
+            Op::Sub => Value::Int(int(&v1)?.checked_sub(int(&v2)?).ok_or("integer overflow")?),
+            Op::Mul => Value::Int(int(&v1)?.checked_mul(int(&v2)?).ok_or("integer overflow")?),
+            Op::Div => Value::Int(divmod(int(&v1)?, int(&v2)?)?.0),
+            Op::Mod => Value::Int(divmod(int(&v1)?, int(&v2)?)?.1),
+            Op::Lt => truth(int(&v1)? < int(&v2)?),
+            Op::Gt => truth(int(&v1)? > int(&v2)?),
+            Op::Eq => truth(match (&v1, &v2) {
+                (Value::Int(a), Value::Int(b)) => a == b,
+                (Value::Str(a), Value::Str(b)) => a == b,
+                _ => false,
+            }),
+            Op::Not => truth(matches!(v1, Value::Int(0))),
+            Op::Dmod => {
+                let (q, r) = divmod(int(&v1)?, int(&v2)?)?;
+                stack.push(Value::Int(r));
+                stack.push(Value::Int(q));
+                Value::None
+            }
+            Op::Jz => {
+                if matches!(v1, Value::Int(0)) {
+                    ip = jump(ip, int(&v2)?)?;
+                }
+                Value::None
+            }
+            Op::Jmp => {
+                ip = jump(ip, int(&v1)?)?;
+                Value::None
+            }
+            Op::Clos => {
+                let quot = match v1 {
+                    Value::Quot(q) => q,
+                    v => return Err(format!("expected a quotation, found {}", v)),
+                };
+                let dskip = prog.get(quot).ok_or_else(|| format!("no quotation {}", quot))?.dskip;
+                // compute the access link
+                Value::Clos(quot, ancestor(&frame.env, dskip)?.clone())
+            }
+            Op::Print => {
+                writeln!(out, "{}", v1).map_err(|e| e.to_string())?;
+                Value::None
+            }
+            Op::Call => {
+                let (quot, penv) = match v1 {
+                    Value::Clos(quot, penv) => (quot, penv),
+                    v => return Err(format!("expected a closure, found {}", v)),
+                };
+                if ip >= instrs.len() {
+                    // tail call- don't save the current frame
+                    *frame = Frame::new(prog, quot, penv, frame.r_ip)?;
+                } else {
+                    frames.push(Frame::new(prog, quot, penv, ip)?);
+                }
+                ip = 0;
+                // (nothing is stored: the destination of a call is `n`)
+                continue;
+            }
+            Op::Pop => stack.pop().ok_or("stack underflow")?,
+        };
+
+        // store
+        match dest {
+            Dest::Stack => stack.push(output),
+            Dest::Reg(n) => {
+                *frame.rfile.get_mut(*n).ok_or_else(|| format!("no register r{}", n))? = output
+            }
+            Dest::Var(n) => {
+                let mut vars = frame.env.vars.borrow_mut();
+                *vars.get_mut(*n).ok_or_else(|| format!("no variable v{}", n))? = output
+            }
+            Dest::None => {}
+        }
+    }
+
+    stack.reverse();
+    Ok(stack)
+}
+
+fn jump(ip: usize, offset: i64) -> Result<usize, String> {
+    usize::try_from(ip as i64 + offset).map_err(|_| "jump out of the quotation".to_string())
+}
+
+// ---------------------------------------------------------------- loading
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// There is nothing to load.
+    NoProgram,
+    Invalid(String),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            LoadError::NoProgram => write!(f, "No Program"),
+            LoadError::Invalid(m) => write!(f, "{}", m),
+        }
+    }
+}
+
+fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
+    text.parse().map_err(|_| format!("invalid number: {}", text))
+}
+
+fn parse_arg(arg: &str) -> Result<Arg, String> {
+    let rest = arg.get(1..).ok_or("empty argument")?;
+    Ok(match arg.as_bytes()[0] {
+        b'#' => Arg::Const(Lit::Num(number(rest)?)),
+        b'"' => {
+            let bytes = base64::decode(rest)?;
+            Arg::Const(Lit::Str(String::from_utf8(bytes).map_err(|_| "string is not UTF-8")?))
+        }
+        b'r' => Arg::Reg(number(rest)?),
+        b'[' => {
+            let (links, index) =
+                rest.split_once(']').ok_or_else(|| format!("invalid argument: {}", arg))?;
+            Arg::Display(number(links)?, number(index)?)
+        }
+        _ => return Err(format!("invalid argument: {}", arg)),
+    })
+}
+
+fn parse_instr(line: &str) -> Result<Instr, String> {
+    let fields: Vec<&str> = line.split(' ').collect();
+    if fields.len() < 3 || fields.len() > 5 || fields[1] != "=" {
+        return Err(format!("invalid instruction: {}", line));
+    }
+    let sdest = fields[0];
+    let dest = match sdest.as_bytes().first() {
+        Some(b's') if sdest.len() == 1 => Dest::Stack,
+        Some(b'n') if sdest.len() == 1 => Dest::None,
+        Some(b'r') => Dest::Reg(number(&sdest[1..])?),
+        Some(b'v') => Dest::Var(number(&sdest[1..])?),
+        _ => return Err(format!("invalid destination: {}", sdest)),
+    };
+    let op = Op::from_name(fields[2]).ok_or_else(|| format!("unknown operation: {}", fields[2]))?;
+    let arg1 = if fields.len() > 3 { parse_arg(fields[3])? } else { Arg::Unused };
+    let arg2 = if fields.len() > 4 { parse_arg(fields[4])? } else { Arg::Unused };
+    Ok(Instr { dest, op, arg1, arg2 })
+}
+
+/// Reads a serialized program: its quotations and its entry point.
+pub fn load(text: &str) -> Result<(Vec<Quotation>, usize), LoadError> {
+    let mut lines = text.lines();
+    let first = lines.next().ok_or(LoadError::NoProgram)?;
+    let invalid = |n: usize, m: String| LoadError::Invalid(format!("line {}: {}", n, m));
+    let entry: usize = number(first.trim()).map_err(|m| invalid(1, m))?;
+    let mut quots: Vec<Quotation> = Vec::new();
+    for (i, line) in lines.enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('q') {
+            let sizes: Result<Vec<usize>, String> = line.split(' ').skip(1).map(number).collect();
+            match sizes.map_err(|m| invalid(i + 2, m))?[..] {
+                [rsize, vsize, dskip] => quots.push(Quotation {
+                    id: quots.len(),
+                    rsize,
+                    vsize,
+                    instrs: Vec::new(),
+                    dskip,
+                }),
+                _ => return Err(invalid(i + 2, format!("invalid quotation header: {}", line))),
+            }
+        } else {
+            let instr = parse_instr(line).map_err(|m| invalid(i + 2, m))?;
+            match quots.last_mut() {
+                Some(q) => q.instrs.push(instr),
+                None => return Err(invalid(i + 2, "instruction outside a quotation".to_string())),
+            }
+        }
+    }
+    if entry >= quots.len() {
+        return Err(LoadError::Invalid(format!("no quotation {} to start in", entry)));
+    }
+    Ok((quots, entry))
+}

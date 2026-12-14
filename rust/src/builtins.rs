@@ -1,0 +1,104 @@
+//! The built-in words: the code each one expands to and its type.
+
+use crate::ast::Lit;
+use crate::program::{Arg, Dest, Instr, Op};
+use crate::types::{FuncType, StackType, Type};
+
+fn pop(dest: Dest) -> Instr {
+    Instr::new(dest, Op::Pop, Arg::Unused, Arg::Unused)
+}
+
+fn unary(dest: Dest, op: Op, reg: usize) -> Instr {
+    Instr::new(dest, op, Arg::Reg(reg), Arg::Unused)
+}
+
+fn binary(dest: Dest, op: Op) -> Vec<Instr> {
+    vec![
+        pop(Dest::Reg(0)),
+        pop(Dest::Reg(1)),
+        Instr::new(dest, op, Arg::Reg(0), Arg::Reg(1)),
+    ]
+}
+
+fn offset(n: i64) -> Arg {
+    Arg::Const(Lit::Num(n))
+}
+
+/// The instructions a built-in word expands to, if `name` is one.
+pub fn ops(name: &str) -> Option<Vec<Instr>> {
+    Some(match name {
+        "+" => binary(Dest::Stack, Op::Add),
+        "-" => binary(Dest::Stack, Op::Sub),
+        "*" => binary(Dest::Stack, Op::Mul),
+        "/" => binary(Dest::Stack, Op::Div),
+        "%" => binary(Dest::Stack, Op::Mod),
+        "/%" => binary(Dest::None, Op::Dmod),
+        "<" => binary(Dest::Stack, Op::Lt),
+        ">" => binary(Dest::Stack, Op::Gt),
+        "=" => binary(Dest::Stack, Op::Eq),
+        "not" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Not, 0)],
+        "if" => vec![
+            pop(Dest::Reg(0)), // retrieve the boolean
+            pop(Dest::Reg(1)), // retrieve the "if" closure
+            // check the boolean, skipping to the "else" block if necessary
+            Instr::new(Dest::None, Op::Jz, Arg::Reg(0), offset(3)),
+            pop(Dest::None),                    // discard the "else" closure
+            unary(Dest::None, Op::Call, 1),     // call the "if" closure
+            Instr::new(Dest::None, Op::Jmp, offset(2), Arg::Unused), // jump past "else" block
+            pop(Dest::Reg(1)),                  // retrieve the "else" closure
+            unary(Dest::None, Op::Call, 1),     // call the "else" closure
+        ],
+        "swap" => vec![
+            pop(Dest::Reg(0)),
+            pop(Dest::Reg(1)),
+            unary(Dest::Stack, Op::Mov, 0),
+            unary(Dest::Stack, Op::Mov, 1),
+        ],
+        "dup" => vec![
+            pop(Dest::Reg(0)),
+            unary(Dest::Stack, Op::Mov, 0),
+            unary(Dest::Stack, Op::Mov, 0),
+        ],
+        "drop" => vec![pop(Dest::None)],
+        "call" => vec![
+            pop(Dest::Reg(0)),              // retrieve the closure
+            unary(Dest::None, Op::Call, 0), // call it
+        ],
+        "print" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Print, 0)],
+        _ => return None,
+    })
+}
+
+fn func(inrow: &str, intop: Vec<Type>, outrow: &str, outtop: Vec<Type>) -> FuncType {
+    FuncType { input: StackType::new(inrow, intop), output: StackType::new(outrow, outtop) }
+}
+
+/// The types of the built-in words.  Stacks are bottom first.
+pub fn typetable() -> Vec<(&'static str, FuncType)> {
+    let num = || Type::atom("num");
+    let boolean = || Type::atom("bool");
+    let arith = || func("a", vec![num(), num()], "a", vec![num()]);
+    let compare = || func("a", vec![num(), num()], "a", vec![boolean()]);
+    let branch = || Type::func(func("a", vec![], "b", vec![]));
+    vec![
+        ("+", arith()),
+        ("-", arith()),
+        ("*", arith()),
+        ("/", arith()),
+        ("%", arith()),
+        ("/%", func("a", vec![num(), num()], "a", vec![num(), num()])),
+        ("<", compare()),
+        (">", compare()),
+        ("=", compare()),
+        ("not", func("a", vec![boolean()], "a", vec![boolean()])),
+        ("if", func("a", vec![branch(), branch(), boolean()], "b", vec![])),
+        (
+            "swap",
+            func("a", vec![Type::var("b"), Type::var("c")], "a", vec![Type::var("c"), Type::var("b")]),
+        ),
+        ("dup", func("a", vec![Type::var("b")], "a", vec![Type::var("b"), Type::var("b")])),
+        ("call", func("a", vec![branch()], "b", vec![])),
+        ("drop", func("a", vec![Type::var("b")], "a", vec![])),
+        ("print", func("a", vec![Type::atom("str")], "a", vec![])),
+    ]
+}

@@ -1,0 +1,20 @@
+[package]
+name = "parles"
+version = "0.1.0"
+edition = "2021"
+description = "Compiler and virtual machine for the Parles concatenative language"
+
+[lib]
+name = "parles"
+path = "src/lib.rs"
+
+[[bin]]
+name = "parlesc"
+path = "src/bin/parlesc.rs"
+
+[[bin]]
+name = "parlesvm"
+path = "src/bin/parlesvm.rs"
+
+[profile.release]
+opt-level = 3
