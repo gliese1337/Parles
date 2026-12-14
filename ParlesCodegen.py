@@ -1,8 +1,21 @@
-from collections import defaultdict, namedtuple
 from ParlesAST import Func, Word, Pop, Literal
 from ParlesTypes import FuncType
 from ParlesStructs import Quotation, Instr
 from ParlesBuiltins import optable
+
+# Display levels
+#
+# At run time every frame has an environment chain (see ARecord): the global
+# environment, which holds the quotations, sits at depth 0, and each
+# quotation that owns captured variables adds one environment below the one
+# it was closed over.  A quotation without captured variables adds none and
+# runs directly in the environment it was closed over.
+#
+# In this module `depth` is always the depth of the environment of the frame
+# whose code is being generated, and a captured variable's `level` is the
+# depth of the environment that holds it.  A captured variable is therefore
+# `depth - level` links up the chain, and the global environment `depth`
+# links up.
 
 class VarRecord():
   def __init__(self,level,type,captured,index=0):
@@ -40,11 +53,13 @@ class SymTable():
     ntable.table.update(kv)
     return ntable
 
-def genword(val, level, symtable):
-  global optable
+def varmode(record, depth):
+  return depth - record.level if record.captured else -1
+
+def genword(val, depth, symtable):
   if val in symtable:
     record = symtable[val]
-    mode = level - record.level if record.captured else -1
+    mode = varmode(record, depth)
     if isinstance(record.type, FuncType): #call function
       return [Instr(('n',0), 'call', (mode,record.index), (-3,0))]
     else: #push value
@@ -55,10 +70,11 @@ def genword(val, level, symtable):
 def capanalysis(fn):
   bound, used, body = fn
   cused = set()
-  for (_,lowerused,_) in filter(lambda n: isinstance(n, Func), body):
-    cused |= lowerused
+  for node in body:
+    if isinstance(node, Func):
+      cused |= node.used
   lused = used - cused
-  locals = [a for a in bound if a.val in lused and a.val not in optable]
+  locals = [a for a in bound if a.val in lused]
   captured = [a for a in bound if a.val in cused]
   return locals, captured
 
@@ -86,6 +102,8 @@ def lifeanalysis(nlist,locals): #currently broken
   return eqlist
 
 def gensymtable(quot, level, symtable):
+  """level: the depth of the environment that will hold this quotation's
+  captured variables, if it turns out to have any."""
   bound, _, body = quot
   #variable capture analysis
   locals, captured = capanalysis(quot)
@@ -107,31 +125,19 @@ def gensymtable(quot, level, symtable):
   return len(eqlist), len(captured), symtable.extend(vtable)
 
 def optimize(instrs):
-  before, after = float("inf"), len(instrs)
-  while before > after:
-    before = after
-    last = instrs
-    instrs, skip = [], set()
-    for i, instr in enumerate(last):
-      if i in skip: continue
-      written = False
-      ((spec,_), op, a1, a2) = instr
-      if op == 'mov' and spec == 's':
-        overwrites = set()
-        for j, (dest, op2, _, _) in enumerate(last[i+1:], start=i+1):
-          if op2 == 'mov':
-            overwrites.add(dest)
-            if dest[0] == 's': break
-          elif op2 == 'pop':
-            if dest not in overwrites:
-              skip.add(j)
-              instrs.append(Instr(dest, 'mov', a1, a2))
-              written = True
-            break
-      if not written:
-        instrs.append(instr)
-    after = len(instrs)
-  return instrs
+  """Replace a push that is immediately popped with a direct move."""
+  out = []
+  for instr in instrs:
+    dest, op, a1, a2 = instr
+    if op == 'pop' and out:
+      pdest, pop_, pa1, pa2 = out[-1]
+      if pop_ == 'mov' and pdest[0] == 's':
+        out.pop()
+        if dest[0] != 'n':
+          out.append(Instr(dest, 'mov', pa1, pa2))
+        continue
+    out.append(instr)
+  return out
 
 qid = 0
 def genqid():
@@ -139,32 +145,33 @@ def genqid():
   qid += 1
   return "q%d"%(qid,)
 
-def genquot(node, level, symtable):
+def genquot(node, depth, symtable):
   _, used, body = node
 
-  #find the deepest higher scope level from which we are capturing variables
-  #our variables will occupy the next lowest level
-  highvars = {v for v in used if v in symtable}
+  #find the deepest environment from which we are capturing variables;
+  #the closure is made over that environment
+  highvars = {v for v in used if v in symtable and symtable[v].captured}
   accesslevel = max(symtable[v].level for v in highvars) if len(highvars) > 0 else 0
-  varlevel = accesslevel + 1
 
   #generate new symtable and get local allocation sizes
-  lsize, csize, nsymtable = gensymtable(node, varlevel, symtable)
-  #eliminate vacuous display levels
-  nlevel = accesslevel if csize == 0 else varlevel
-  skip = level-accesslevel
+  #our own captured variables, if any, live one level below the access link
+  lsize, csize, nsymtable = gensymtable(node, accesslevel+1, symtable)
+  ndepth = accesslevel if csize == 0 else accesslevel+1
+  skip = depth-accesslevel
 
   id = genqid()
-  instrs, lowerqs = _codegen(body, nlevel+1, nsymtable)
+  instrs, lowerqs = _codegen(body, ndepth, nsymtable)
   instrs = optimize(instrs)
   lowerqs[id] = Quotation(id, lsize+2, csize, instrs, skip)
-  return [Instr(('s',0), 'clos', (nlevel,id),(-3,0))], lowerqs
+  #quotations live in the global environment, `depth` links up
+  return [Instr(('s',0), 'clos', (depth,id),(-3,0))], lowerqs
 
-def gennode(node, level, symtable):
+def gennode(node, depth, symtable, unset=()):
+  """unset: the variables of this frame that have not been stored yet"""
   if isinstance(node, Literal): #push value
     return [Instr(('s',0), 'mov', (-2, node.val), (-3,0))],{}
   if isinstance(node, Word):
-    return genword(node.val, level, symtable),{}
+    return genword(node.val, depth, symtable),{}
   if isinstance(node, Pop):
     #since mutation is not implemented, we don't need to check the level
     #this is guaranteed to always be local
@@ -184,23 +191,28 @@ def gennode(node, level, symtable):
       elif len(body) == 1:
         #check if we need to unwrap and push a quoted function
         bnode = body[0]
-        if isinstance(bnode, Word):
+        #(unless the function is this quote itself or a later word of
+        #its group, whose variable is not set yet)
+        if isinstance(bnode, Word) and bnode.val in symtable and bnode.val not in unset:
           record = symtable[bnode.val]
           if isinstance(record.type, FuncType):
-            mode = level - record.level if record.captured else -1
-            return [Instr(('s',0), 'mov', (mode,record.index), (-3,0))],{}
+            return [Instr(('s',0), 'mov', (varmode(record, depth),record.index), (-3,0))],{}
 
     #generate a new quotation
-    return genquot(node, level, symtable)
+    return genquot(node, depth, symtable)
   else:
     print("node:", node)
     raise Exception("Unknown AST Node Type")
 
-def _codegen(nlist, level, symtable):
+def _codegen(nlist, depth, symtable):
   code, qtable = [], {}
   if not isinstance(nlist, list):
     raise Exception("Can't codegen a non-list")
-  for c,q in map(lambda n: gennode(n, level, symtable), nlist):
+  unset = {n.val for n in nlist if isinstance(n, Pop)}
+  for n in nlist:
+    if isinstance(n, Pop):
+      unset.discard(n.val)
+    c, q = gennode(n, depth, symtable, unset)
     code += c
     qtable.update(q)
   return code, qtable
@@ -208,8 +220,10 @@ def _codegen(nlist, level, symtable):
 def codegen(main):
   global qid
   qid = 0
+  #main is closed over the global environment (depth 0)
   lsize, csize, symtable = gensymtable(main, 1, SymTable())
-  code, qtable = _codegen(main.body, 1, symtable)
+  depth = 0 if csize == 0 else 1
+  code, qtable = _codegen(main.body, depth, symtable)
   main = Quotation('main', lsize+2, csize, code, 0)
   qtable['main'] = main
   return qtable

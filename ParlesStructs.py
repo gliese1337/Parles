@@ -14,7 +14,7 @@ class Quotation(namedtuple('Quotation', ['id', 'rsize', 'vsize', 'instrs', 'dski
 def rep_literal(v):
   from base64 import b64encode
   if isinstance(v, str):
-    return '"'+b64encode(v)
+    return '"'+b64encode(v.encode('utf-8')).decode('ascii')
   return "#"+str(v)
 
 def argstr(arg):

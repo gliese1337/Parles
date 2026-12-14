@@ -1,6 +1,5 @@
-from collections import defaultdict
 from ParlesAST import Quote, Paren, Block, Word, Literal, Seq, Method, Pipe
-from ParlesTypes import TypeVar, TypeName, StackType, AtomType, FuncType
+from ParlesTypes import TypeVar, StackType, AtomType, FuncType, Forall
 
 def checkword(wrd):
   if wrd == '->': return ('ARG_ARROW',wrd)
@@ -50,7 +49,7 @@ def tokenize(chars):
     raise Exception("Unclosed String")
   if len(wrd):
     yield checkword(wrd)
-  
+
   while True:
     yield ("EOF","EOF")
 
@@ -66,84 +65,104 @@ def args_body(tokenizer):
 def parseQuote(tokenizer):
   args, body, type, val = args_body(tokenizer)
   if type != 'CLOSE_QUOTE':
-    raise Exception("Expected ']', saw '"+val+"'")
+    raise Exception("Expected ']', saw '"+str(val)+"'")
   return Quote(args,body)
 
 def parseParen(tokenizer):
   args, body, type, val = args_body(tokenizer)
   if type != 'CLOSE_PAREN':
-    raise Exception("Expected ')', saw '"+val+"'")
+    raise Exception("Expected ')', saw '"+str(val)+"'")
   return Paren(args,body)
 
 def parseBlock(tokenizer):
   args, body, type, val = args_body(tokenizer)
   if type != 'CLOSE_BLOCK':
-    raise Exception("Expected '}', saw '"+val+"'")
+    raise Exception("Expected '}', saw '"+str(val)+"'")
   return Block(args,body)
 
-def makeStack(l):
-  if l[0].type is not None:
-    raise Exception("Can't type row variable")
-  for a in l[1:]:
-    if a.type is None:
-      raise Exception("Missing argument type for "+str(a))
-  return StackType(TypeVar(l[0]),map(AtomType,l[1:]))
+# Type declarations
+#
+#   type  := name | func
+#   func  := '(' ['forall' var+ '.'] stack '->' stack ')'
+#   stack := rowvar (name | func)*
+#
+# A stack is written top first, like the arguments of a call, and stored
+# bottom first (see ParlesTypes).  A name beginning with ' is a value type
+# variable; `any` is an anonymous one.  Both are left as AtomTypes here and
+# given their meaning by the type checker, which knows their scope.
 
-def parseStack(tokenizer):
-  type, val = tokenizer.next()
-  if type != 'WORD':
+def isvaluevar(name):
+  return name.startswith("'")
+
+def parseStack(tokenizer, first=None):
+  type, val = first if first is not None else next(tokenizer)
+  if type != 'WORD' or isvaluevar(val):
     raise Exception("Missing Row Variable")
   rowvar = TypeVar(val)
   typelist = []
-  type, val = tokenizer.next()
+  type, val = next(tokenizer)
   while True:
     if type == 'WORD':
       typelist.append(AtomType(val))
-      type, val = tokenizer.next()
     elif type == 'OPEN_PAREN':
-      ftype, (type, val) = parseFunc(tokenizer)
-      typelist.append(ftype)
+      typelist.append(parseFunc(tokenizer))
     else:
+      typelist.reverse()
       return StackType(rowvar, typelist), (type, val)
+    type, val = next(tokenizer)
 
 def parseFunc(tokenizer):
-  t1, (type, _) = parseStack(tokenizer)
+  first = next(tokenizer)
+  quantified = None
+  if first == ('WORD', 'forall'):
+    quantified = []
+    type, val = next(tokenizer)
+    while type == 'WORD':
+      quantified.append(('v' if isvaluevar(val) else 'r', val))
+      type, val = next(tokenizer)
+    if type != 'METHOD' or len(quantified) == 0:
+      raise Exception("Invalid type declaration: expected 'forall <vars> .'")
+    first = None
+  t1, (type, _) = parseStack(tokenizer, first)
   if type != 'ARG_ARROW':
-    raise Exception("Invalid type declaration")
+    raise Exception("Invalid type declaration: expected '->'")
   t2, (type, _) = parseStack(tokenizer)
   if type != 'CLOSE_PAREN':
-    raise Exception("Invalid type declaration")
-  return FuncType(t1, t2)
+    raise Exception("Invalid type declaration: expected ')'")
+  ftype = FuncType(t1, t2)
+  if quantified is not None:
+    return Forall(frozenset(quantified), ftype)
+  return ftype
 
 def parseType(tokenizer):
-  type, val = tokenizer.next()
+  type, val = next(tokenizer)
   if type == 'WORD':
-    return TypeName(val)
+    return AtomType(val)
   if type == 'OPEN_PAREN':
     return parseFunc(tokenizer)
-  raise Exception("Invalid type declaration: "+val)
+  raise Exception("Invalid type declaration: "+str(val))
 
 def parseLambda(prefline, tokenizer):
-  type, val = tokenizer.next()
+  type, val = next(tokenizer)
   if type != 'WORD':
-    raise Exception("Missing lambda argument: "+val)
+    raise Exception("Missing lambda argument: "+str(val))
   arg = Word(val)
 
-  next = tokenizer.next()
-  type, val = next
-  if type == 'TYPE':
+  tok = next(tokenizer)
+  if tok[0] == 'TYPE':
     arg.type = parseType(tokenizer)
-    next = None
+    tok = None
 
-  rest, next = parseLine(tokenizer, next)
-  if isinstance(rest, Seq):
-    if prefline: body = Seq(prefline,rest.right)
-    else: body = rest.right
-    lblock = Block([arg],body)
-    return Seq(rest.left, lblock), next
-  else:
-    lblock = Block([arg],prefline)
-    return Seq(rest, lblock), next
+  # the bound value is the rest of this line; the variable's scope is
+  # everything that executes after it: whatever was written to its left on
+  # this line, then the lines that follow the semicolon.
+  value, tok = parseLine(tokenizer, tok, stops=['SEQ'])
+  body = prefline
+  if tok[0] == 'SEQ':
+    rest, tok = parseLine(tokenizer)
+    if body is None: body = rest
+    elif rest is not None: body = Seq(body, rest)
+  return Seq(value, Block([arg],body)), tok
 
 def nodeify(line):
   if len(line) == 0:
@@ -152,16 +171,16 @@ def nodeify(line):
     return line[0]
   return Seq(line[-1],nodeify(line[:-1]))
 
-def parseLine(tokenizer, next=None, stops=[]):
+def parseLine(tokenizer, tok=None, stops=()):
   close_types=['CLOSE_QUOTE', 'CLOSE_BLOCK', 'CLOSE_PAREN', 'EOF']
   line = []
-  if next is None: next = tokenizer.next()
+  if tok is None: tok = next(tokenizer)
   while True:
-    type, val = next
+    type, val = tok
     if (type in close_types) or (type in stops):
-      return nodeify(line), next
+      return nodeify(line), tok
     if type == 'ARG_ARROW':
-      return line, next
+      return line, tok
 
     if type == 'WORD':
       line.append(Word(val))
@@ -179,36 +198,32 @@ def parseLine(tokenizer, next=None, stops=[]):
       if len(line) == 0:
         raise Exception("Nothing to type")
       line[-1].type = parseType(tokenizer)
-    elif type == 'LAMBDA':
-      node, next = parseLambda(nodeify(line), tokenizer)
-      line = [node]
-      continue
-    elif type == 'BIND':
-      node, next = parseLambda(nodeify(line), tokenizer)
+    elif type == 'LAMBDA' or type == 'BIND':
+      node, tok = parseLambda(nodeify(line), tokenizer)
       line = [node]
       continue
     elif type == 'SEQ':
-      right, next = parseLine(tokenizer)
+      right, tok = parseLine(tokenizer)
       if len(line) == 0:
-        line = right
+        line = [right] if right is not None else []
       elif right is not None:
         line = [Seq(nodeify(line),right)]
       continue
     elif type == 'PIPE':
-      right, next = parseLine(tokenizer, stops = ['SEQ', 'PIPE'])
+      right, tok = parseLine(tokenizer, stops = ['SEQ', 'PIPE'])
       if len(line) == 0:
-        line = right
+        line = [right] if right is not None else []
       elif right is not None:
         line = [Pipe(nodeify(line),right)]
       continue
     elif type == 'METHOD':
       if len(line) == 0:
         raise Exception("Missing method receiver")
-      type, val = tokenizer.next()
+      type, val = next(tokenizer)
       if type != "WORD":
         raise Exception("Missing method name")
       line = [Method(nodeify(line),Word(val))]
-    next = tokenizer.next()
+    tok = next(tokenizer)
 
 
 def charIterable(input):

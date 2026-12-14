@@ -96,9 +96,9 @@ Parles has no special syntax for named functions; named functions are just quote
     \swap : (A any any -> A any any)
     [a : any b : any -> b a]
 
-Function type signatures include an initial row type variable before the input and output types. These are necessary to include in order to indicate constraints on the types of related functions (like the arguments to `if`, described below). There is a great deal of redundancy in these kinds of declarations, but a future version of the language should make the variable binding type declaration optional.
+Function type signatures include an initial row type variable before the input and output types. These are necessary to include in order to indicate constraints on the types of related functions (like the arguments to `if`, described below). The rest of each stack is written top first, in the same order as the arguments of a call. The type declaration is optional; `\swap [a b -> b a]` is given the same type by inference.
 
-For consistency with built-in functions like `print`, `+`, and `/%`, variables that hold function values will execute those functions whenever referenced. Thus, passing functions as arguments uniformly requires the use of quoting square brackets (or referencing a function which itself returns a function). We can thus write
+A name bound directly to a quote like this is a _word_, and behaves exactly like a built-in function such as `print`, `+`, or `/%`: it executes whenever it is referenced, and it is polymorphic, so each reference may use it at different types and at a different stack depth. Thus, passing functions as arguments uniformly requires the use of quoting square brackets (or referencing a function which itself returns a function). We can thus write
 
     / swap 3 6
 
@@ -107,6 +107,55 @@ as an equivalent for
     / 6 3
 
 In fact, as far as the type system is concerned, _all_ variables and constants are functions. Non-quote-valued variables are treated as constant functions which take no input, as are literal constant expressions.
+
+Recursion
+=====
+
+A word is in scope inside the quote it is bound to, so a function can call itself:
+
+    \fact [n -> if = n 0 [1] [* n fact - n 1]];
+    \fib [n -> if < n 2 [n] [+ fib - n 1 fib - n 2]];
+    fact 10;
+    fib 20
+
+No type declaration is needed; the type of a recursive word is inferred, and it is just as polymorphic inside its own body as outside. A function whose effect on the stack depends on its argument, such as one that pushes `n` items, has no type and is rejected.
+
+Words that are defined one straight after another, with no other code between the definitions, are also in scope inside each other's quotes, so they can be mutually recursive, and a word may be used by a definition written before it:
+
+    \even [n -> if = n 0 [print "even"] [odd - n 1]];
+    \odd [n -> if = n 0 [print "odd"] [even - n 1]];
+    even 10
+
+Any other code between two definitions ends the group: in `\f [g]; f; \g [1]` the word `g` is not in scope inside `f`, because `f` could otherwise run before `g` exists.
+
+All of this applies only to names bound directly to quotes. One consequence is that such a name cannot be redefined in terms of its previous definition: in `\inc [+ 1]; \inc [inc inc]`, the second `inc` calls itself, not the first. Another is that within a group a word takes precedence over an outer variable of the same name, even in a quote written before the word.
+
+Type Variables and Signatures
+=====
+
+Inside a type declaration, a row variable is any ordinary name in the first position of a stack. A value type variable is written with a leading apostrophe, and `any` is an anonymous type variable, different at each occurrence, whose meaning is left to inference.
+
+    \swap : (A 'x 'y -> A 'y 'x) [a b -> b a]
+
+A declaration on a word is a signature. The quote must really be as general as the signature claims, so declaring `[a b -> b a]` as `(A 'x 'y -> A 'x 'y)` is an error, and so is declaring `[+ 1]` as `(A 'x -> A 'x)`.
+
+Function Arguments
+=====
+
+Whether a variable is a word or a plain value is decided by how it is written, never by what happens to be stored in it. A variable is a word if it is bound directly to a quote, as above, or if it is an argument declared with a function type. Every other variable is a value, and referencing it pushes it, even if it holds a function; the built-in `call` runs a function that is on the stack. These two definitions are equivalent:
+
+    \twice [f : (A -> A) -> f f]
+    \twice [f -> call f call f]
+
+An argument has one type throughout the body that receives it. That is enough for `twice`, but not for a function that uses its argument at two different stack depths or at two different types. For that, declare the argument with `forall`, which makes it a polymorphic word inside the body:
+
+    \ap [f : (forall A . A num -> A num) -> f 1 f 2 3]
+    \each [f : (forall A 'x . A 'x -> A 'x 'x) -> f 1 f "one"]
+
+    ap [+ 1]
+    each [dup]
+
+The caller must then supply a function that is at least that polymorphic. `ap [+ 1]` and `each [x -> x x]` are accepted; `ap [print]` and `each [x -> x 1]` are not. The function has to be supplied as a quote, either a literal or a quote around a polymorphic word (`ap [inc]`), and passed directly: once a quote has been stored in a plain variable or moved by `swap` or `dup` it has a single type and is no longer accepted.
 
 Control Structures
 =====
@@ -125,3 +174,12 @@ The type of `if` is `(A bool (A -> B) (A -> B) -> B)`.
 This could be implemented entirely inside the language, with a custom bool type constructed out of appropriate pair-selecting anonymous function values. While that would be rather inefficient, however, with two closures being generated every time the `if` construct is encountered even though only one of them will ever run, the compiler can recognize references to its built-in `if` function and inline all the code for closures that it knows cannot be called from any other location, resulting in compiled code no different from what you'd get out of a language with a special `if` keyword; this is similar to how the Java compiler handles intrinsic functions.
 
 A future version of the language is planned to include support for continuations, to allow constructing arbitrary control structures in-language.
+
+Running
+=====
+
+The implementation needs Python 3 and nothing else.
+
+    python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py
+
+`python3 ParlesTest.py` runs every program in `tests/` and compares its output with the `.expected` file beside it. `python3 ParlesTypeTest.py` checks inferred types, rejected programs, and results for a table of small programs.

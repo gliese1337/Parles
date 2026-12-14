@@ -43,7 +43,7 @@ def _flatten(node):
     rnodes, rvars, rused = _flatten(node.right)
     return lnodes+rnodes, lvars+rvars, lused|rused
   if isinstance(node, Quote):
-    prelude = map(lambda a: Pop(a.val,a.type), node.args)
+    prelude = [Pop(a.val,a.type) for a in node.args]
     if node.body is None:
       used = set()
       return [Func(node.args,used,prelude)],[],used
@@ -51,7 +51,7 @@ def _flatten(node):
       body, vars, used = _flatten(node.body)
       return [Func(node.args+vars,used,prelude+body)],[],used
   if isinstance(node, Scope):
-    prelude = map(lambda a: Pop(a.val,a.type), node.args)
+    prelude = [Pop(a.val,a.type) for a in node.args]
     if node.body is None:
       return prelude,node.args,set()
     else:

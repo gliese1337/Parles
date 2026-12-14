@@ -2,9 +2,9 @@ from ParlesParser import parse
 from ParlesSimplify import flatten, simplify
 from ParlesCodegen import codegen
 from ParlesBuiltins import typetable
-from ParlesTypeChecker import typecheck, TypeEnv
+from ParlesTypeChecker import typecheck, builtin_env
 
-topenv = TypeEnv().extend(typetable)
+topenv = builtin_env(typetable)
 
 def compile(source):
   ast = simplify(parse(source))
@@ -24,13 +24,17 @@ def link(quots):
     return instr
   def rewriteq(q):
     id, rsize, vsize, instrs, ds = q
-    return Quotation(id, rsize, vsize, map(rewritei, instrs), ds)
-  return map(rewriteq, qlist), imap['main']
+    return Quotation(id, rsize, vsize, [rewritei(i) for i in instrs], ds)
+  return [rewriteq(q) for q in qlist], imap['main']
 
 def serialize(prog, entry):
   return str(entry)+'\n'+'\n'.join(q.serialize() for q in prog)
 
 if __name__ == "__main__":
   import sys
-  _, prog, entry = compile(sys.stdin)
+  from ParlesTypeChecker import ParlesTypeError
+  try:
+    _, prog, entry = compile(sys.stdin)
+  except ParlesTypeError as e:
+    sys.exit("Type error: " + str(e))
   print(serialize(prog, entry))

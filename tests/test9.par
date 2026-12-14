@@ -1,0 +1,5 @@
+\each : (R (forall A 'x . A 'x -> A 'x 'x) -> R num num str str)
+  [f : (forall A 'x . A 'x -> A 'x 'x) -> f 1 f "one function, two types"];
+\ap [f : (forall A . A num -> A num) -> f 1 f 2 3];
+each [dup];
+{n -> ap [+ n]} 10

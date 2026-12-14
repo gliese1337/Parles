@@ -1,0 +1,8 @@
+\fact [n -> if = n 0 [1] [* n fact - n 1]];
+\fib [n -> if < n 2 [n] [+ fib - n 1 fib - n 2]];
+\countdown [n -> if = n 0 [print "liftoff"] [print "tick"; countdown - n 1]];
+\sumto : (A num num -> A num) [n acc -> if = n 0 [acc] [sumto - n 1 + acc n]];
+countdown 3;
+fact 10;
+fib 20;
+sumto 100000 0

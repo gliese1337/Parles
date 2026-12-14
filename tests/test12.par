@@ -1,0 +1,7 @@
+\even [n -> if = n 0 [print "even"] [odd - n 1]];
+\odd [n -> if = n 0 [print "odd"] [even - n 1]];
+\collatz [n steps -> if = n 1 [steps] [next n + steps 1]];
+\next [n steps -> if = % n 2 0 [collatz / n 2 steps] [collatz + * 3 n 1 steps]];
+even 10;
+even 7;
+collatz 27 0

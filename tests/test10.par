@@ -1,0 +1,7 @@
+\adder [n -> [m -> [+ + n m]]];
+\compose [f g -> [call f call g]];
+\a [x -> if < x 10 [+ x 1] [x]];
+\b [a a];
+call call adder 1 2 3;
+call compose [+ 1] [* 2] 5;
+b 9

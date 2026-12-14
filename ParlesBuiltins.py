@@ -7,7 +7,7 @@ optable = {
   '-': pop2+[Instr(('s',0), 'sub', (-1,0), (-1,1))],
   '*': pop2+[Instr(('s',0), 'mul', (-1,0), (-1,1))],
   '/': pop2+[Instr(('s',0), 'div', (-1,0), (-1,1))],
-  '%': pop2+[Instr(('n',0), 'mod', (-1,0), (-1,1))],
+  '%': pop2+[Instr(('s',0), 'mod', (-1,0), (-1,1))],
   '/%': pop2+[Instr(('n',0), 'dmod', (-1,0), (-1,1))],
   '<': pop2+[Instr(('s',0), 'lt', (-1,0), (-1,1))],
   '>': pop2+[Instr(('s',0), 'gt', (-1,0), (-1,1))],
@@ -38,6 +38,10 @@ optable = {
       Instr(('s',0), 'mov', (-1,0), (-3,0))
   ],
   'drop': [Instr(('n',0), 'pop', (-3,0), (-3,0))],
+  'call': [
+      Instr(('r',0), 'pop', (-3,0), (-3,0)),    #retrieve the closure
+      Instr(('n',0), 'call', (-1,0), (-3,0))    #call it
+  ],
   'print': [
       Instr(('r',0), 'pop', (-3,0), (-3,0)),
       Instr(('n',0), 'print', (-1,0), (-3,0))
@@ -54,7 +58,7 @@ typetable = {
   '/': FuncType(  StackType(TypeVar('a'), [AtomType('num'), AtomType('num')]),
                   StackType(TypeVar('a'), [AtomType('num')])),
   '%': FuncType(  StackType(TypeVar('a'), [AtomType('num'), AtomType('num')]),
-                  StackType(TypeVar('a'), [AtomType('num'), AtomType('num')])),
+                  StackType(TypeVar('a'), [AtomType('num')])),
   '/%': FuncType( StackType(TypeVar('a'), [AtomType('num'), AtomType('num')]),
                   StackType(TypeVar('a'), [AtomType('num'), AtomType('num')])),
   '<': FuncType(  StackType(TypeVar('a'), [AtomType('num'), AtomType('num')]),
@@ -71,8 +75,10 @@ typetable = {
                   StackType(TypeVar('b'),[])),
   'swap': FuncType(StackType(TypeVar('a'), [TypeVar('b'), TypeVar('c')]),
                    StackType(TypeVar('a'), [TypeVar('c'), TypeVar('b')])),
-  'dup': FuncType(StackType(TypeVar('a'), [TypeVar('b'), TypeVar('c')]),
-                   StackType(TypeVar('a'), [TypeVar('b')])),
+  'dup': FuncType(StackType(TypeVar('a'), [TypeVar('b')]),
+                   StackType(TypeVar('a'), [TypeVar('b'), TypeVar('b')])),
+  'call': FuncType(StackType(TypeVar('a'), [FuncType(StackType(TypeVar('a'),[]),StackType(TypeVar('b'),[]))]),
+                   StackType(TypeVar('b'), [])),
   'drop': FuncType(StackType(TypeVar('a'), [TypeVar('b')]), StackType(TypeVar('a'), [])),
   'print': FuncType(StackType(TypeVar('a'), [AtomType('str')]), StackType(TypeVar('a'),[]))
 }

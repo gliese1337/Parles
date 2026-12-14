@@ -45,7 +45,7 @@ optable = {
   'add': lambda s, a, b: (s, a + b),
   'sub': lambda s, a, b: (s, a - b),
   'mul': lambda s, a, b: (s, a * b),
-  'div': lambda s, a, b: (s, a / b),
+  'div': lambda s, a, b: (s, a // b),
   'mod': lambda s, a, b: (s, a % b),
   'lt': lambda s, a, b: (s, 1 if a < b else 0),
   'gt': lambda s, a, b: (s, 1 if a > b else 0),

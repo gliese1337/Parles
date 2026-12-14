@@ -1,113 +1,189 @@
 Compiled program:
-	map of proc IDs to quotation objects
+	list of quotations
+	index of the entry quotation ("main")
 
 Quotation:
-	# of registers
-	# of downvars
+	# of registers (2 scratch registers, then one per local variable)
+	# of captured variables
+	# of environment links to skip when closing over it (dskip)
 	List of instructions
 
 Closure:
-	Proc ID
-	Access link
+	Quotation
+	Access link (the environment it was closed over)
 
 Activation Record:
-	Access link to downvar Environment
+	Environment
 	Register file
 	Quotation
 	Return Record
 	Return Instruction Pointer
 
 Environment:
-	Access link
+	Access link (parent environment)
 	Array of variables
+
+	The global environment has no parent; its variables are the
+	program's quotations.
+
+	Calling a closure makes a new environment below its access link
+	only if its quotation has captured variables. Otherwise the frame
+	runs directly in the access link's environment.
 
 Machine State:
 	Activation Record
 	Instruction Pointer
-	Stack Pointer
-	
+	Data Stack
+
+Instruction:
+	dest = op arg1 arg2
+	dest:
+		s      push the result on the data stack
+		rN     store in register N
+		vN     store in variable N of this frame's environment
+		n      discard
+	arg:
+		#N     constant number
+		"B64   constant string
+		rN     register N
+		[L]N   variable N of the environment L links up from this frame's
+
+
+Passes:
+	parse        source -> AST
+	alphavary    rename every bound variable to name:N; fix scopes
+	             (a word is in scope in its own quote and in the quotes
+	             of the words defined straight after or before it)
+	merge        fold a scope that starts another scope's body into it
+	typecheck    infer types; mark each variable as a word or a value
+	             (a group of definitions is split into sets of mutually
+	             dependent words, solved in dependency order)
+	flatten      AST -> one Func (variables, names used, list of nodes)
+	             per quotation, with enclosed blocks spliced in
+	codegen      Func -> Quotation
+	link         replace quotation names with indices into the program
+
+
+Variables:
+	Every variable belongs to the quotation whose body binds it; blocks
+	and parens do not get frames of their own.
+
+	captured   used inside a quote nested in the owner
+	           -> a slot in the owner's environment
+	local      everything else that is used
+	           -> a register of the owner's frame
+	unused     no storage; binding it just pops
+
+	The type checker decides what a reference does:
+	word       bound directly to a quote, or an argument declared with a
+	           function type. A reference calls it.
+	value      anything else. A reference pushes it, even if it holds a
+	           closure; `call` runs a closure that is on the stack.
+
+Recursion:
+	\name [...] compiles to "make the closure, then store it in name".
+	alphavary puts name in scope inside the quote as well as after it.
+	A quote that uses its own name therefore captures name, which makes
+	name a captured variable of the owner, and the closure is made over
+	the owner's environment, the one holding name's slot. The slot is
+	empty when the closure is made and filled by the store that
+	follows; it is only read when the closure runs, which is later.
+	Nothing else is needed.
+
+	Mutual recursion works the same way. In
+		\f [...]; \g [...]; ...
+	alphavary puts g in scope inside f's quote too. f's quote then
+	captures g, a variable of the same owner, whose slot is filled two
+	instructions after f's closure is made. This is only allowed for
+	definitions that follow one another directly, so nothing can run,
+	and so nothing can read an empty slot, in between.
+
+Levels:
+	depth      # of environments between the current frame's
+	           environment and the global one (compile-time constant
+	           for each quotation)
+	level      of a captured variable: depth of the environment that
+	           holds it
+
+	main is closed over the global environment:
+		depth(main) = 1 if main has captured variables else 0
+		level of main's captured variables = 1
+
+	for a quote q made in a frame at depth d:
+		access = max level of the outer variables q uses (0 if none)
+		dskip(q) = d - access
+		level of q's captured variables = access + 1
+		depth(q) = access + 1 if q has captured variables else access
+
+	in a frame at depth d:
+		a captured variable at level l is [d - l]index
+		a quotation (in the global environment) is [d]index
+
 
 To Compile A Quotation:
-	Uniquify variables
-	Label upvars with their depth
-	Separate herevars and downvars
-	set rp = 0
-	for word in body:
-		if word is primitive c:
-			emit "push c"
-		elif word is quotation q:
-			qlabel = compile(q)
-			//"close" makes a closure by associating qlabel with an access link
-			emit "push close qlabel" 
-		elif word is var x:Value:
-			emit "push %x"
-		elif word is \x:
-			emit "%x = pop"
-		elif word is operator op:
-			emit op(rp)
-			rp += op_inc
-		elif word is var x:Quote:
-			emit call x
-	
-	Merge herevars into registers
-	
-	replace:
-		push {x}
-		y = pop
-	with:
-		y = {x}
-	
-	replace:
-		x = pop
-		{. = .}*
-		push x
-	with:
-		x = top
-	
-	for all unused registers & x:
-		replace "x = pop" with "pop"
-		replace "x = {y}" with _
-	
-	replace:
-		call {x}
-		END
-	and:
-		call {x}
-		jmp END
-	with:
-		tail {x}
+	Separate local and captured variables, assign registers and slots
+	for node in body:
+		if node is literal c:
+			emit "s = mov c"
+		elif node is \x (binding):
+			if x is unused:    emit "n = pop"
+			elif x is local:   emit "%x = pop"      //register
+			else:              emit "v%x = pop"     //own environment
+		elif node is var x, a value:
+			emit "s = mov %x"
+		elif node is var x, a word:
+			emit "n = call %x"
+		elif node is built-in op:
+			emit op's instructions (below)
+		elif node is quotation q:
+			if q is just [x], x a word whose variable is already set:
+				emit "s = mov %x"       //push the function itself
+				//(not set yet: x is this frame's and is bound later,
+				// i.e. q is x's own definition or an earlier one
+				// in the same group)
+			else:
+				compile(q)
+				//"clos" makes a closure by associating q with an access link
+				emit "s = clos [depth]q"
 
-inc when: 2
-compile when(rp):
-	endlabel = genlabel()
-    emit $rp = pop //bool
-	emit $rp+1 = pop //if
-	emit "jz $rp, endlabel"
-	emit "call $rp+1"
-	emit "endlabel:"
-	
-inc if: 3
-compile if(rp):
-	elselabel = genlabel()
-	endlabel = genlabel()
-    emit $rp = pop //bool
-	emit $rp+1 = pop //if
-	emit $rp+2 = pop //else
-	emit "jz $rp, elselabel"
-	emit "call $rp+1"
-	emit "jmp endlabel"
-	emit "elselabel:"
-	emit "call $rp+2"
-	emit "endlabel:"
+	Peephole, applied to the finished list:
+		replace:
+			s = mov {x}
+			y = pop
+		with:
+			y = mov {x}
+		(dropped entirely when y is n)
+	Nothing coarser is safe: any instruction in between may push, pop
+	or jump.
 
-inc +: 2
-compile +(rp):
-    emit $rp = pop
-	emit $rp+1 = pop
-	emit push add $rp, $rp+1
+Tail calls:
+	Not a compile-time rewrite. The VM treats a call executed as the
+	last instruction of a quotation as a tail call: the new frame
+	returns to the caller's caller.
 
-inc divmod: 2
-compile divmod(rp):
-	emit $rp = pop
-	emit $rp+1 = pop
-	emit divmod $rp, $rp+1
+
+Built-in ops use registers 0 and 1 as scratch.
+
+compile call:
+	r0 = pop        //closure
+	n = call r0
+
+compile if:
+	r0 = pop        //bool
+	r1 = pop        //then
+	n = jz r0 #3    //skip to the else branch
+	n = pop         //discard else
+	n = call r1
+	n = jmp #2      //skip the else branch
+	r1 = pop        //else
+	n = call r1     //last instruction: a tail call if "if" ends the quotation
+
+compile +:
+	r0 = pop
+	r1 = pop
+	s = add r0 r1
+
+compile /%:
+	r0 = pop
+	r1 = pop
+	n = dmod r0 r1  //pushes both results itself

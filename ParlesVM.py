@@ -54,8 +54,7 @@ def run(qlist, entry):
     elif dtype == 'n':
       pass
 
-    #print '\t', state.instr, '\t', state.frame.rfile
-    #print list(iter_stack(state.stack))
+
 
   return list(iter_stack(state.stack))
 
@@ -64,7 +63,7 @@ def parse_arg(arg):
     return (-2, int(arg[1:]))
   if arg[0] == '"':
     from base64 import b64decode
-    return (-2, b64decode(arg[1:]))
+    return (-2, b64decode(arg[1:]).decode('utf-8'))
   if arg[0] == 'r':
     return (-1, int(arg[1:]))
   return tuple(map(int, arg[1:].split(']')))
@@ -88,10 +87,12 @@ def parse_instr(line):
   return Instr(dest, op, arg1, arg2)
 
 def load(lines):
-  entry = int(lines.next())
+  lines = iter(lines)
+  entry = int(next(lines))
   quots, instrs = [], None
   rsize, vsize, dskip = 0, 0, 0
-  for line in map(lambda l: l.strip(), lines):
+  for line in (l.strip() for l in lines):
+    if not line: continue
     if line[0] == 'q':
       if instrs is not None:
         quots.append(Quotation("", rsize, vsize, instrs, dskip))
