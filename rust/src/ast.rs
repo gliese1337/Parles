@@ -16,6 +16,10 @@ pub struct Word {
 pub enum Lit {
     Num(i64),
     Str(String),
+    /// A string with printf directives (see format.rs).  It is not a value
+    /// but code: it takes one argument for each directive and leaves the
+    /// formatted string.
+    Fmt(String),
 }
 
 #[derive(Clone, Debug)]
@@ -91,18 +95,102 @@ impl Node {
 
 /// The members of a chain of plain Seq nodes, in execution order.
 pub fn flat(node: &Node) -> Vec<&Node> {
-    fn walk<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+    let mut out = Vec::new();
+    let mut work = vec![node];
+    while let Some(node) = work.pop() {
         match node {
             Node::Sequence(s) if s.kind == SeqKind::Seq => {
-                walk(&s.left, out);
-                walk(&s.right, out);
+                work.push(&s.right);
+                work.push(&s.left);
             }
             _ => out.push(node),
         }
     }
-    let mut out = Vec::new();
-    walk(node, &mut out);
     out
+}
+
+// ---------------------------------------------------------------- deep trees
+//
+// A program of n statements is a tree n levels deep: each `;` nests what
+// follows it, and each `\name` nests the rest of its scope in a block.  The
+// compiler therefore never recurses along the tail of a sequence or into the
+// scope that ends one, and the same goes for freeing a tree, which the
+// compiler-generated drop code would do by recursion.
+
+/// Does freeing this node take more than a fixed amount of recursion?
+fn deep(node: &Node) -> bool {
+    match node {
+        Node::Sequence(_) => true,
+        Node::Scope(s) => s.body.is_some(),
+        Node::Word(_) | Node::Literal(_) => false,
+    }
+}
+
+/// Moves a node out of its box, leaving `Node::nothing()` (which owns no
+/// memory) in its place.
+fn take(node: &mut Node) -> Node {
+    std::mem::replace(node, Node::nothing())
+}
+
+fn detach(node: &mut Node, work: &mut Vec<Node>) {
+    match node {
+        Node::Sequence(s) => s.detach(work),
+        Node::Scope(s) => s.detach(work),
+        Node::Word(_) | Node::Literal(_) => {}
+    }
+}
+
+/// Frees nodes without recursion: each node's deep children are moved to the
+/// work list before the node itself is dropped.
+fn dismantle(mut work: Vec<Node>) {
+    while let Some(mut node) = work.pop() {
+        detach(&mut node, &mut work);
+    }
+}
+
+impl Sequence {
+    fn detach(&mut self, work: &mut Vec<Node>) {
+        for child in [&mut self.left, &mut self.right] {
+            if deep(child) {
+                work.push(take(child));
+            }
+        }
+    }
+
+    /// The parts of a sequence, by value.  (A type with a `Drop`
+    /// implementation cannot be taken apart by pattern matching.)
+    pub fn into_parts(mut self) -> (SeqKind, Node, Node) {
+        (self.kind, take(&mut self.left), take(&mut self.right))
+    }
+}
+
+impl Scope {
+    fn detach(&mut self, work: &mut Vec<Node>) {
+        if self.body.as_deref().map_or(false, deep) {
+            work.extend(self.body.take().map(|b| *b));
+        }
+    }
+
+    /// The parts of a scope, by value.
+    pub fn into_parts(mut self) -> (ScopeKind, Vec<Word>, Option<Node>) {
+        (self.kind, std::mem::take(&mut self.args), self.body.take().map(|b| *b))
+    }
+}
+
+impl Drop for Sequence {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        self.detach(&mut work);
+        dismantle(work);
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        self.detach(&mut work);
+        dismantle(work);
+    }
 }
 
 /// Is `node` a quote that the scope `nxt`, which runs straight after it,

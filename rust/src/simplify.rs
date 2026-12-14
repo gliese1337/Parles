@@ -1,8 +1,9 @@
 //! Tree simplification before type checking, and flattening after it.
+//!
+//! Neither recurses along a sequence or into the scope that ends one (see
+//! "deep trees" in ast.rs).
 
-use crate::alphavary::alphavary;
-use crate::ast::{Flat, Func, Node, Scope, ScopeKind, Sequence, Word};
-use crate::Error;
+use crate::ast::{Flat, Func, Node, Scope, ScopeKind, SeqKind, Word};
 use std::collections::BTreeSet;
 
 /// Dissolves the scopes that run first in `node`: a block or paren there is
@@ -11,14 +12,16 @@ use std::collections::BTreeSet;
 /// and whether anything changed.
 fn hoist(node: Option<Node>) -> (Option<Node>, Vec<Word>, bool) {
     match node {
-        Some(Node::Sequence(Sequence { kind, left, right })) => {
-            let (nleft, args, changed) = hoist(Some(*left));
+        Some(Node::Sequence(s)) => {
+            let (kind, left, right) = s.into_parts();
+            let (nleft, args, changed) = hoist(Some(left));
             // a dissolved scope with no body leaves nothing to run
             let nleft = nleft.unwrap_or_else(Node::nothing);
-            (Some(Node::Sequence(Sequence { kind, left: Box::new(nleft), right })), args, changed)
+            (Some(Node::sequence(kind, nleft, right)), args, changed)
         }
-        Some(Node::Scope(Scope { kind, mut args, body })) if kind != ScopeKind::Quote => {
-            let (nnode, nargs, _) = hoist(body.map(|b| *b));
+        Some(Node::Scope(s)) if s.kind != ScopeKind::Quote => {
+            let (_, mut args, body) = s.into_parts();
+            let (nnode, nargs, _) = hoist(body);
             args.extend(nargs);
             (nnode, args, true)
         }
@@ -32,71 +35,75 @@ fn hoist(node: Option<Node>) -> (Option<Node>, Vec<Word>, bool) {
 /// at: those inside a scope's body are left as they are unless they run first
 /// in it.
 pub fn merge(node: Node) -> Node {
-    match node {
-        Node::Sequence(Sequence { kind, left, right }) => Node::Sequence(Sequence {
-            kind,
-            left: Box::new(merge(*left)),
-            right: Box::new(merge(*right)),
-        }),
-        Node::Scope(Scope { kind, mut args, body }) => {
-            let (nbody, nargs, _) = hoist(body.map(|b| *b));
-            args.extend(nargs);
-            Node::Scope(Scope { kind, args, body: nbody.map(Box::new) })
+    // down the sequence to its last member, without recursion
+    let mut before: Vec<(SeqKind, Node)> = Vec::new();
+    let mut node = node;
+    let mut merged = loop {
+        match node {
+            Node::Sequence(s) => {
+                let (kind, left, right) = s.into_parts();
+                before.push((kind, merge(left)));
+                node = right;
+            }
+            Node::Scope(s) => {
+                let (kind, mut args, body) = s.into_parts();
+                let (nbody, nargs, _) = hoist(body);
+                args.extend(nargs);
+                break Node::scope(kind, args, nbody);
+            }
+            other => break other,
         }
-        other => other,
+    };
+    while let Some((kind, left)) = before.pop() {
+        merged = Node::sequence(kind, left, merged);
     }
+    merged
 }
 
-pub fn simplify(node: Option<Node>) -> Result<Option<Node>, Error> {
-    match node {
-        Some(node) => Ok(Some(merge(alphavary(&node)?))),
-        None => Ok(None),
-    }
+/// The code that takes the arguments of a scope off the stack.
+fn pops(scope: &Scope) -> impl Iterator<Item = Flat> + '_ {
+    scope.args.iter().map(|a| Flat::Pop(a.clone()))
 }
 
-/// Returns (body, variables bound in this function, names used).
-fn flatten_node(node: &Node) -> (Vec<Flat>, Vec<Word>, BTreeSet<String>) {
-    match node {
-        Node::Word(w) => {
-            (vec![Flat::Word(w.val.clone())], Vec::new(), BTreeSet::from([w.val.clone()]))
-        }
-        Node::Sequence(s) => {
-            let (mut nodes, mut vars, mut used) = flatten_node(&s.left);
-            let (rnodes, rvars, rused) = flatten_node(&s.right);
-            nodes.extend(rnodes);
-            vars.extend(rvars);
-            used.extend(rused);
-            (nodes, vars, used)
-        }
-        Node::Scope(s) => {
-            let mut body: Vec<Flat> = s.args.iter().map(|a| Flat::Pop(a.clone())).collect();
-            let mut bound = s.args.clone();
-            let mut used = BTreeSet::new();
-            if let Some(b) = &s.body {
-                let (nodes, vars, u) = flatten_node(b);
-                body.extend(nodes);
-                bound.extend(vars);
-                used = u;
+/// Adds the code of `node` to the function `out`.
+fn flatten_into(node: &Node, out: &mut Func) {
+    let mut work = vec![node];
+    while let Some(node) = work.pop() {
+        match node {
+            Node::Word(w) => {
+                out.body.push(Flat::Word(w.val.clone()));
+                out.used.insert(w.val.clone());
             }
-            if s.kind == ScopeKind::Quote {
-                let func = Func { vars: bound, used: used.clone(), body };
-                (vec![Flat::Func(func)], Vec::new(), used)
-            } else {
-                (body, bound, used)
+            Node::Sequence(s) => {
+                work.push(&s.right);
+                work.push(&s.left);
             }
+            Node::Scope(s) if s.kind == ScopeKind::Quote => {
+                let mut func =
+                    Func { vars: s.args.clone(), used: BTreeSet::new(), body: pops(s).collect() };
+                if let Some(body) = &s.body {
+                    flatten_into(body, &mut func);
+                }
+                out.used.extend(func.used.iter().cloned());
+                out.body.push(Flat::Func(func));
+            }
+            Node::Scope(s) => {
+                // dissolved: its variables become the function's
+                out.body.extend(pops(s));
+                out.vars.extend(s.args.iter().cloned());
+                work.extend(s.body.as_deref());
+            }
+            Node::Literal(l) => out.body.push(Flat::Literal(l.val.clone())),
         }
-        Node::Literal(l) => (vec![Flat::Literal(l.val.clone())], Vec::new(), BTreeSet::new()),
     }
 }
 
 /// The program as one function, with every scope that is not a quote
 /// dissolved into the function it runs in.
 pub fn flatten(node: Option<&Node>) -> Func {
-    match node {
-        Some(node) => {
-            let (body, vars, used) = flatten_node(node);
-            Func { vars, used, body }
-        }
-        None => Func { vars: Vec::new(), used: BTreeSet::new(), body: Vec::new() },
+    let mut func = Func { vars: Vec::new(), used: BTreeSet::new(), body: Vec::new() };
+    if let Some(node) = node {
+        flatten_into(node, &mut func);
     }
+    func
 }

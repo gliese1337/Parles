@@ -1,0 +1,9 @@
+#; "A comment takes out the next node: a word, a literal, or everything in a bracket."
+\double [* 2];
+#; {
+    \double [* 3];
+    print "this block is commented out"
+}
+print "%d" double #; 100 21;
+#; #; these two
++ 1 #; (but not the two after this) 2 3

@@ -1,6 +1,8 @@
-//! Compiles and runs every program in ../tests, through the same two-process
-//! pipeline as the command line (parlesc | parlesvm), and compares what it
-//! prints with the .expected file beside it.
+//! Compiles and runs every program in ../tests (the programs shared with the
+//! Python implementation) and in tests/programs (those that use syntax only
+//! this implementation has), through the same two-process pipeline as the
+//! command line (parlesc | parlesvm), and compares what it prints with the
+//! .expected file beside it.
 //!
 //! Set PARLES_UPDATE=1 to rewrite the .expected files instead.
 
@@ -36,17 +38,21 @@ fn execute(source: &Path) -> String {
 
 #[test]
 fn programs() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tests");
-    let mut sources: Vec<PathBuf> = fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("cannot list {}: {}", dir.display(), e))
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().map_or(false, |ext| ext == "par"))
-        .collect();
-    sources.sort_by_key(|p| {
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        (name.len(), name)
-    });
-    assert!(!sources.is_empty(), "no programs in {}", dir.display());
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources: Vec<PathBuf> = Vec::new();
+    for dir in [here.join("..").join("tests"), here.join("tests").join("programs")] {
+        let mut found: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("cannot list {}: {}", dir.display(), e))
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().map_or(false, |ext| ext == "par"))
+            .collect();
+        found.sort_by_key(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name.len(), name)
+        });
+        assert!(!found.is_empty(), "no programs in {}", dir.display());
+        sources.extend(found);
+    }
 
     let update = std::env::var_os("PARLES_UPDATE").is_some();
     let mut failed = Vec::new();

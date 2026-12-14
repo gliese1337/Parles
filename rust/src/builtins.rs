@@ -37,6 +37,11 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         ">" => binary(Dest::Stack, Op::Gt),
         "=" => binary(Dest::Stack, Op::Eq),
         "not" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Not, 0)],
+        "and" => binary(Dest::Stack, Op::And),
+        "or" => binary(Dest::Stack, Op::Or),
+        // booleans are the numbers 1 and 0 at run time
+        "#t" => vec![Instr::new(Dest::Stack, Op::Mov, offset(1), Arg::Unused)],
+        "#f" => vec![Instr::new(Dest::Stack, Op::Mov, offset(0), Arg::Unused)],
         "if" => vec![
             pop(Dest::Reg(0)), // retrieve the boolean
             pop(Dest::Reg(1)), // retrieve the "if" closure
@@ -91,6 +96,10 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         (">", compare()),
         ("=", compare()),
         ("not", func("a", vec![boolean()], "a", vec![boolean()])),
+        ("and", func("a", vec![boolean(), boolean()], "a", vec![boolean()])),
+        ("or", func("a", vec![boolean(), boolean()], "a", vec![boolean()])),
+        ("#t", func("a", vec![], "a", vec![boolean()])),
+        ("#f", func("a", vec![], "a", vec![boolean()])),
         ("if", func("a", vec![branch(), branch(), boolean()], "b", vec![])),
         (
             "swap",

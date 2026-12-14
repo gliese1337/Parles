@@ -12,6 +12,10 @@
 //! `vN` (a captured variable of the frame's own environment) or `n` (none).
 //! An argument is `#N` (an integer), `"...` (a string, base64), `rN` (a
 //! register) or `[D]N` (variable N of the environment D links up the chain).
+//!
+//! Most operations take their operands from their arguments.  `pop` takes
+//! the top of the stack, `dmod` pushes two results itself, and `fmt` pops one
+//! value for each directive of the format string that is its argument.
 
 use crate::ast::Lit;
 use crate::base64;
@@ -53,9 +57,15 @@ pub enum Op {
     Print,
     Call,
     Pop,
+    And,
+    Or,
+    /// Format: the first argument is the format string; an argument for each
+    /// of its directives is popped from the stack, the first directive's
+    /// first.
+    Fmt,
 }
 
-const OPS: [(Op, &str); 17] = [
+const OPS: [(Op, &str); 20] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -73,6 +83,9 @@ const OPS: [(Op, &str); 17] = [
     (Op::Print, "print"),
     (Op::Call, "call"),
     (Op::Pop, "pop"),
+    (Op::And, "and"),
+    (Op::Or, "or"),
+    (Op::Fmt, "fmt"),
 ];
 
 impl Op {
@@ -103,7 +116,9 @@ impl fmt::Display for Arg {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Arg::Unused => Ok(()),
-            Arg::Const(Lit::Str(s)) => write!(f, "\"{}", base64::encode(s.as_bytes())),
+            Arg::Const(Lit::Str(s)) | Arg::Const(Lit::Fmt(s)) => {
+                write!(f, "\"{}", base64::encode(s.as_bytes()))
+            }
             Arg::Const(Lit::Num(n)) => write!(f, "#{}", n),
             Arg::Reg(n) => write!(f, "r{}", n),
             Arg::Display(depth, index) => write!(f, "[{}]{}", depth, index),

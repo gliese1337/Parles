@@ -30,10 +30,11 @@
 //! *expected* type, which is what lets a polymorphic function be supplied
 //! where a less polymorphic one is wanted but not the reverse.
 
-use crate::ast::{flat, islet, letchain, node_id, Node, Scope, ScopeKind, SeqKind};
+use crate::ast::{flat, islet, letchain, node_id, Lit, Node, Scope, ScopeKind, SeqKind};
+use crate::format::{self, ArgType};
 use crate::types::{FuncType, Key, Kind, Name, StackType, Type, VarSet};
 use crate::Error;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -64,25 +65,80 @@ impl Binding {
     }
 }
 
+/// The variables in scope, in levels.
+///
+/// A level can be added to while only the code that made it holds it: the
+/// scopes that follow one another down a program (see `Checker::infer`) and
+/// the words of a group of definitions share a level, so that the number of
+/// levels to search follows the nesting of the source and not its length.
 pub struct Env {
     parent: Option<Rc<Env>>,
-    table: HashMap<String, Rc<Binding>>,
+    table: RefCell<HashMap<String, Rc<Binding>>>,
+    /// the bindings of this level whose types may have free variables
+    open: RefCell<Vec<Rc<Binding>>>,
 }
 
 impl Env {
-    fn lookup(&self, name: &str) -> Option<&Rc<Binding>> {
+    fn lookup(&self, name: &str) -> Option<Rc<Binding>> {
         let mut e = Some(self);
         while let Some(env) = e {
-            if let Some(b) = env.table.get(name) {
-                return Some(b);
+            if let Some(b) = env.table.borrow().get(name) {
+                return Some(b.clone());
             }
             e = env.parent.as_deref();
         }
         None
     }
 
-    fn extend(env: &Rc<Env>, table: HashMap<String, Rc<Binding>>) -> Rc<Env> {
-        Rc::new(Env { parent: Some(env.clone()), table })
+    fn extend(env: &Rc<Env>, bindings: Vec<(String, Rc<Binding>)>) -> Rc<Env> {
+        let level = Env {
+            parent: Some(env.clone()),
+            table: RefCell::new(HashMap::new()),
+            open: RefCell::new(Vec::new()),
+        };
+        level.add(bindings);
+        Rc::new(level)
+    }
+
+    fn add(&self, bindings: Vec<(String, Rc<Binding>)>) {
+        for (name, b) in bindings {
+            if !b.closed() {
+                self.open.borrow_mut().push(b.clone());
+            }
+            self.table.borrow_mut().insert(name, b);
+        }
+    }
+}
+
+/// Are all the variables written in a type among `quantified`?  The
+/// substitution is not consulted, so the answer holds whatever is learnt
+/// later (or forgotten, see `Checker::undo`): quantified variables are never
+/// given a value.
+fn closed_type(t: &Type, quantified: &VarSet, inner: &[&VarSet]) -> bool {
+    let has = |kind: Kind, name: &Name| {
+        let key = (kind, name.clone());
+        quantified.contains(&key) || inner.iter().any(|vars| vars.contains(&key))
+    };
+    let stack = |s: &StackType, inner: &[&VarSet]| {
+        has(Kind::Row, &s.row) && s.top.iter().all(|x| closed_type(x, quantified, inner))
+    };
+    match t {
+        Type::Var(name) => has(Kind::Value, name),
+        Type::Skolem(_) => false,
+        Type::Atom(_) => true,
+        Type::Func(f) => stack(&f.input, inner) && stack(&f.output, inner),
+        Type::Forall(vars, f) => {
+            let mut inner = inner.to_vec();
+            inner.push(vars);
+            stack(&f.input, &inner) && stack(&f.output, &inner)
+        }
+    }
+}
+
+impl Binding {
+    /// Is it certain that the type has no free variables?
+    fn closed(&self) -> bool {
+        closed_type(&self.ty, &self.quantified, &[])
     }
 }
 
@@ -97,7 +153,7 @@ pub fn builtin_env(typetable: Vec<(&'static str, FuncType)>) -> Rc<Env> {
             (name.to_string(), Binding::word(t, vars))
         })
         .collect();
-    Rc::new(Env { parent: None, table })
+    Rc::new(Env { parent: None, table: RefCell::new(table), open: RefCell::new(Vec::new()) })
 }
 
 // ---------------------------------------------------------------- state
@@ -126,6 +182,8 @@ pub struct Checker {
     vsub: HashMap<Name, Type>,
     /// row variable -> stack
     rsub: HashMap<Name, StackType>,
+    /// the variables given a value so far, in order (see `undo`)
+    trail: Vec<Key>,
     /// rigid row names
     row_skolems: HashSet<Name>,
     /// identity of a binder -> Binding, for words whose group is done
@@ -144,6 +202,7 @@ impl Checker {
             count: 0,
             vsub: HashMap::new(),
             rsub: HashMap::new(),
+            trail: Vec::new(),
             row_skolems: HashSet::new(),
             solved: HashMap::new(),
         }
@@ -159,6 +218,19 @@ impl Checker {
     }
 
     // ------------------------------------------------------------ substitution
+
+    /// Forgets the values of the variables that were given one since the
+    /// trail was `mark` long, which puts the substitution back as it was
+    /// then.  (A variable is only ever given a value once.)
+    fn undo(&mut self, mark: usize) {
+        for (kind, name) in self.trail.drain(mark..) {
+            if kind == Kind::Row {
+                self.rsub.remove(&name);
+            } else {
+                self.vsub.remove(&name);
+            }
+        }
+    }
 
     fn vprune(&self, t: &Type) -> Type {
         let mut t = t;
@@ -262,7 +334,7 @@ impl Checker {
         let mut e = env;
         // the outermost table holds only closed built-ins
         while let Some(parent) = &e.parent {
-            for b in e.table.values() {
+            for b in e.open.borrow().iter() {
                 acc.extend(self.free(&b.ty).into_iter().filter(|k| !b.quantified.contains(k)));
             }
             e = parent;
@@ -409,6 +481,7 @@ impl Checker {
                         self.show(&b)
                     ));
                 }
+                self.trail.push((Kind::Value, x.clone()));
                 self.vsub.insert(x.clone(), b.clone());
                 Ok(())
             }
@@ -558,9 +631,11 @@ impl Checker {
                     self.show_stack(&qrest)
                 ));
             }
+            self.trail.push((Kind::Row, prest.row.clone()));
             self.rsub.insert(prest.row, qrest);
             Ok(())
         } else if qrest.top.is_empty() && !self.row_skolems.contains(&qrest.row) {
+            self.trail.push((Kind::Row, qrest.row.clone()));
             self.rsub.insert(qrest.row, prest);
             Ok(())
         } else {
@@ -667,18 +742,18 @@ impl Checker {
         Ok(FuncType { input: f.input, output: g.output })
     }
 
-    /// Stack effect of a scope: popping its arguments, then running its body.
-    /// `bound`, if given, is the binding for the first argument, which is not
-    /// popped (see infer_let).
-    fn scope_effect(
+    /// The bindings of the arguments of a scope and the types of the
+    /// arguments it pops.  `bound`, if given, is the binding for the first
+    /// argument, which is not popped (it is a word defined by the quote
+    /// before the scope).
+    fn scope_bindings(
         &mut self,
         node: &Scope,
-        env: &Rc<Env>,
         records: &mut Records,
         bound: Option<Rc<Binding>>,
-    ) -> Check<FuncType> {
+    ) -> (Vec<(String, Rc<Binding>)>, Vec<Type>) {
         let mut names = HashMap::new();
-        let mut table = HashMap::new();
+        let mut bindings = Vec::with_capacity(node.args.len());
         let mut argtypes = Vec::new();
         let mut bound = bound;
         for (i, a) in node.args.iter().enumerate() {
@@ -696,33 +771,56 @@ impl Checker {
                     }
                 }
             };
-            table.insert(a.val.clone(), b.clone());
+            bindings.push((a.val.clone(), b.clone()));
             records.push((a.val.clone(), b));
         }
-        let body = self.infer(node.body.as_deref(), &Env::extend(env, table), records)?;
+        (bindings, argtypes)
+    }
+
+    /// Leaves a scope: its stack effect is popping its arguments, then
+    /// running its body.
+    fn scope_exit(
+        &mut self,
+        kind: ScopeKind,
+        argtypes: Vec<Type>,
+        body: FuncType,
+    ) -> Check<FuncType> {
         let mut inp = self.sprune(&body.input);
-        if node.kind == ScopeKind::Paren && !inp.top.is_empty() {
+        if kind == ScopeKind::Paren && !inp.top.is_empty() {
             return Err("Paren bodies cannot require arguments".to_string());
         }
         inp.top.extend(argtypes.into_iter().rev());
         Ok(FuncType { input: inp, output: body.output })
     }
 
-    /// A quote followed immediately by the scope that binds it: the
-    /// definition of a word.  The word's type is worked out along with the
-    /// rest of its group when the first definition of the group is reached.
-    fn infer_let(
+    /// Stack effect of a scope.
+    fn scope_effect(
+        &mut self,
+        node: &Scope,
+        env: &Rc<Env>,
+        records: &mut Records,
+        bound: Option<Rc<Binding>>,
+    ) -> Check<FuncType> {
+        let (bindings, argtypes) = self.scope_bindings(node, records, bound);
+        let inside = Env::extend(env, bindings);
+        let body = self.infer(node.body.as_deref(), &inside, records)?;
+        self.scope_exit(node.kind, argtypes, body)
+    }
+
+    /// The binding of a word: `binder` is the scope that binds the quote
+    /// before it.  The word's type is worked out along with the rest of its
+    /// group when the first definition of the group is reached.
+    fn let_binding(
         &mut self,
         quote: &Scope,
         binder: &Scope,
         env: &Rc<Env>,
         records: &mut Records,
-    ) -> Check<FuncType> {
+    ) -> Check<Option<Rc<Binding>>> {
         if !self.solved.contains_key(&node_id(binder)) {
             self.solve_group(&letchain(quote, binder), env, records)?;
         }
-        let bound = self.solved.remove(&node_id(binder));
-        self.scope_effect(binder, env, records, bound)
+        Ok(self.solved.remove(&node_id(binder)))
     }
 
     /// Find the types of a group of word definitions (see `ast::letchain`).
@@ -753,16 +851,17 @@ impl Checker {
                 d
             })
             .collect();
-        let mut env = env.clone();
+        // the words solved so far
+        let env = Env::extend(env, Vec::new());
         for comp in components(&deps) {
             let members: Vec<(&Scope, &Scope)> = comp.iter().map(|&i| chain[i]).collect();
             let lets = self.solve_component(&members, &env, records)?;
-            let mut table = HashMap::new();
+            let mut bindings = Vec::with_capacity(comp.len());
             for (&i, bound) in comp.iter().zip(lets) {
                 self.solved.insert(node_id(chain[i].1), bound.clone());
-                table.insert(names[i].clone(), bound);
+                bindings.push((names[i].clone(), bound));
             }
-            env = Env::extend(&env, table);
+            env.add(bindings);
         }
         Ok(())
     }
@@ -819,11 +918,10 @@ impl Checker {
             }
         }
 
-        let saved = (self.vsub.clone(), self.rsub.clone());
+        let entry = self.trail.len();
         for _ in 0..RECURSION_PASSES {
             // each pass starts again from the substitution as it was on entry
-            self.vsub = saved.0.clone();
-            self.rsub = saved.1.clone();
+            self.undo(entry);
             let mut inner = Records::new();
             let mut settled = true;
             let recs: Vec<Rc<Binding>> = (0..n)
@@ -832,12 +930,12 @@ impl Checker {
                     Binding::word(body.clone(), vars.clone())
                 })
                 .collect();
-            let table = members
+            let assumed = members
                 .iter()
                 .zip(&recs)
                 .map(|((_, b), rec)| (b.args[0].val.clone(), rec.clone()))
                 .collect();
-            let inside = Env::extend(env, table);
+            let inside = Env::extend(env, assumed);
             let mut types = Vec::with_capacity(n);
             for (quote, _) in members {
                 types.push(self.scope_effect(quote, &inside, &mut inner, None)?);
@@ -888,21 +986,112 @@ impl Checker {
         ))
     }
 
+    /// The stack effect of the code `node`.
+    ///
+    /// A scope that is the whole of the code or the last member of its
+    /// sequence, which is what the rest of a program after `\name value;`
+    /// is, is not inferred by recursion (see "deep trees" in ast.rs): it is
+    /// noted in `open`, the loop goes on with its body, and the scopes are
+    /// left in turn once the innermost body is done.
     fn infer(
         &mut self,
         node: Option<&Node>,
         env: &Rc<Env>,
         records: &mut Records,
     ) -> Check<FuncType> {
-        let node = match node {
-            Some(node) => node,
-            None => return Ok(self.identity()),
+        /// A scope whose body is being inferred.
+        struct Open {
+            /// the effect of the members of the sequence that the scope ends
+            before: Option<FuncType>,
+            kind: ScopeKind,
+            argtypes: Vec<Type>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut env = env.clone();
+        // is `env` a level that this call made, and so may add to?
+        let mut own = false;
+        let mut enter = |env: &mut Rc<Env>, bindings: Vec<(String, Rc<Binding>)>| {
+            if own {
+                env.add(bindings);
+            } else if !bindings.is_empty() {
+                *env = Env::extend(env, bindings);
+                own = true;
+            }
         };
+        let mut node = node;
+        let mut effect = 'descend: loop {
+            let n = match node {
+                Some(n) => n,
+                None => break self.identity(),
+            };
+            match n {
+                Node::Sequence(s) if s.kind == SeqKind::Seq => {
+                    let items = flat(n);
+                    let mut acc = self.identity();
+                    let mut i = 0;
+                    while i < items.len() {
+                        let pair =
+                            if i + 1 < items.len() { islet(items[i], items[i + 1]) } else { None };
+                        // the scope to infer next and the binding of its
+                        // first argument
+                        let (scope, bound) = if let Some((quote, binder)) = pair {
+                            i += 1;
+                            (binder, self.let_binding(quote, binder, &env, records)?)
+                        } else {
+                            match items[i] {
+                                Node::Scope(s) if s.kind != ScopeKind::Quote => (s, None),
+                                item => {
+                                    let effect = self.infer_one(item, &env, records)?;
+                                    acc = self.then(acc, effect)?;
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                        };
+                        let (bindings, argtypes) = self.scope_bindings(scope, records, bound);
+                        if i + 1 == items.len() {
+                            open.push(Open { before: Some(acc), kind: scope.kind, argtypes });
+                            enter(&mut env, bindings);
+                            node = scope.body.as_deref();
+                            continue 'descend;
+                        }
+                        let inside = Env::extend(&env, bindings);
+                        let body = self.infer(scope.body.as_deref(), &inside, records)?;
+                        let effect = self.scope_exit(scope.kind, argtypes, body)?;
+                        acc = self.then(acc, effect)?;
+                        i += 1;
+                    }
+                    break acc;
+                }
+                Node::Scope(s) if s.kind != ScopeKind::Quote => {
+                    let (bindings, argtypes) = self.scope_bindings(s, records, None);
+                    open.push(Open { before: None, kind: s.kind, argtypes });
+                    enter(&mut env, bindings);
+                    node = s.body.as_deref();
+                }
+                _ => break self.infer_one(n, &env, records)?,
+            }
+        };
+        while let Some(scope) = open.pop() {
+            effect = self.scope_exit(scope.kind, scope.argtypes, effect)?;
+            if let Some(before) = scope.before {
+                effect = self.then(before, effect)?;
+            }
+        }
+        Ok(effect)
+    }
+
+    /// The stack effect of code that is neither a plain sequence nor a scope
+    /// that runs in place.
+    fn infer_one(&mut self, node: &Node, env: &Rc<Env>, records: &mut Records) -> Check<FuncType> {
         match node {
-            Node::Literal(l) => Ok(self.produce(l.ty.clone())),
+            Node::Literal(l) => match &l.val {
+                Lit::Fmt(text) => self.format_effect(text),
+                _ => Ok(self.produce(l.ty.clone())),
+            },
             Node::Word(w) => {
                 let b = match env.lookup(&w.val) {
-                    Some(b) => b.clone(),
+                    Some(b) => b,
                     None => return Err(format!("Unbound word: {}", w.val)),
                 };
                 b.used.set(true);
@@ -915,24 +1104,6 @@ impl Checker {
                     _ => unreachable!("a word has a function type"),
                 }
             }
-            Node::Sequence(s) if s.kind == SeqKind::Seq => {
-                let items = flat(node);
-                let mut acc = self.identity();
-                let mut i = 0;
-                while i < items.len() {
-                    let pair =
-                        if i + 1 < items.len() { islet(items[i], items[i + 1]) } else { None };
-                    let effect = if let Some((quote, binder)) = pair {
-                        i += 2;
-                        self.infer_let(quote, binder, env, records)?
-                    } else {
-                        i += 1;
-                        self.infer(Some(items[i - 1]), env, records)?
-                    };
-                    acc = self.then(acc, effect)?;
-                }
-                Ok(acc)
-            }
             Node::Sequence(s) if s.kind == SeqKind::Pipe => {
                 let l = self.infer(Some(&s.left), env, records)?;
                 let r = self.infer(Some(&s.right), env, records)?;
@@ -941,8 +1112,7 @@ impl Checker {
                 }
                 self.then(l, r)
             }
-            Node::Sequence(s) => {
-                // a method call
+            Node::Sequence(s) if s.kind == SeqKind::Method => {
                 let l = self.infer(Some(&s.left), env, records)?;
                 if self.height(&l.input) > 0 {
                     return Err("Receiver expression cannot require arguments".to_string());
@@ -967,8 +1137,28 @@ impl Checker {
                 };
                 Ok(self.produce(t))
             }
-            Node::Scope(s) => self.scope_effect(s, env, records, None),
+            // a plain sequence or a scope that runs in place
+            Node::Sequence(_) | Node::Scope(_) => self.infer(Some(node), env, records),
         }
+    }
+
+    /// The stack effect of a string with directives: it takes an argument
+    /// for each, the first directive's on top, and leaves a string.
+    fn format_effect(&mut self, text: &str) -> Check<FuncType> {
+        let pieces = format::parse(text)?;
+        let row = self.fresh();
+        let mut top: Vec<Type> = format::args(&pieces)
+            .into_iter()
+            .map(|arg| match arg {
+                ArgType::Num => Type::atom("num"),
+                ArgType::Str => Type::atom("str"),
+            })
+            .collect();
+        top.reverse();
+        Ok(FuncType {
+            input: StackType { row: row.clone(), top },
+            output: StackType { row, top: vec![Type::atom("str")] },
+        })
     }
 
     // ------------------------------------------------------------ display
@@ -993,79 +1183,84 @@ impl Checker {
 
 /// The names of the words used in a piece of code.
 fn references<'a>(node: Option<&'a Node>, acc: &mut HashSet<&'a String>) {
-    match node {
-        Some(Node::Word(w)) => {
-            acc.insert(&w.val);
+    let mut work: Vec<&Node> = node.into_iter().collect();
+    while let Some(node) = work.pop() {
+        match node {
+            Node::Word(w) => {
+                acc.insert(&w.val);
+            }
+            Node::Sequence(s) => {
+                work.push(&s.left);
+                work.push(&s.right);
+            }
+            Node::Scope(s) => work.extend(s.body.as_deref()),
+            Node::Literal(_) => {}
         }
-        Some(Node::Sequence(s)) => {
-            references(Some(&s.left), acc);
-            references(Some(&s.right), acc);
-        }
-        Some(Node::Scope(s)) => references(s.body.as_deref(), acc),
-        Some(Node::Literal(_)) | None => {}
     }
 }
 
 /// Strongly connected components of a graph given as a list of sorted
 /// successor lists, each component a sorted list of nodes, with every
-/// component after the ones it leads to (Tarjan's algorithm).
+/// component after the ones it leads to (Tarjan's algorithm, without
+/// recursion: a chain of words that each use the one before is as deep as it
+/// is long).
 fn components(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    struct State<'a> {
-        deps: &'a [Vec<usize>],
-        index: Vec<Option<usize>>,
-        low: Vec<usize>,
-        visited: usize,
-        stack: Vec<usize>,
-        out: Vec<Vec<usize>>,
-    }
-
-    fn visit(st: &mut State, v: usize) {
-        st.index[v] = Some(st.visited);
-        st.low[v] = st.visited;
-        st.visited += 1;
-        st.stack.push(v);
-        for &w in &st.deps[v] {
-            match st.index[w] {
-                None => {
-                    visit(st, w);
-                    st.low[v] = st.low[v].min(st.low[w]);
-                }
-                Some(iw) => {
-                    if st.stack.contains(&w) {
-                        st.low[v] = st.low[v].min(iw);
+    let n = deps.len();
+    let mut index: Vec<Option<usize>> = vec![None; n];
+    let mut low = vec![0; n];
+    let mut on_stack = vec![false; n];
+    let mut visited = 0;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    // the nodes being visited, each with the number of its successors
+    // already looked at
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    for root in 0..n {
+        if index[root].is_some() {
+            continue;
+        }
+        path.push((root, 0));
+        while let Some(&(v, next)) = path.last() {
+            if next == 0 {
+                index[v] = Some(visited);
+                low[v] = visited;
+                visited += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            }
+            if let Some(&w) = deps[v].get(next) {
+                path.last_mut().expect("v is on the path").1 += 1;
+                match index[w] {
+                    None => path.push((w, 0)),
+                    Some(iw) => {
+                        if on_stack[w] {
+                            low[v] = low[v].min(iw);
+                        }
                     }
                 }
+                continue;
             }
-        }
-        if Some(st.low[v]) == st.index[v] {
-            let mut comp = Vec::new();
-            loop {
-                let w = st.stack.pop().expect("the component's root is on the stack");
-                comp.push(w);
-                if w == v {
-                    break;
+            // every successor of v has been visited
+            path.pop();
+            if let Some(&(parent, _)) = path.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if Some(low[v]) == index[v] {
+                let mut comp = Vec::new();
+                loop {
+                    let w = stack.pop().expect("the component's root is on the stack");
+                    on_stack[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
                 }
+                comp.sort_unstable();
+                out.push(comp);
             }
-            comp.sort_unstable();
-            st.out.push(comp);
         }
     }
-
-    let n = deps.len();
-    let mut st = State {
-        deps,
-        index: vec![None; n],
-        low: vec![0; n],
-        visited: 0,
-        stack: Vec::new(),
-        out: Vec::new(),
-    };
-    for v in 0..n {
-        if st.index[v].is_none() {
-            visit(&mut st, v);
-        }
-    }
-    st.out
+    out
 }
 
 /// Chooses readable names for the variables of the types it is shown.
@@ -1170,21 +1365,22 @@ pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>) -> Result<FuncType, Err
 }
 
 fn set_types(node: &mut Node, types: &HashMap<String, Option<Type>>) {
-    match node {
-        Node::Sequence(s) => {
-            set_types(&mut s.left, types);
-            set_types(&mut s.right, types);
-        }
-        Node::Scope(s) => {
-            for a in &mut s.args {
-                if let Some(ty) = types.get(&a.val) {
-                    a.ty = ty.clone();
+    let mut work = vec![node];
+    while let Some(node) = work.pop() {
+        match node {
+            Node::Sequence(s) => {
+                work.push(&mut s.left);
+                work.push(&mut s.right);
+            }
+            Node::Scope(s) => {
+                for a in &mut s.args {
+                    if let Some(ty) = types.get(&a.val) {
+                        a.ty = ty.clone();
+                    }
                 }
+                work.extend(s.body.as_deref_mut());
             }
-            if let Some(body) = &mut s.body {
-                set_types(body, types);
-            }
+            Node::Word(_) | Node::Literal(_) => {}
         }
-        Node::Word(_) | Node::Literal(_) => {}
     }
 }

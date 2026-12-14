@@ -16,8 +16,10 @@
 
 use crate::ast::Lit;
 use crate::base64;
+use crate::format::{self, ArgType, Piece};
 use crate::program::{Arg, Dest, Instr, Op, Quotation};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
 use std::rc::Rc;
@@ -129,7 +131,7 @@ fn getv(arg: &Arg, frame: &Frame) -> Result<Value, String> {
     Ok(match arg {
         Arg::Unused => Value::None,
         Arg::Const(Lit::Num(n)) => Value::Int(*n),
-        Arg::Const(Lit::Str(s)) => Value::Str(s.as_str().into()),
+        Arg::Const(Lit::Str(s)) | Arg::Const(Lit::Fmt(s)) => Value::Str(s.as_str().into()),
         Arg::Reg(n) => frame.rfile.get(*n).ok_or_else(|| format!("no register r{}", n))?.clone(),
         Arg::Display(links, n) => {
             let env = ancestor(&frame.env, *links)?;
@@ -172,6 +174,8 @@ pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Ve
     let mut frames = vec![Frame::new(prog, entry, genv, 0)?];
     let mut ip: usize = 0;
     let mut stack: Vec<Value> = Vec::new();
+    // the format strings met so far, parsed, by quotation and instruction
+    let mut formats: HashMap<(usize, usize), Vec<Piece>> = HashMap::new();
 
     while let Some(frame) = frames.last_mut() {
         let instrs = &prog[frame.quot].instrs;
@@ -204,6 +208,35 @@ pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Ve
                 _ => false,
             }),
             Op::Not => truth(matches!(v1, Value::Int(0))),
+            Op::And => truth(int(&v1)? != 0 && int(&v2)? != 0),
+            Op::Or => truth(int(&v1)? != 0 || int(&v2)? != 0),
+            Op::Fmt => {
+                let key = (frame.quot, ip - 1);
+                if !formats.contains_key(&key) {
+                    let text = match &v1 {
+                        Value::Str(s) => s,
+                        v => return Err(format!("expected a format string, found {}", v)),
+                    };
+                    formats.insert(key, format::parse(text)?);
+                }
+                let mut text = String::new();
+                for piece in &formats[&key] {
+                    match piece {
+                        Piece::Text(t) => text.push_str(t),
+                        Piece::Arg(spec) => match (stack.pop().ok_or("stack underflow")?, spec.arg()) {
+                            (Value::Int(n), ArgType::Num) => text.push_str(&spec.num(n)?),
+                            (Value::Str(s), ArgType::Str) => text.push_str(&spec.text(&s)),
+                            (v, ArgType::Num) => {
+                                return Err(format!("expected a number to format, found {}", v))
+                            }
+                            (v, ArgType::Str) => {
+                                return Err(format!("expected a string to format, found {}", v))
+                            }
+                        },
+                    }
+                }
+                Value::Str(text.into())
+            }
             Op::Dmod => {
                 let (q, r) = divmod(int(&v1)?, int(&v2)?)?;
                 stack.push(Value::Int(r));

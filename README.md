@@ -175,10 +175,67 @@ This could be implemented entirely inside the language, with a custom bool type 
 
 A future version of the language is planned to include support for continuations, to allow constructing arbitrary control structures in-language.
 
+Booleans
+=====
+
+Comparisons produce a `bool`, and so do the words `#t` (true) and `#f` (false). `not`, `and` and `or` combine them:
+
+    \between [lo hi n -> and > n lo < n hi];
+    if or between 1 10 n = n 0 [print "small"] [print "large"]
+
+`and` and `or` are ordinary words of type `(A bool bool -> A bool)`, so both of their arguments are evaluated. To skip a computation, put it in a quote and use `if`.
+
+Strings and Formatting
+=====
+
+A string literal is written in double quotes and may run over several lines. Inside it a backslash introduces an escape: `\n` (newline), `\t` (tab), `\r` (carriage return), `\0` (the character with code 0), `\"` and `\\`. Any other escape is an error.
+
+String literals use `printf` syntax. A literal with no directives in it is a `str`, and one with directives takes an argument for each of them and produces the formatted `str`:
+
+    print "%d + %d = %d" 1 2 + 1 2;
+    print "%-8s|%5d|" "total" 42
+
+The arguments are written after the string in the order of the directives, like the arguments of any other call. The type of `"%s has %d items"` is `(A str num -> A str)`. As far as the type system is concerned such a literal is a word, like `+`: it runs where it is written, and to pass the formatter itself as a function it has to be quoted.
+
+    \describe ["%s has %d items"];
+    describe "list" 3
+
+A directive is `%[flags][width][.precision]conversion`.
+
+| Conversion | Argument | Result |
+|------------|----------|--------|
+| `d`, `i`   | `num`    | decimal |
+| `x`, `X`   | `num`    | hexadecimal (two's complement, 64 bits) |
+| `o`        | `num`    | octal (likewise) |
+| `c`        | `num`    | the character with that code point |
+| `s`        | `str`    | the string |
+
+`%%` is a percent sign. The flags are `-` (pad on the right instead of the left), `0` (pad a number with zeros), `+` and space (the sign of a positive `%d`), and `#` (`0x`, `0X` or `0` in front of `%x`, `%X` or `%o`). The width is the least number of characters produced. The precision is the least number of digits of a number, or the greatest number of characters taken from a string. A width or precision of `*` is not supported, and anything else after a `%` is an error, so a literal percent sign must always be doubled.
+
+Comments
+=====
+
+`#;` comments out the syntax node that follows it: a word, a number, a string, or a bracketed scope and everything inside it.
+
+    #; foo bar          _comments out_ foo
+    #;(foo bar) baz     _comments out_ (foo bar)
+    + 1 #; 100 2        _is_ + 1 2
+
+A type declared for the node goes with it (`#; x : num`), and `#;` works inside argument lists and type declarations as well as in code. Two in a row, `#; #; a b`, comment out the two nodes that follow. An operator (`;`, `|`, `.`, `\`, `:`, `->`) or a closing bracket is not a node, so `#; \x 5` is an error; to comment out a whole statement, bracket it: `#;{\x 5}`.
+
+The commented-out text has to consist of tokens with matching brackets, but is not checked otherwise: it may contain unbound words, strings with bad directives, and so on. A string serves as a comment in prose: `#; "This explains the next line."`
+
+Outside of `#;`, the character `#` is an ordinary part of a word, as in `#t`.
+
 Running
 =====
 
-The implementation needs Python 3 and nothing else.
+There are two implementations. The one in `rust/` is the one being developed; see `rust/README.md`.
+
+    cd rust && cargo build --release
+    target/release/parlesc < ../tests/test8.par | target/release/parlesvm
+
+The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting" and "Comments" above (its strings are plain text with no escapes or directives), and it cannot compile a program of more than a few hundred statements.
 
     python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py
 

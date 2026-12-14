@@ -21,6 +21,7 @@ pub mod base64;
 pub mod builtins;
 pub mod codegen;
 pub mod compiler;
+pub mod format;
 pub mod parser;
 pub mod program;
 pub mod simplify;

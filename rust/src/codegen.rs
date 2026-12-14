@@ -14,7 +14,7 @@
 //! `depth - level` links up the chain, and the global environment `depth`
 //! links up.
 
-use crate::ast::{Flat, Func, Word};
+use crate::ast::{Flat, Func, Lit, Word};
 use crate::builtins;
 use crate::program::{Arg, Dest, Instr, Op, Quotation};
 use crate::types::Type;
@@ -193,6 +193,13 @@ impl Generator {
         unset: &HashSet<&String>,
     ) -> Result<Vec<Instr>> {
         match node {
+            // format the values on the stack
+            Flat::Literal(Lit::Fmt(format)) => Ok(vec![Instr::new(
+                Dest::Stack,
+                Op::Fmt,
+                Arg::Const(Lit::Str(format.clone())),
+                Arg::Unused,
+            )]),
             // push value
             Flat::Literal(val) => {
                 Ok(vec![Instr::new(Dest::Stack, Op::Mov, Arg::Const(val.clone()), Arg::Unused)])

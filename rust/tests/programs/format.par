@@ -1,0 +1,8 @@
+#; "A table of squares.  A string with directives takes its arguments from the stack."
+\row [n -> print "%3d squared is %5d (hex %#x)" n * n n * n n];
+\rows [n -> if > n 12 [] [row n; rows + n 4]];
+print "%-8s|%8s|" "left" "right";
+rows 4;
+print "100%% done, \"quoted\"\tand tabbed";
+\describe ["%s has %d items"];
+describe "list" 3

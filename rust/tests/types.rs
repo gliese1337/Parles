@@ -229,5 +229,5 @@ fn runtime_errors() {
     assert_eq!(exec("/ -7 2 % -7 2 / 7 -2 % 7 -2"), Ok("[-4, 1, -4, -1]".to_string()));
     assert_eq!(exec("/% -7 2"), Ok("[-4, 1]".to_string()));
     // strings are shown as Python shows them
-    assert_eq!(exec(r#""it's" "a\b" "plain""#), Ok(r#"["it's", 'a\\b', 'plain']"#.to_string()));
+    assert_eq!(exec(r#""it's" "a\\b" "plain""#), Ok(r#"["it's", 'a\\b', 'plain']"#.to_string()));
 }

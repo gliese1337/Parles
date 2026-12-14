@@ -1,0 +1,7 @@
+\between [lo hi n -> and > n lo < n hi];
+\show [b -> if b ["yes"] ["no"]];
+\xor [a b -> and or a b not and a b];
+print "5 in (1, 10): %s" show between 1 10 5;
+print "50 in (1, 10): %s" show between 1 10 50;
+print "#t or #f: %s, #t and #f: %s" show or #t #f show and #t #f;
+show xor #t #t
