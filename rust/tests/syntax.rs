@@ -162,6 +162,29 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r##"x#;y"##, Fails("Type error: Unbound word: x#")),
         (r##"print "a";#; print "b"; print "c""##, Gives("(R -> R str)", "['b']", "a\nc\n")),
         (r##""s"#;x 1"##, Gives("(R -> R str num)", "['s', 1]", "")),
+        // ---- other spellings: `∀` for `forall`, `→` for `->`, as whole words
+        (r##"\ap [f : (∀ A . A num → A num) → f 1 f 2 3]; ap [+ 1]"##, Gives("(R -> R num num num)", "[2, 3, 3]", "")),
+        (r##"\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; ap [+ 1]"##, Gives("(R -> R num num num)", "[2, 3, 3]", "")),
+        (r##"λinc [x → + x 1]; inc 4"##, Gives("(R -> R num)", "[5]", "")),
+        (r##"{x → + x 1} 4"##, Gives("(R -> R num)", "[5]", "")),
+        (r##"\f : (∀ A . A → A num) [dup]; 1"##, Fails("Type error: (forall R 'a . R 'a -> R 'a 'a) is not as polymorphic as (forall S . S -> S num)\n  (Stack depth mismatch: R against S 'a; a quantified row variable cannot be given a particular shape)")),
+        (r##"#; → 1"##, Gives("(R -> R num)", "[1]", "")),
+        (r##"\x→ 5; \∀y 6; x→ ∀y"##, Gives("(R -> R num num)", "[5, 6]", "")),
+        (r##"{x→ 1} 4"##, Fails("Type error: Unbound word: x→")),
+        // ---- `λ` begins a binding, as `\` does, and is a letter inside a word
+        (r##"λx 5; x"##, Gives("(R -> R num)", "[5]", "")),
+        (r##"λ x 5; x"##, Gives("(R -> R num)", "[5]", "")),
+        (r##"λx : num 5; λf [+ x]; f 1"##, Gives("(R -> R num)", "[6]", "")),
+        (r##"λaλb 5; \xλ 6; !yλλ 7; aλb xλ yλλ"##, Gives("(R -> R num num num)", "[5, 6, 7]", "")),
+        (r##"{aλ bλλ -> - aλ bλλ} 5 3"##, Gives("(R -> R num)", "[2]", "")),
+        (r##""s"λx 5; x"##, Gives("(R -> R num str)", "[5, 's']", "")),
+        (r##"λx 5; !yλx 6; x yλx"##, Gives("(R -> R num num)", "[5, 6]", "")),
+        (r##"λx 5; λ"##, Fails("Syntax error: Missing lambda argument: EOF")),
+        (r##"λλx 5"##, Fails("Syntax error: Missing lambda argument: \\")),
+        (r##"\λ 5"##, Fails("Syntax error: Missing lambda argument: \\")),
+        (r##"λ5 x"##, Fails("Syntax error: Missing lambda argument: 5")),
+        (r##"#; λx 5"##, Fails("Type error: Unbound word: x")),
+        (r##"print "λ%s" "xλ""##, Gives("(R -> R)", "[]", "λxλ\n")),
     ]
 }
 

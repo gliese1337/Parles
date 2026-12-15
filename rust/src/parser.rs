@@ -113,8 +113,12 @@ fn integer(wrd: &str) -> Option<Tok> {
 }
 
 fn checkword(wrd: &str) -> Tok {
-    if wrd == "->" {
+    // `→` and `∀`, as whole words, are other ways to write `->` and `forall`
+    if wrd == "->" || wrd == "→" {
         return Tok::ArgArrow;
+    }
+    if wrd == "∀" {
+        return Tok::Word("forall".to_string());
     }
     integer(wrd).unwrap_or_else(|| Tok::Word(wrd.to_string()))
 }
@@ -180,6 +184,9 @@ fn tokenize(chars: &str) -> Vec<Tok> {
             '|' => Some(Tok::Pipe),
             '.' => Some(Tok::Method),
             '\\' => Some(Tok::Lambda),
+            // `λ` where a word would begin is another way to write `\`;
+            // after the first character of a word it is part of the word
+            '\u{3bb}' if wrd.is_empty() => Some(Tok::Lambda),
             '!' => Some(Tok::Bind),
             ':' => Some(Tok::Type),
             _ => None,

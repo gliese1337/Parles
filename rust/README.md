@@ -290,6 +290,11 @@ an escape or a directive, and `#;` is now a comment (it used to be the word
   is wrong, if anything, is found later (`Unknown type: A`).
 * `#type`, `#struct`, `#match` and `#else` are syntax. They used to be
   ordinary words.
+* `λ` where a word would begin is the operator `\` (`λx 5` is `\x 5`). After
+  the first character of a word it is part of the word, as every `λ` is in
+  Python, where `λx` is an ordinary name.
+* The words `→` and `∀` are `->` and `forall`. In Python they are ordinary
+  words.
 * Numbers are 64-bit signed integers. Python's are unbounded; here arithmetic
   that overflows stops the program with `VM: integer overflow`, and a literal
   that does not fit is a syntax error.

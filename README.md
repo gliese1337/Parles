@@ -55,7 +55,7 @@ The receiver is the one thing written just before the dot: a word, a number, a s
 Non-Argument Variables
 =====
 
-In addition to binding arguments at the beginning of block scopes, Parles has special syntax for binding new variables at arbitrary positions. Binding expressions behave like functions which require one input and produce no outputs, and are written with a `\` followed immediately by a variable name (and type declaration). The scope of a variable binding extends over any code that executes after the binding in the same scope. If you only ever write variable bindings at the beginning of a line that ends with a semicolon, it's quite straightforward- the scope extends across all subsequent lines. In other cases, however, variable scope can become quite confusing given all of the re-ordering that may occur.
+In addition to binding arguments at the beginning of block scopes, Parles has special syntax for binding new variables at arbitrary positions. Binding expressions behave like functions which require one input and produce no outputs, and are written with a `\` followed immediately by a variable name (and type declaration). The character `λ` at the beginning of a word is another way to write the `\`, so `λx 5` is `\x 5`; anywhere after the first character of a word it is an ordinary character, so `aλb` and `xλ` are names like any other (and `\λ` cannot be: no name begins with `λ`). The scope of a variable binding extends over any code that executes after the binding in the same scope. If you only ever write variable bindings at the beginning of a line that ends with a semicolon, it's quite straightforward- the scope extends across all subsequent lines. In other cases, however, variable scope can become quite confusing given all of the re-ordering that may occur.
 
     {
         \greeting : str "hello";
@@ -167,6 +167,8 @@ An argument has one type throughout the body that receives it. That is enough fo
     each [dup]
 
 The caller must then supply a function that is at least that polymorphic. `ap [+ 1]` and `each [x -> x x]` are accepted; `ap [print]` and `each [x -> x 1]` are not. The function has to be supplied as a quote, either a literal or a quote around a polymorphic word (`ap [inc]`), and passed directly: once a quote has been stored in a plain variable or moved by `swap` or `dup` it has a single type and is no longer accepted.
+
+The words `∀` and `→` are other ways to write `forall` and `->`, anywhere those can be written: `\ap [f : (∀ A . A num → A num) → f 1 f 2 3]`. Like `->`, each has to stand alone as a word; inside a longer word (`x→`) they are ordinary characters.
 
 Control Structures
 =====
@@ -329,7 +331,7 @@ Comments
 
 A type declared for the node goes with it (`#; x : num`), and `#;` works inside argument lists and type declarations as well as in code. Two in a row, `#; #; a b`, comment out the two things that follow.
 
-Before an operator (`;`, `|`, `.`, `\`, `!`, `:`, `->`), `#;` comments out the operator alone, and what the operator applied to stays:
+Before an operator (`;`, `|`, `.`, `\` or `λ`, `!`, `:`, `->` or `→`), `#;` comments out the operator alone, and what the operator applied to stays:
 
     print "a" #; ; print "b"    _is_ print "a" print "b"
     #; \x 5                     _is_ x 5
