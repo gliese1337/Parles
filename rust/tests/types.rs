@@ -212,7 +212,8 @@ fn words_inside_recursive_words() {
     let cases = [
         // nothing from outside: kept
         (r"\f [n -> \g [m -> if < m 1 [0] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2", "[0]"),
-        // uses the argument of the word around it: inferred again
+        // uses the argument of the word around it: inferred apart from it
+        // the second time, and kept with what it needs
         (r"\f [n -> \g [m -> if < m 1 [n] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2", "[0]"),
         // kept, and polymorphic where it is used
         (r#"\f [n -> \i [x -> x]; drop i "s"; if < n 1 [i 7] [f - n 1]]; f 2"#, "[7]"),
@@ -233,12 +234,25 @@ fn words_inside_recursive_words() {
               if < n 1 [g 3] [f - n 1]]; f 2",
             "[0]",
         ),
+        // four deep: the innermost calls a function it is handed on the
+        // argument of the outermost, so what is kept for it has a variable
+        // that is given a value when the words are put back where they were
+        (
+            r"\f1 [a2 -> \f3 [a4 -> \f6 [a7 -> \f9 [a10 c11 -> if < a10 1 [call c11 a2] [f9 - a10 1 c11]];
+              if < a7 1 [f9 2 [+ 1]] [f6 - a7 1]]; if < a4 1 [f6 2] [f3 - a4 1]]; f3 2]; f1 4",
+            "[5]",
+        ),
     ];
     for (src, stack) in cases {
         if let Err(problem) = check(src, &Run("(R -> R num)", stack)) {
             panic!("{}\n      {}", src, problem);
         }
     }
+    // this one never finished when the types were put away after the
+    // stand-ins had been made equal to what they stood for
+    let hung = r"\f1 [a2 -> \f3 [a4 -> \f6 [a7 -> \f9 [a10 c11 -> if < a10 1 [call c11 a2] [f9 1 c11]] ;
+                 if < a7 1 [] [f6 1]] ; if < a4 1 [] [f3 - a4 1]] ; []]";
+    assert!(compile(hung).is_ok());
     // a kept type is the same type the second time
     match compile(r#"\f [n -> \g [m -> if < m 1 ["s"] [g - m 1]]; if < n 1 [g 3] [+ 1 f - n 1]]; f 2"#) {
         Err(Error::Type(message)) => assert_eq!(message, "Cannot unify num with str"),

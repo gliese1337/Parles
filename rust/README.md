@@ -153,22 +153,24 @@ them.
   the closures, the definitions and the pipes were run at 100,000 deep).
   Memory is what bounds the depth now: up to four kilobytes for each level.
 
-  Two things still grow faster than the nesting:
+  One thing still grows faster than the nesting, and one no longer does:
 
-  * A recursive word defined inside a recursive word, where the inner one
-    uses a variable of the outer one. The type of a recursive word is found
-    by inferring its quote twice, and each time the words defined inside it
-    are inferred again, unless their types cannot depend on what is around
-    them: a set of words whose quotes refer to nothing outside themselves
-    that varies (a variable whose type is not settled, a word whose type is
-    only assumed so far, or a word whose type was worked out from such
-    things) has the same types every time, and they are kept and used again
-    (see "Types that do not depend on their surroundings" in
-    `typechecker.rs`). Recursive words nested 100,000 deep that use only
-    their own arguments, each other and words from outside the nest compile
-    in 14 to 24 s, where 16 levels took 3 to 14 s and 20 levels 80 s. Where
-    every level uses the argument of the level around it, the time still
-    doubles with each level (16 levels: 10 s), as it did.
+  * A recursive word defined inside a recursive word. The type of a
+    recursive word is found by inferring its quote twice, and each time the
+    words defined inside it would be inferred again: time that doubles with
+    each level. They are not. A set of words whose quotes refer to nothing
+    outside themselves that varies (a variable whose type is not settled, a
+    word whose type is only assumed so far, or a word whose type was worked
+    out from such things) has the same types every time, and they are kept
+    and used again. A set that does refer to such things is inferred apart
+    from them the second time it is met, with stand-ins for the types of
+    what it refers to, and its types are kept together with what they were
+    worked out from; they are used again wherever the surroundings have
+    types of the same form (see "Kept types" in `typechecker.rs`).
+    Recursive words nested 100,000 deep compile in 7 to 14 s and 0.8 to
+    1.1 GB, whether they use only their own arguments, words from outside
+    the nest, or the argument of the word around them; that last case took
+    0.7 s at 14 levels and doubled with each level before.
   * A program that leaves n values on the stack, or takes n, has a type
     with n items, and each step of inference copies the items of the stacks
     it matches: `1 1 1 ...` takes time quadratic in its length. This too is

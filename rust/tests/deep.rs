@@ -292,6 +292,17 @@ fn nested_definitions_run() {
         })
         .collect();
     assert_eq!(exec(format!("{}{}f0 3", defs, bodies)), "[0]");
+    // the same, with every word using the argument of the word around it:
+    // the words inside cannot be kept as they are, and are inferred apart
+    let bodies: String = (0..n)
+        .rev()
+        .map(|i| {
+            let then = if i + 1 < n { format!("f{} 1", i + 1) } else { "0".to_string() };
+            let then = if i > 0 { format!("+ x{} {}", i - 1, then) } else { then };
+            format!("if = x{} 0 [{}] [f{} - x{} 1]]; ", i, then, i, i)
+        })
+        .collect();
+    assert_eq!(exec(format!("{}{}f0 3", defs, bodies)), "[0]");
     // a binding in the value of a binding (each takes what the one inside
     // it leaves, which after the innermost is nothing: it only compiles)
     let binds: String = (0..LEVELS).map(|i| format!("\\v{} ", i)).collect();

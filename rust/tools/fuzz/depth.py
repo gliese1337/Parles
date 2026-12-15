@@ -60,7 +60,7 @@ SHAPES = {
                       lambda n: recursive(n, lambda i, inner: inner)),
     'rec-outer-word': ('recursive words that also use a word defined outside the nest',
                       lambda n: '\\inc [+ 1]; ' + recursive(n, lambda i, inner: 'inc ' + inner)),
-    'rec-outer-arg': ('recursive words that use the argument of the word around them (time doubles per level)',
+    'rec-outer-arg': ('recursive words that use the argument of the word around them (time used to double per level)',
                       lambda n: recursive(n, outer_arg)),
     'rec-declared':  ('rec-outer-arg with the type of every word declared',
                       lambda n: recursive(n, outer_arg, sig=' : (A num -> A num)')),

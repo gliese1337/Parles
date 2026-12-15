@@ -72,6 +72,15 @@ pub struct Binding {
 /// The `floor` of a type that was worked out from nothing that varies.
 const FIXED: usize = usize::MAX;
 
+/// What a reference to the binding at `place` adds to `Checker::reach`.
+fn reached(b: &Binding, place: usize) -> usize {
+    if b.varies {
+        place.min(b.floor)
+    } else {
+        b.floor
+    }
+}
+
 impl Binding {
     fn make(ty: Type, word: bool, quantified: VarSet, varies: bool, floor: usize) -> Rc<Binding> {
         Rc::new(Binding { ty, word, quantified, used: Cell::new(false), varies, floor })
@@ -180,8 +189,23 @@ enum Record {
     /// A binder, by its (unique) name, with its binding.
     Binder(String, Rc<Binding>),
     /// The binders met in the definitions of words whose types are kept (see
-    /// `Kept`).
-    Kept(Rc<Chunk>),
+    /// `Kept`), and what the variables of the kept types are for these
+    /// binders: themselves, if nothing is given.
+    Kept(Rc<Kept>, Option<Rc<Stands>>),
+}
+
+/// What a variable is found to be: a type, or for a row a stack.
+enum Found {
+    Type(Type),
+    Stack(StackType),
+}
+
+/// Variables, and what each is found to be.
+type Stands = Vec<(Key, Found)>;
+
+/// The stack that is the row `row` and nothing on it.
+fn bare(row: &Name) -> StackType {
+    StackType { row: row.clone(), top: Vec::new() }
 }
 
 /// A list of records that is in the record more than once.  Such lists are
@@ -193,17 +217,17 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         let mut work = std::mem::take(&mut self.0);
         while let Some(record) = work.pop() {
-            if let Record::Kept(mut chunk) = record {
-                // (a chunk that is held elsewhere too is left for later)
-                if let Some(chunk) = Rc::get_mut(&mut chunk) {
-                    work.append(&mut chunk.0);
+            if let Record::Kept(mut kept, _) = record {
+                // (one that is held elsewhere too is left for later)
+                if let Some(kept) = Rc::get_mut(&mut kept) {
+                    work.append(&mut kept.records.0);
                 }
             }
         }
     }
 }
 
-// Types that do not depend on their surroundings
+// Kept types
 //
 // The type of a recursive word is found by inferring its quote more than
 // once (see `Checker::component`), and everything defined inside the quote
@@ -213,21 +237,117 @@ impl Drop for Chunk {
 // on their surroundings only through the names their quotes refer to, and
 // only through those whose types vary: variables whose types have free
 // variables, and words whose types are only assumed for now, or were worked
-// out from such things.  A set of words that refers to nothing of the kind
-// from outside itself has the same types wherever and whenever it is
-// inferred, so they are kept and used again.
+// out from such things.
 //
-// To know, every binding has a `floor`: the place, in the list of names in
-// scope, of the outermost varying binding that its type was worked out from.
-// While a set of words is inferred the checker keeps the least floor of what
-// is referred to (`Checker::reach`); if that is not outside the set, the
-// types are kept.
+// A set of words that refers to nothing of the kind from outside itself has
+// the same types wherever and whenever it is inferred, so they are kept and
+// used again.  To know, every binding has a `floor`: the place, in the list
+// of names in scope, of the outermost varying binding that its type was
+// worked out from.  While a set of words is inferred the checker keeps the
+// least floor of what is referred to (`Checker::reach`); if that is not
+// outside the set, the types are kept.
+//
+// A set of words that does refer to such things is inferred as it stands
+// the first time it is met.  If it is met again (so the quote around it is
+// being inferred again), it is inferred apart from its surroundings
+// (`Apart`).  A reference to a name outside it whose type varies is then
+// given a stand-in for the binding of that name: a copy of the binding's
+// type as it is known at that moment, in which every free variable is
+// replaced by a new one (the same new one wherever the variable is: in the
+// types of all the names referred to).  Inference inside the words cannot
+// tell the copy from the type, so it does exactly what it would have done
+// with the type, and every message it could give reads the same; but what it
+// learns about the surroundings, it learns about the new variables.  At the
+// end each new variable is made equal to the variable it stands for, which
+// is all it takes to be where inferring the words in place would have got
+// to (`Checker::release`).
+//
+// What is kept is then the types of the words together with what they were
+// worked out from (`Kept::needs`: the names, and the copies of their types
+// as they were at the start) and what the new variables were found to be
+// (`Kept::vars`).  When the words are met again and the names have types
+// of the same form as those copies, variable for variable (`Checker::alike`),
+// inferring the words would go the same way again: so the kept types are
+// used, with new variables for the ones left in them, and each variable of
+// the names' types is made equal to what the variable that stood for it was
+// found to be (`Checker::reuse`).  If the types are of another form (the
+// assumed type of a recursive word is one thing in the first pass and
+// another in the second), the words are inferred again, and both results
+// are kept: a few for each set of words (`KEPT`).
+//
+// The variables left in what is kept are renamed once more as it is put
+// away, to names that are in no type outside it, so that nothing can ever
+// give them a value: what is kept is read with the values of variables put
+// in, as every type is, and has to read the same whenever it is used.  (The
+// variables it was worked out with do not stay unknown.  They are in the
+// types of the surroundings from then on; and the guess that a pass leaves
+// for the type of a recursive word takes the variables of that pass into
+// the next.)
 
-/// The types of a set of words that do not depend on their surroundings.
+/// The types of a set of words, and what they depend on.
 struct Kept {
+    /// the bindings of the words; if anything is needed, `floor` is not
+    /// used, and their types may have free variables, all of them in `free`
     lets: Vec<Rc<Binding>>,
-    /// the binders met in their quotes, with their final types
-    records: Rc<Chunk>,
+    /// the names from outside the words whose types those were worked out
+    /// from, in the order they were first referred to
+    needs: Vec<Need>,
+    /// the variables that stood for the free variables of the needed types,
+    /// and what became of them
+    vars: Vec<Stood>,
+    /// the variables free in what those were found to be, which are in no
+    /// type but the ones kept here: each use of the kept types has its own
+    /// copies of them
+    free: VarSet,
+    /// the binders met in the quotes of the words, with their final types
+    records: Chunk,
+}
+
+/// What became of a variable that stood for one in a needed type.
+struct Stood {
+    var: Key,
+    /// what it was found to be
+    found: Found,
+    /// was nothing found out about it?  (`found` is then the variable
+    /// itself, by the name it has in what is kept.)
+    same: bool,
+}
+
+/// A name from outside a set of words that their types depend on.
+struct Need {
+    name: String,
+    /// what stood in for its binding
+    like: Rc<Binding>,
+}
+
+/// How many results are kept for one set of words.
+const KEPT: usize = 4;
+
+/// A set of words that is being inferred apart from its surroundings (see
+/// "Kept types").
+struct Apart {
+    /// how many names were in scope before the words
+    place: usize,
+    /// the level outside the words: that of the variables in stand-ins
+    level: u32,
+    /// the names outside the words that have been referred to
+    needs: Vec<Held>,
+    /// where each is in `needs`, by its place in the list of names in scope
+    held: HashMap<usize, usize>,
+    /// the new variable for each free variable of their types
+    renamed: HashMap<Key, Type>,
+    /// the same, in the order they were made
+    order: Vec<(Key, Name)>,
+}
+
+/// A name outside a set of words inferred apart, while that is going on.
+struct Held {
+    name: String,
+    /// what stands in for its binding
+    like: Rc<Binding>,
+    /// the binding it stands in for: the one in scope, or what stands in
+    /// for that in the set of words around this one
+    source: Rc<Binding>,
 }
 
 // Declared types
@@ -330,8 +450,15 @@ pub struct Checker {
     reach: usize,
     /// how many sets of words are being inferred, one inside the other
     inferring: usize,
-    /// the kept types, by the identity of the binder of the first word
-    kept: HashMap<usize, Rc<Kept>>,
+    /// the kept types, by the identity of the binder of the first word, the
+    /// latest last
+    kept: HashMap<usize, Vec<Rc<Kept>>>,
+    /// the sets of words inside other words that have been met, by the
+    /// identity of the binder of the first word
+    met: HashSet<usize>,
+    /// the sets of words being inferred apart from their surroundings, each
+    /// inside the one before
+    apart: Vec<Apart>,
     declared: Declared,
     /// the uses of shared field names that are not settled yet, in the
     /// order they were met
@@ -415,14 +542,21 @@ impl Checker {
             reach: FIXED,
             inferring: 0,
             kept: HashMap::new(),
+            met: HashSet::new(),
+            apart: Vec::new(),
             declared: Declared::default(),
             pending: Vec::new(),
         }
     }
 
     fn name(&mut self, prefix: char) -> Name {
+        self.name_at(prefix, self.level)
+    }
+
+    /// A new name for a variable of the level `level`.
+    fn name_at(&mut self, prefix: char, level: u32) -> Name {
         self.count += 1;
-        self.levels.push(self.level);
+        self.levels.push(level);
         format!("{}{}", prefix, self.count).into()
     }
 
@@ -539,6 +673,30 @@ impl Checker {
         let unused = StackType { row: s.row.clone(), top: Vec::new() };
         let mut f = self.resolve_func(&FuncType { input: s.clone(), output: unused.clone() });
         std::mem::replace(&mut f.input, unused)
+    }
+
+    /// A copy of a stack (see `copy_func`).
+    fn copy_whole_stack(&self, s: &StackType, m: &HashMap<Key, Type>) -> StackType {
+        // (no variable has the empty name)
+        let unused = StackType::new("", Vec::new());
+        let mut f = self.copy_func(&FuncType { input: s.clone(), output: unused.clone() }, m);
+        std::mem::replace(&mut f.input, unused)
+    }
+
+    /// A copy of what a variable was found to be (see `copy_func`).
+    fn copy_found(&self, found: &Found, m: &HashMap<Key, Type>) -> Found {
+        match found {
+            Found::Type(t) => Found::Type(self.copy(t, m)),
+            Found::Stack(s) => Found::Stack(self.copy_whole_stack(s, m)),
+        }
+    }
+
+    /// What a variable is now.
+    fn found(&self, kind: Kind, name: &Name) -> Found {
+        match kind {
+            Kind::Row => Found::Stack(self.copy_whole_stack(&bare(name), &HashMap::new())),
+            _ => Found::Type(self.resolve(&Type::Var(name.clone()))),
+        }
     }
 
     fn resolve_func(&self, f: &FuncType) -> FuncType {
@@ -661,7 +819,8 @@ impl Checker {
     /// build).
     fn env_free(&self) -> VarSet {
         let mut acc = VarSet::new();
-        for b in &self.scopes.open {
+        let stood = self.apart.iter().flat_map(|apart| apart.needs.iter().map(|held| &held.like));
+        for b in self.scopes.open.iter().chain(stood) {
             acc.extend(self.free(&b.ty).into_iter().filter(|k| !b.quantified.contains(k)));
         }
         acc
@@ -672,7 +831,7 @@ impl Checker {
     fn generalizable(&self, f: &FuncType) -> VarSet {
         let mut free = self.free_func(f);
         free.retain(|(_, name)| self.level_of(name) >= self.level);
-        if cfg!(debug_assertions) && self.scopes.open.len() <= 64 {
+        if cfg!(debug_assertions) && self.scopes.open.len() + self.stood() <= 64 {
             // the definition, which the levels are a quick way to (checked
             // where it is not too slow a way)
             // (the types that a field is still to be taken from, or is, are
@@ -686,6 +845,11 @@ impl Checker {
             assert_eq!(free, slow, "levels disagree with the variables in scope");
         }
         free
+    }
+
+    /// How many names have something standing in for them.
+    fn stood(&self) -> usize {
+        self.apart.iter().map(|apart| apart.needs.len()).sum()
     }
 
     fn known(&self, key: &Key) -> bool {
@@ -1609,8 +1773,9 @@ impl Checker {
                         })
                     }
                 };
+                self.reach = self.reach.min(reached(&b, place));
+                let b = self.outside(&w.val, b, place);
                 b.used.set(true);
-                self.reach = self.reach.min(if b.varies { place.min(b.floor) } else { b.floor });
                 let t = self.instantiate(&b.quantified, &b.ty);
                 if !b.word {
                     return Ok((self.produce(t), false));
@@ -1963,14 +2128,21 @@ impl Checker {
                 let members: Vec<(&Scope, &Scope)> = comp.iter().map(|&i| group.chain[i]).collect();
                 group.next += 1;
                 frames.push(Frame::Group(group));
-                if let Some(kept) = self.kept.get(&node_id(members[0].1)).cloned() {
-                    // these words were inferred before and have the same
-                    // types whatever is around them
-                    self.records.push(Record::Kept(kept.records.clone()));
-                    self.define(&members, kept.lets.clone());
-                    return Ok(Step::Resume);
+                let id = node_id(members[0].1);
+                if let Some(all) = self.kept.get(&id).cloned() {
+                    // these words were inferred before: if what their types
+                    // were worked out from is as it was then, so are they
+                    for kept in all.iter().rev() {
+                        if let Some(fit) = self.fits(kept) {
+                            self.reuse(&members, kept, fit)?;
+                            return Ok(Step::Resume);
+                        }
+                    }
                 }
-                let component = self.component(members)?;
+                // words met again are inferred apart from what is around
+                // them, so that the result can be kept whatever that is
+                let apart = self.inferring > 0 && !self.met.insert(id);
+                let component = self.component(members, apart)?;
                 self.pass(component, frames)
             }
             Frame::Component(mut component) => {
@@ -1995,9 +2167,22 @@ impl Checker {
                             && self.pending.len() == component.fields;
                         // (places inside the words mean nothing outside them)
                         self.reach = if fixed { component.reach } else { self.reach.min(component.reach) };
-                        if fixed && self.inferring > 0 {
-                            self.keep(&component, &lets);
-                        }
+                        let lets = if component.apart {
+                            let apart = self.apart.pop().expect("the words are being inferred apart");
+                            self.release(&component, lets, apart)?
+                        } else {
+                            if fixed && self.inferring > 0 {
+                                let kept = Kept {
+                                    lets: lets.clone(),
+                                    needs: Vec::new(),
+                                    vars: Vec::new(),
+                                    free: VarSet::new(),
+                                    records: Chunk(Vec::new()),
+                                };
+                                self.keep(&component, kept, &HashMap::new(), None);
+                            }
+                            lets
+                        };
                         self.define(&component.members, lets);
                         Ok(Step::Resume)
                     }
@@ -2079,17 +2264,384 @@ impl Checker {
     /// the binders met in their quotes with the types those have now: what
     /// the variables in them stand for may be forgotten before the types are
     /// used again (see `undo`).
-    fn keep(&mut self, component: &Component, lets: &[Rc<Binding>]) {
+    ///
+    /// `kept` is what is kept, but for the binders; `renamed` gives the
+    /// names that the free variables have in it, and `here` is what those
+    /// are for the binders just met.
+    fn keep(
+        &mut self,
+        component: &Component,
+        mut kept: Kept,
+        renamed: &HashMap<Key, Type>,
+        here: Option<Rc<Stands>>,
+    ) {
         let mut records: Records = self.records.drain(component.records..).collect();
         for record in &mut records {
-            if let Record::Binder(_, b) = record {
-                *b = Binding::make(self.resolve(&b.ty), b.word, VarSet::new(), false, FIXED);
+            match record {
+                Record::Binder(_, b) => {
+                    *b = Binding::make(self.copy(&b.ty, renamed), b.word, VarSet::new(), false, FIXED);
+                }
+                // what the variables of kept types inside these words are
+                // now, likewise
+                Record::Kept(_, Some(stands)) => {
+                    let now: Stands =
+                        stands.iter().map(|(key, found)| (key.clone(), self.copy_found(found, renamed))).collect();
+                    *stands = Rc::new(now);
+                }
+                Record::Kept(_, None) => {}
             }
         }
-        let records = Rc::new(Chunk(records));
-        self.records.push(Record::Kept(records.clone()));
-        let kept = Kept { lets: lets.to_vec(), records };
-        self.kept.insert(node_id(component.members[0].1), Rc::new(kept));
+        kept.records = Chunk(records);
+        let kept = Rc::new(kept);
+        self.records.push(Record::Kept(kept.clone(), here));
+        let all = self.kept.entry(node_id(component.members[0].1)).or_default();
+        if all.len() == KEPT {
+            all.remove(0);
+        }
+        all.push(kept);
+    }
+
+    /// The binding that a reference to `name` is to use: `real`, the one in
+    /// scope, or what stands in for it if the reference is from a set of
+    /// words that is being inferred apart from it (see "Kept types").
+    fn outside(&mut self, name: &str, real: Rc<Binding>, place: usize) -> Rc<Binding> {
+        match self.apart.last() {
+            // (a binding that is the same every time needs no stand-in)
+            Some(top) if place < top.place && (real.varies || real.floor != FIXED) => {
+                if let Some(&i) = top.held.get(&place) {
+                    return top.needs[i].like.clone();
+                }
+            }
+            _ => return real,
+        }
+        // Each set of words that the name is outside of has its own
+        // stand-in, for the stand-in of the set around it: find the
+        // innermost one there is so far, and go inwards from it.
+        let mut from = self.apart.len() - 1;
+        let mut source = real;
+        while from > 0 {
+            let around = &self.apart[from - 1];
+            if place >= around.place {
+                break;
+            }
+            if let Some(&i) = around.held.get(&place) {
+                source = around.needs[i].like.clone();
+                break;
+            }
+            from -= 1;
+        }
+        for i in from..self.apart.len() {
+            source = self.stand_in(i, name, place, source);
+        }
+        source
+    }
+
+    /// Makes what stands in for the binding `source` of `name` in the set
+    /// of words `self.apart[i]`: the same binding with the free variables of
+    /// its type, as that is now, renamed.
+    fn stand_in(&mut self, i: usize, name: &str, place: usize, source: Rc<Binding>) -> Rc<Binding> {
+        let level = self.apart[i].level;
+        for key in self.free(&source.ty) {
+            // (a rigid type stands for itself)
+            let own = source.quantified.contains(&key)
+                || key.0 == Kind::Rigid
+                || self.row_skolems.contains(&key.1);
+            if !own && !self.apart[i].renamed.contains_key(&key) {
+                let var = self.name_at('#', level);
+                self.apart[i].order.push((key.clone(), var.clone()));
+                self.apart[i].renamed.insert(key, Type::Var(var));
+            }
+        }
+        let ty = self.copy(&source.ty, &self.apart[i].renamed);
+        let like = Binding::make(ty, source.word, source.quantified.clone(), true, FIXED);
+        let apart = &mut self.apart[i];
+        apart.held.insert(place, apart.needs.len());
+        apart.needs.push(Held { name: name.to_string(), like: like.clone(), source });
+        like
+    }
+
+    /// The end of a set of words that was inferred apart from its
+    /// surroundings: puts what was found out about the stand-ins to the
+    /// bindings they stood for, and keeps the result if it is all there is
+    /// to inferring the words.  Returns the bindings of the words.
+    fn release(
+        &mut self,
+        component: &Component,
+        lets: Vec<Rc<Binding>>,
+        apart: Apart,
+    ) -> Check<Vec<Rc<Binding>>> {
+        let Apart { needs, order, .. } = apart;
+        // what the new variables were found to be, and the types of the
+        // words, with every value put in: a later pass of an enclosing word
+        // forgets the values
+        let mut vars: Vec<Stood> = Vec::with_capacity(order.len());
+        let mut free = VarSet::new();
+        for ((kind, _), var) in &order {
+            let found = self.found(*kind, var);
+            match &found {
+                Found::Type(t) => self.ftv(t, &mut free),
+                Found::Stack(s) => self.ftv_stack(s, &mut free),
+            }
+            let var = (*kind, var.clone());
+            let same = !self.known(&var);
+            vars.push(Stood { var, found, same });
+        }
+        let lets: Vec<Rc<Binding>> = lets
+            .iter()
+            .map(|b| {
+                let ty = self.resolve(&b.ty);
+                let varies = !closed(&ty, &b.quantified);
+                Binding::make(ty, true, b.quantified.clone(), varies, b.floor)
+            })
+            .collect();
+        // The result can be used again if nothing else came of inferring
+        // the words: no use of a field is left to settle, and the types of
+        // the words have no free variables but those of what was needed.
+        let rigid = |(kind, name): &Key| *kind == Kind::Rigid || self.row_skolems.contains(name);
+        let whole = self.pending.len() == component.fields
+            && !free.iter().any(rigid)
+            && lets.iter().all(|b| {
+                b.ty.all_written(|kind, name| {
+                    let key = (kind, name.clone());
+                    b.quantified.contains(&key) || free.contains(&key)
+                })
+            });
+        if whole {
+            // what is kept has variables of its own (it is put away before
+            // the variables it was worked out with are given values)
+            let renamed = self.fresh_map(&free);
+            let name = |t: &Type| match t {
+                Type::Var(name) => name.clone(),
+                _ => unreachable!("a variable is renamed to a variable"),
+            };
+            let here: Stands = renamed
+                .iter()
+                .map(|((kind, real), own)| {
+                    let found = match kind {
+                        Kind::Row => Found::Stack(bare(real)),
+                        _ => Found::Type(Type::Var(real.clone())),
+                    };
+                    ((*kind, name(own)), found)
+                })
+                .collect();
+            let kept = Kept {
+                lets: lets
+                    .iter()
+                    .map(|b| {
+                        let ty = self.copy(&b.ty, &renamed);
+                        Binding::make(ty, true, b.quantified.clone(), b.varies, FIXED)
+                    })
+                    .collect(),
+                needs: needs.iter().map(|held| Need { name: held.name.clone(), like: held.like.clone() }).collect(),
+                vars: vars
+                    .iter()
+                    .map(|stood| Stood {
+                        var: stood.var.clone(),
+                        found: self.copy_found(&stood.found, &renamed),
+                        same: stood.same,
+                    })
+                    .collect(),
+                free: renamed.iter().map(|((kind, _), own)| (*kind, name(own))).collect(),
+                records: Chunk(Vec::new()),
+            };
+            self.keep(component, kept, &renamed, (!here.is_empty()).then(|| Rc::new(here)));
+        }
+        // Here, the stand-ins are what they stood for.  A variable that
+        // nothing was found out about is given the variable it stood for as
+        // its value, and otherwise that one is given what was found: in
+        // either case the variable of the surroundings is the one that is
+        // left in every type, as it would be had it been used itself.  (It
+        // matters which: when the pass of an enclosing word is over, the
+        // guess it leaves keeps the variables in it, but not their values.)
+        for held in &needs {
+            if held.like.used.get() {
+                held.source.used.set(true);
+            }
+        }
+        for (((kind, real), var), stood) in order.iter().zip(&vars) {
+            let (to, from) = if stood.same { (var, real) } else { (real, var) };
+            self.solve(match kind {
+                Kind::Row => Job::Stacks(bare(to), bare(from), Relation::Unify),
+                _ => Job::Relate(Type::Var(to.clone()), Type::Var(from.clone()), Relation::Unify),
+            })?;
+        }
+        Ok(lets)
+    }
+
+    /// Can the kept types be used here?  They can if the names they were
+    /// worked out from have types of the same form here as they had then.
+    fn fits(&mut self, kept: &Kept) -> Option<Fit> {
+        let mut fit = Fit { refs: Vec::with_capacity(kept.needs.len()), onto: HashMap::new() };
+        if kept.needs.is_empty() {
+            return Some(fit);
+        }
+        for need in &kept.needs {
+            let (real, place) = self.lookup(&need.name)?;
+            let reach = reached(&real, place);
+            fit.refs.push((self.outside(&need.name, real, place), reach));
+        }
+        fit.onto = self.alike(kept, &fit.refs)?;
+        // (every variable that was renamed is in one of the types)
+        kept.vars.iter().all(|stood| fit.onto.contains_key(&stood.var)).then_some(fit)
+    }
+
+    /// Compares the types that kept types were worked out from with the
+    /// types of the same names here, `refs`.  If they differ only in what
+    /// their variables are called (free ones for free ones, each for one,
+    /// and likewise the quantified ones), returns the variable here for
+    /// each variable there.
+    fn alike(&self, kept: &Kept, refs: &[(Rc<Binding>, usize)]) -> Option<HashMap<Key, Key>> {
+        enum Pair<'a> {
+            Types(&'a Type, &'a Type),
+            Stacks(&'a StackType, &'a StackType),
+        }
+        /// The variables matched so far, and the quantified ones on each
+        /// side.
+        #[derive(Default)]
+        struct Vars {
+            onto: HashMap<Key, Key>,
+            back: HashMap<Key, Key>,
+            there: HashSet<Key>,
+            here: HashSet<Key>,
+        }
+        impl Vars {
+            fn same(&mut self, checker: &Checker, kind: Kind, there: &Name, here: &Name) -> bool {
+                if checker.row_skolems.contains(there) || checker.row_skolems.contains(here) {
+                    return there == here;
+                }
+                let (there, here) = ((kind, there.clone()), (kind, here.clone()));
+                if self.there.contains(&there) != self.here.contains(&here) {
+                    return false;
+                }
+                match (self.onto.get(&there), self.back.get(&here)) {
+                    (None, None) => {
+                        self.onto.insert(there.clone(), here.clone());
+                        self.back.insert(here, there);
+                        true
+                    }
+                    (Some(h), Some(t)) => *h == here && *t == there,
+                    _ => false,
+                }
+            }
+        }
+        let mut vars = Vars::default();
+        // the types there are as they were written down then; the types
+        // here are read with the values of their variables put in
+        let mut work: Vec<Pair> = Vec::new();
+        for (need, (b, _)) in kept.needs.iter().zip(refs) {
+            let like = &need.like;
+            if like.word != b.word || like.quantified.len() != b.quantified.len() {
+                return None;
+            }
+            vars.there.extend(like.quantified.iter().cloned());
+            vars.here.extend(b.quantified.iter().cloned());
+            work.push(Pair::Types(&like.ty, &b.ty));
+            while let Some(pair) = work.pop() {
+                match pair {
+                    Pair::Stacks(there, here) => {
+                        let (row, items) = self.stack_items(here);
+                        if there.top.len() != items.len() || !vars.same(self, Kind::Row, &there.row, row) {
+                            return None;
+                        }
+                        work.extend(there.top.iter().zip(items).map(|(t, h)| Pair::Types(t, h)));
+                    }
+                    Pair::Types(there, here) => match (there, self.vprune(here)) {
+                        (Type::Var(t), Type::Var(h)) => {
+                            if !vars.same(self, Kind::Value, t, h) {
+                                return None;
+                            }
+                        }
+                        (Type::Skolem(t), Type::Skolem(h)) if t == h => {}
+                        (Type::Atom(t), Type::Atom(h)) if t == h => {}
+                        (Type::App(t), Type::App(h)) if t.name == h.name && t.args.len() == h.args.len() => {
+                            work.extend(t.args.iter().zip(&h.args).map(|(t, h)| Pair::Types(t, h)));
+                        }
+                        (Type::Func(t), Type::Func(h)) => {
+                            work.push(Pair::Stacks(&t.output, &h.output));
+                            work.push(Pair::Stacks(&t.input, &h.input));
+                        }
+                        (Type::Forall(t), Type::Forall(h)) => {
+                            // (the very same type, with nothing in it that
+                            // could be something else now)
+                            if Rc::ptr_eq(t, h) && t.written().is_empty() && self.sound(h) {
+                                continue;
+                            }
+                            if t.vars.len() != h.vars.len() {
+                                return None;
+                            }
+                            vars.there.extend(t.vars.iter().cloned());
+                            vars.here.extend(h.vars.iter().cloned());
+                            work.push(Pair::Stacks(&t.body.output, &h.body.output));
+                            work.push(Pair::Stacks(&t.body.input, &h.body.input));
+                        }
+                        _ => return None,
+                    },
+                }
+            }
+        }
+        Some(vars.onto)
+    }
+
+    /// Uses kept types for a set of words (see "Kept types"): what
+    /// inferring the words would find out about the names they refer to
+    /// is put to those names, and the words come into scope.
+    fn reuse(&mut self, members: &[(&Scope, &Scope)], kept: &Rc<Kept>, fit: Fit) -> Check<()> {
+        if kept.needs.is_empty() {
+            self.records.push(Record::Kept(kept.clone(), None));
+            self.define(members, kept.lets.clone());
+            return Ok(());
+        }
+        // the names count as referred to
+        let mut low = FIXED;
+        for (b, reach) in &fit.refs {
+            b.used.set(true);
+            low = low.min(*reach);
+        }
+        self.reach = self.reach.min(low);
+        debug_assert!(kept.free.iter().all(|key| !self.known(key)), "a kept variable has a value");
+        // A variable that nothing was found out about is, here, the
+        // variable of the surroundings that is where it was; the other
+        // variables in what is kept are new ones for each use.
+        let mut m: HashMap<Key, Type> = HashMap::new();
+        for stood in kept.vars.iter().filter(|stood| stood.same) {
+            let own = match &stood.found {
+                Found::Type(Type::Var(name)) => name.clone(),
+                Found::Stack(s) => s.row.clone(),
+                _ => unreachable!("nothing was found out about the variable"),
+            };
+            m.insert((stood.var.0, own), Type::Var(fit.onto[&stood.var].1.clone()));
+        }
+        for key in &kept.free {
+            if !m.contains_key(key) {
+                m.insert(key.clone(), Type::Var(self.fresh()));
+            }
+        }
+        for stood in kept.vars.iter().filter(|stood| !stood.same) {
+            let here = &fit.onto[&stood.var].1;
+            let job = match self.copy_found(&stood.found, &m) {
+                Found::Type(t) => Job::Relate(Type::Var(here.clone()), t, Relation::Unify),
+                Found::Stack(s) => Job::Stacks(bare(here), s, Relation::Unify),
+            };
+            self.solve(job)?;
+        }
+        let lets = kept
+            .lets
+            .iter()
+            .map(|b| Binding::make(self.copy(&b.ty, &m), true, b.quantified.clone(), b.varies, low))
+            .collect();
+        let stands: Stands = m
+            .into_iter()
+            .map(|(key, t)| {
+                let found = match (key.0, t) {
+                    (Kind::Row, Type::Var(name)) => Found::Stack(bare(&name)),
+                    (_, t) => Found::Type(t),
+                };
+                (key, found)
+            })
+            .collect();
+        self.records.push(Record::Kept(kept.clone(), (!stands.is_empty()).then(|| Rc::new(stands))));
+        self.define(members, lets);
+        Ok(())
     }
 
     /// Types for words that are defined in terms of each other (or one word,
@@ -2110,7 +2662,21 @@ impl Checker {
     /// to have its candidate type under those assumptions.  (The earlier
     /// passes only supply guesses.  The accepting pass is an ordinary check
     /// of the quotes against assumed signatures.)
-    fn component<'a>(&mut self, members: Vec<(&'a Scope, &'a Scope)>) -> Check<Component<'a>> {
+    fn component<'a>(
+        &mut self,
+        members: Vec<(&'a Scope, &'a Scope)>,
+        apart: bool,
+    ) -> Check<Component<'a>> {
+        if apart {
+            self.apart.push(Apart {
+                place: self.scopes.trail.len(),
+                level: self.level,
+                needs: Vec::new(),
+                held: HashMap::new(),
+                renamed: HashMap::new(),
+                order: Vec::new(),
+            });
+        }
         // everything to do with the words is a level down, until their types
         // have been generalised
         self.level += 1;
@@ -2157,6 +2723,7 @@ impl Checker {
             inside: self.scopes.mark(),
             reach,
             place: self.scopes.trail.len(),
+            apart,
         })
     }
 
@@ -2412,6 +2979,18 @@ struct Component<'a> {
     reach: usize,
     /// how many names were in scope before these words
     place: usize,
+    /// are the words being inferred apart from their surroundings (see
+    /// "Kept types")?
+    apart: bool,
+}
+
+/// Whether kept types can be used: see `Checker::fits`.
+struct Fit {
+    /// the bindings here of the names the types were worked out from, and
+    /// what a reference to each adds to `Checker::reach`
+    refs: Vec<(Rc<Binding>, usize)>,
+    /// the variable here for each variable in the types those names had
+    onto: HashMap<Key, Key>,
 }
 
 /// Where in the program each name is referred to, worked out when it is
@@ -2714,16 +3293,59 @@ pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>, data: &Data) -> Result<
     let effect = checker.resolve_func(&effect);
     let mut types: HashMap<String, Option<Type>> = HashMap::new();
     let records = std::mem::take(&mut checker.records);
+    /// What is left to go through.
+    enum Left<'a> {
+        Records(&'a [Record]),
+        /// the end of the records of kept types: these variables were
+        /// given values for them
+        Forget(Vec<Key>),
+    }
     // the lists of records still to go through, the innermost last
-    let mut lists: Vec<&[Record]> = vec![&records];
-    while let Some(list) = lists.pop() {
+    let mut lists = vec![Left::Records(&records)];
+    while let Some(left) = lists.pop() {
+        let list = match left {
+            Left::Records(list) => list,
+            Left::Forget(keys) => {
+                for (kind, name) in keys {
+                    if kind == Kind::Row {
+                        checker.rsub.remove(&name);
+                    } else {
+                        checker.vsub.remove(&name);
+                    }
+                }
+                continue;
+            }
+        };
         let (first, rest) = match list.split_first() {
             Some(split) => split,
             None => continue,
         };
-        lists.push(rest);
+        lists.push(Left::Records(rest));
         match first {
-            Record::Kept(chunk) => lists.push(&chunk.0),
+            Record::Kept(kept, stands) => {
+                // The types of these binders are in terms of the variables
+                // of the kept types.  While they are gone through, each of
+                // those has as its value what it is for this use of the
+                // types.
+                let mut given = Vec::new();
+                for (key, found) in stands.iter().flat_map(|stands| stands.iter()) {
+                    debug_assert!(!checker.known(key), "a kept variable has a value");
+                    match found {
+                        Found::Type(t) => {
+                            checker.vsub.insert(key.1.clone(), t.clone());
+                            given.push(key.clone());
+                        }
+                        Found::Stack(s) => {
+                            checker.rsub.insert(key.1.clone(), s.clone());
+                            given.push(key.clone());
+                        }
+                    }
+                }
+                if !given.is_empty() {
+                    lists.push(Left::Forget(given));
+                }
+                lists.push(Left::Records(&kept.records.0));
+            }
             Record::Binder(name, b) => {
                 let rt = checker.resolve(&b.ty);
                 let ty = if b.word || !matches!(rt, Type::Func(_) | Type::Forall(..) | Type::Var(_))

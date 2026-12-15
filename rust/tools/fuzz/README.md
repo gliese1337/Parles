@@ -35,7 +35,8 @@ Each writes one program per line and is repeatable from its seed.
 |---|---|---|
 | `gen_typed.py COUNT SEED [RECURSIVE]` | well-typed programs in which every expression is a number: closures capturing variables from several levels out, words with arguments, curried functions, blocks, polymorphic words used at two types, recursive words with further words defined inside | 60% |
 | `gen_loose.py COUNT SEED` | the same kinds of thing put together without regard to types, with type declarations | 9% |
-| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested` and `declared` are built in) | 10% |
+| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared` and `apart` are built in) | 10% |
+| `gen_apart.py COUNT SEED [DEPTH]` | well-typed programs of recursive words inside recursive words, DEPTH deep (default 5), whose inner words use the arguments, values and words of the ones around them and call them: what the types kept for such words are tested with. Keep DEPTH under 8 for a compiler from before those | 50–70% |
 | `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the type test cases and the programs in `../tests`; reads them from the Python implementation's directory | 8% |
 | `gen_comments.py PROGRAMS SEED` | the programs of a file with `#;`, operators and brackets put in at random | 6% |
 | `gen_soup.py COUNT SEED` | random token sequences, for parsers | 20% parse |
@@ -95,13 +96,14 @@ and, where the compiler failed, the last pass that finished:
 
 ```
 python3 tools/fuzz/depth.py --run target/release/parlesc --sizes 1000,100000 quotes closures words
-python3 tools/fuzz/depth.py --run target/release/parlesc --sizes 8,12,16 rec-outer-arg
+python3 tools/fuzz/depth.py --run target/release/parlesc --sizes 1000,100000 rec-outer-arg
 python3 tools/fuzz/depth.py closures 5
 ```
 
 The shapes whose names begin `rec-` are recursive words inside recursive words. `rec-outer-arg`
-is the one case whose time still doubles with each level; `rec-declared` and `rec-passed` are
-the two ways of writing it that do not.
+is the case whose time doubled with each level before such words were inferred apart from
+their surroundings (never run a compiler that old on it more than 14 deep); `rec-declared` and
+`rec-passed` are the two ways of writing it that never did.
 
 The peak memory includes a few megabytes of the harness itself. Every shape must leave the
 stack no higher at the bottom of the nest than at the top, or what is measured is the cost of

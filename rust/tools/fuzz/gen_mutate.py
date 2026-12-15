@@ -77,6 +77,58 @@ if < 1 2 [1] : (A -> A num) [2] ; (if #t ["a"] ["b"]) : str
 \f [n -> \g [m -> if < m 1 [f 0] [g - m 1]]; if < n 1 [0] [g n]]; f 2
 \ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; \f [n g -> \h [m -> if < m 1 [ap g] [h - m 1]]; if < n 1 [h 1] [f - n 1 g]]; f 1 [+ 1]
 ''',
+    # words inside recursive words that depend on what is around them (arguments and values of
+    # the words outside, words beside them, the words outside themselves), nested deeply enough
+    # for the inner ones to be met more than once: the types kept for them, and when those are
+    # used again
+    'apart': r'''
+\f [n -> \g [m -> \h [k -> if < k 1 [+ m n] [h - k 1]]; if < m 1 [h 2] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n -> \hp [+ n 1]; \g [m -> if < m 1 [hp] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n -> \hp [n]; \g [m -> \h [k -> if < k 1 [hp] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n -> \g [m -> if < m 1 [f - n 1] [g - m 1]]; if < n 1 [0] [g n]]; f 2
+\f [n -> \g [m -> \h [k -> if < k 1 [g - m 1] [h - k 1]]; if < m 1 [f - n 1] [h m]]; if < n 1 [0] [g n]]; f 2
+\f [n -> \g [m -> \h [k -> \j [q -> if < q 1 [h - k 1] [j - q 1]]; if < k 1 [g - m 1] [j k]]; if < m 1 [f - n 1] [h m]]; if < n 1 [0] [g n]]; f 2
+\f [n -> \v + n 1; \g [m -> \h [k -> if < k 1 [v] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n c -> \g [m -> \h [k -> if < k 1 [1 | call c] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 c]]; f 2 [+ 1]
+\f [n c -> \v call c 1; \g [m -> \h [k -> if < k 1 [2 | call c] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [+ v g 3] [f - n 1 c]]; f 2 [+ 1]
+\f [n c -> \g [m -> \v call c 1; \h [k -> if < k 1 [1 2 | drop call c] [h - k 1]]; if < m 1 [+ v h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 c]]; f 2 [+ 1]
+\f [n a b -> \g [m -> drop if #t [a] [b]; \h [k -> if < k 1 [call a 5 | call b] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 a b]]; f 2 [+ 1] [+ 2]
+\f [n a b -> \g [m -> \h [k -> if < k 1 [drop if #t [a] [b] call a 5 | call b] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 a b]]; f 2 [+ 1] [+ 2]
+\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; \f [n c -> \g [m -> \h [k -> if < k 1 [drop call c 1 ap c] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 1] [f - n 1 c]]; f 1 [+ 1]
+\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; \f [n c -> \g [m -> \h [k -> if < k 1 [ap c drop call c 1] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 1] [f - n 1 c]]; f 1 [+ 1]
+\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; \f [n c -> \g [m -> drop call c 1; \h [k -> if < k 1 [ap c] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 1] [f - n 1 c]]; f 1 [+ 1]
+\f [n c : (A num -> A num) -> \g [m -> \h [k -> if < k 1 [c k] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 [+ n]]]; f 2 [+ 1]
+\f [n -> \g : (A num -> A any) [m -> \h [k -> if < k 1 [n] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n -> \g [m -> \h : (A num -> A any) [k -> if < k 1 [+ m n] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n -> \g [m -> \ev [k -> if < k 1 [n] [od - k 1]]; \od [k -> if < k 1 [m] [ev - k 1]]; if < m 1 [ev 4] [g - m 1]]; if < n 1 [g 2] [f - n 1]]; f 2
+\f [n x -> \g [m -> \h [k -> if < k 1 [x] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 x]]; drop f 2 "s" ; f 1 5
+\f [n -> \g [m -> \h [k -> if < k 1 [[+ m n]] [h - k 1]]; if < m 1 [call h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\a [w -> \b [x -> \c [y -> \d [z -> if < z 1 [+ w + x y] [d - z 1]]; if < y 1 [d 1] [c - y 1]]; if < x 1 [c 1] [b - x 1]]; if < w 1 [b 1] [a - w 1]]; a 1
+\f [n -> \g [m -> \h [k -> if < k 1 [+ m "s"] [h - k 1]]; if < m 1 [h 2] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n -> \g [m -> \h [k -> if < k 1 [+ n 1] [h - k 1]]; print n; if < m 1 [h 2] [g - m 1]]; if < 1 2 [g 3] [f n]]; f "s"
+\f [n x -> \g [m -> \h [k -> if < k 1 [x] [h - k 1]]; \i [y -> h 1]; if < m 1 [i 0] [g - m 1]]; if < n 1 [g 1] [f - n 1 x]]; f 2 #t
+\f [n c -> \g [m -> \h [k -> if < k 1 [call c c] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 c]]; f 2 [drop 1]
+call [ \v ; \f [a -> \g [b -> \h [k -> if < k 1 [v] [h - k 1]]; if < b 1 [h 1] [g - b 1]]; if < a 1 [g 1] [f - a 1]] ; f 1 ] 5
+[ \v ; \f [a -> \g [b -> [[ \w v ; \h [\i []] w ] g ]] ; [g f] ] ; f 1 ]
+\f [n -> \s [x -> + x n]; \g [m -> \t [y -> s + y m]; \h [k -> if < k 1 [t s 1] [h - k 1]]; if < m 1 [h 2] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n -> \g [m -> \h [k -> if < k 1 [n] [h - k 1]]; if < m 1 [+ h 1 h 2] [drop h 1 "s" g - m 1]]; if < n 1 [g 1] [f - n 1]]; f 2
+\f [n c -> \g [m -> \h [k -> if < k 1 [dup c] [h - k 1]]; if < m 1 [drop drop h 3 0] [g - m 1]]; if < n 1 [g 1] [f - n 1 c]]; f 2 [+ 1]
+\f [n -> \g [m -> \h : (forall A . A num -> A num) [k -> if < k 1 [n] [h - k 1]]; if < m 1 [h 3] [g - m 1]]; if < n 1 [g 1] [f - n 1]]; f 2
+\f [n -> \g [m -> \h [k -> if < k 1 [drop f 0 m] [h - k 1]]; if < m 1 [n] [h m]]; if < n 1 [0] [g n]]; f 2
+\f [n -> \g [m -> \id [x -> x]; \h [k -> if < k 1 [id n] [id h - k 1]]; drop id "s"; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 1] [f - n 1]]; f 2
+\f [n -> \g [m -> \mk [a -> [b -> + a + b n]]; \h [k -> if < k 1 [call mk m 1] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 1] [f - n 1]]; f 2
+\f [n -> \g [m c -> \h [k -> if < k 1 [m.c] [h - k 1]]; if < m 1 [h 1] [g - m 1 c]]; if < n 1 [g 1 [+ n]] [f - n 1]]; f 2
+\f [n -> \g [m -> \h [k -> if < k 1 [m] [h - k 1]] : (A num -> A num); if < m 1 [h 1] [g - m 1]]; if < n 1 [g 1] [f - n 1]]; f 2
+#type p {x : num y : num}; #type q {x : str}; \f [n r -> \g [m -> \h [k -> if < k 1 [x r] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 r]]; f 2 p 1 2
+#type p {x : num y : num}; #type q {x : str}; \f [n r -> \g [m -> drop y r; \h [k -> if < k 1 [r.x] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 r]]; f 2 p 1 2
+#type (opt 'a) {none | some 'a}; \f [n o -> \g [m -> \h [k -> if < k 1 [#match {none [0] | some [v -> + v m]} o] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 o]]; f 2 some 4
+\f [n -> \g [m -> if < m 1 [print f - n 1 0] [g - m 1]]; if < n 1 [0] [g n]]; f 2
+\f [n -> \g [m -> \h [k -> if < k 1 [1 | f] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [0] [g n]]; f 2
+\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; \f [n -> \g [m -> \h [k -> if < k 1 [ap [f]] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [0] [g n]]; f 2
+\f [n -> \g [m -> \v f - n 1; \h [k -> if < k 1 [call v] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [[0]] [g n]]; f 2
+\f [n -> \g [m -> \h [k -> if < k 1 [+ 1 f - n 1] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 ["s"] [g n]]; f 2
+#type (lst 'a) {nil | cons 'a (lst 'a)}; \f [n l -> \g [m -> \h [k acc -> if < k 1 [acc] [h - k 1 cons m acc]]; if < m 1 [h 2 l] [g - m 1]]; if < n 1 [g 1] [f - n 1 cons n l]]; f 2 nil
+''',
 }
 
 def main(argv):
