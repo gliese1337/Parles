@@ -74,6 +74,9 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         "length" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Len, 0)],
         "char-at" => binary(Dest::Stack, Op::Char),
         "fail" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Fail, 0)],
+        // the string and where the part starts; where it ends is taken
+        // from the stack by the instruction
+        "slice" => binary(Dest::Stack, Op::Slice),
         _ => return None,
     })
 }
@@ -118,6 +121,9 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("length", func("a", vec![Type::atom("str")], "a", vec![num()])),
         // the position is under the string: `char-at s i`, `s.char-at i`
         ("char-at", func("a", vec![num(), Type::atom("str")], "a", vec![num()])),
+        // the string on top, then where the part starts and where it ends:
+        // `slice s from to`, `s.slice from to`
+        ("slice", func("a", vec![num(), num(), Type::atom("str")], "a", vec![Type::atom("str")])),
         // never returns, so what it leaves can be whatever is wanted
         ("fail", func("a", vec![Type::atom("str")], "b", vec![])),
     ]

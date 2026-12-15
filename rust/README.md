@@ -50,8 +50,11 @@ cargo test
   program, or the compiler's message.
 * `tests/data.rs`: declared types (`#type`, constructors, fields, `#struct`,
   `#match`), in the same form, and the compiled form of a `#match`.
-* `tests/io.rs`: `read`, `length`, `char-at`, `=` and `fail`: each program
-  with its input, and what it leaves and prints or how it stops.
+* `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
+  program with its input, and what it leaves and prints or how it stops.
+* `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
+  Parles" below) against this one, on the test programs and on a few that are
+  rejected; and, in a release build only, on itself.
 * `tests/deep.rs`: programs of 10,000 statements, compiled and run on a
   thread with a 512 KiB stack.
 * `tests/programs.rs`: every program in `../tests` and in `tests/programs`,
@@ -89,8 +92,10 @@ them.
   compiles to the instruction `s = fmt "<format>`, which pops one value for
   each directive (the first directive's first) and pushes the result. A
   literal without directives is still `s = mov "<text>`.
-* `read`, `length`, `char-at` and `fail` (instructions `read`, `len`, `char`
-  and `fail`), and `=` on values of any one type, where Python's is for
+* `read`, `length`, `char-at`, `slice` and `fail` (instructions `read`, `len`,
+  `char`, `slice` and `fail`; `slice rN rM` takes the string and the first
+  position from its arguments and pops the second position from the stack),
+  and `=` on values of any one type, where Python's is for
   numbers; the instruction is still `eq`. The machine keeps a string as
   UTF-8. The first time a string that is not all ASCII is measured or
   indexed, the offset of each of its characters is noted, so `char-at` takes
@@ -268,13 +273,65 @@ on, runs every program that was accepted, and reports any that the VM stops
 for a reason that types should rule out. `tools/fuzz/gen_data.py` writes such
 files. See `tools/fuzz/README.md`.
 
+## The compiler in Parles
+
+`../selfhost/parlesc.par` is the compiler again, written in Parles: one file
+of definitions, which reads a program with `read` and prints the compiled
+program a line at a time, or stops with `fail` and the message that `parlesc`
+gives. It is run by `parlesvm`:
+
+```
+target/release/parlesc ../selfhost/parlesc.par > parlesc.code
+target/release/parlesvm parlesc.code program.par > program.code
+```
+
+`program.code` then ends with the machine's `Final Stack: []`; the rest of it
+is what `parlesc program.par` writes.
+
+It has the passes of this crate in the same order, and each part of the file
+names the file here that it follows: the tokenizer, comments and the parser
+(a literal translation of the parser's loop, so that the same thing is found
+wrong first), declared types, unique names, merging, type inference,
+flattening, code generation with the same peephole pass, and the text form.
+What is different is what Parles does not have:
+
+* Nothing can be changed, so every table is a tree that is copied along one
+  path when something is put in it: a search tree in the order of the hashes
+  of the keys for names, and a tree of binary digits for numbers (type
+  variables are numbers there). What a pass knows is a value handed from each
+  word to the next.
+* There are no exceptions, so matching two types gives back either what is
+  now known or a message, and everything else that goes wrong is a `fail`.
+* It recurses along the tree. The machine keeps its frames on the heap, so
+  the depth of a program is bounded by memory there too.
+* The type checker is the plain algorithm: the variables of a quote's or a
+  word's type that can be generalised are found from the types of what is in
+  scope (the definition that a debug build of this crate checks its levels
+  against), and nothing is kept between the passes over a recursive word. So
+  it accepts and rejects the same programs with the same messages, but takes
+  time that grows faster than the program where this crate was made linear:
+  with the depth of nested quotes (quadratic) and with recursive words nested
+  in recursive words (doubling for each level).
+
+Measured (release build): it compiles itself, 2,500 lines, in 14 s and
+175 MB, to the text it was run from; without its type checker the same takes
+1.2 s. A program of 8,000 one-line definitions takes 18 s, and 2,000 take
+5 s; quotes nested 2,000 deep take 40 s.
+
+Checked against `parlesc` on 16,000 programs from the generators in
+`tools/fuzz` and the programs of the tests here: where `parlesc` compiles a
+program this writes the same text, byte for byte, and where it does not this
+stops with the same message; and the type it finds for each of the 2,500
+accepted programs is the same.
+
 ## Compatibility with the Python implementation
 
 For a program that uses none of the above, the compiled program is the same
 text, byte for byte, and type errors have the same messages, so the halves
 can be mixed: `python3 ParlesCompiler.py | parlesvm` and `parlesc | python3
 ParlesVM.py` both work. The Python VM does not have the instructions `fmt`,
-`and`, `or`, `new`, `get`, `fld`, `jtag`, `read`, `len`, `char` and `fail`.
+`and`, `or`, `new`, `get`, `fld`, `jtag`, `read`, `len`, `char`, `slice` and
+`fail`.
 One kind of old program is treated differently: `=` on two values that are
 not numbers is a type error in Python, and here it is accepted if they have
 the same type, or else rejected with a message that may name the two types

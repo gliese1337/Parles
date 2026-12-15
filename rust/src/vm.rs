@@ -72,6 +72,27 @@ impl Text {
     }
 }
 
+impl Text {
+    /// The characters from the position `from` up to the position `to`, if
+    /// those are positions in the string, or its end, in that order.
+    pub fn slice(&self, from: usize, to: usize) -> Option<&str> {
+        if from > to {
+            return None;
+        }
+        match self.starts() {
+            None => self.text.get(from..to),
+            Some(starts) => {
+                let at = |position: usize| match position.cmp(&starts.len()) {
+                    std::cmp::Ordering::Less => Some(starts[position]),
+                    std::cmp::Ordering::Equal => Some(self.text.len()),
+                    std::cmp::Ordering::Greater => None,
+                };
+                self.text.get(at(from)?..at(to)?)
+            }
+        }
+    }
+}
+
 impl Deref for Text {
     type Target = str;
 
@@ -514,6 +535,25 @@ fn execute<W: Write>(
                         return Err(format!(
                             "char-at: no position {} in a string of {} characters",
                             position,
+                            text.length()
+                        ))
+                    }
+                }
+            }
+            Op::Slice => {
+                let (text, from) = (text(&v1)?, int(&v2)?);
+                let to = int(&stack.pop().ok_or("stack underflow")?)?;
+                let part = match (usize::try_from(from), usize::try_from(to)) {
+                    (Ok(from), Ok(to)) => text.slice(from, to),
+                    _ => None,
+                };
+                match part {
+                    Some(part) => Value::Str(Text::new(part)),
+                    None => {
+                        return Err(format!(
+                            "slice: no part from {} to {} in a string of {} characters",
+                            from,
+                            to,
                             text.length()
                         ))
                     }

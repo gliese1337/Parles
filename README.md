@@ -239,9 +239,11 @@ Their types are `(A -> A str)`, `(A str -> A num)` and `(A str num -> A num)`. A
 
     \at [i -> if < i src.length [src.char-at i] [-1]];
 
-`"%c"` goes the other way, from a code point to a string, and a format puts strings together, so these are enough to write the rest. This is the part of a string from one position up to another:
+`slice` is the part of a string from one position up to, and not including, another: `slice "hello, world" 7 12`, or `"hello, world".slice 7 12`, is `"world"`. Its type is `(A str num num -> A str)`. The second position may be the length of the string, and the two may be the same, which gives the empty string; any other positions that are not in the string, or are the wrong way round, stop the program.
 
-    \sub [s from to -> if < from to ["%c%s" s.char-at from sub s + from 1 to] [""]]
+    \word [s from to -> if < to s.length [s.slice from to] [s.slice from s.length]]
+
+`"%c"` goes the other way, from a code point to a string, and a format puts strings together: `"%s%s"` joins two.
 
 `fail` stops the program with a message: `fail "line %d: unexpected %s" n word`. Its type is `(A str -> B)`. Since it never returns, what it leaves on the stack can be whatever the code around it needs, and it can stand wherever a value is wanted:
 
@@ -378,6 +380,14 @@ A program that reads its input has to be compiled to a file, so that standard in
     target/release/parlesvm scan.code < tests/programs/scan.input
 
 The message of `fail` goes to standard error, and the exit status is then 1.
+
+The compiler is also written in Parles itself: `selfhost/parlesc.par` reads a program from its input and prints the compiled program, the same text that `parlesc` writes for it, or stops with the same message. Compiled by `parlesc`, it compiles itself to the text it was run from:
+
+    target/release/parlesc ../selfhost/parlesc.par > parlesc.code
+    target/release/parlesvm parlesc.code ../tests/test8.par > test8.code
+    target/release/parlesvm parlesc.code ../selfhost/parlesc.par > again.code
+
+(The machine prints `Final Stack: []` after what the program printed, so that is the last line of `test8.code` and `again.code`; without it, `again.code` is `parlesc.code`.) See "The compiler in Parles" in `rust/README.md`.
 
 The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements.
 

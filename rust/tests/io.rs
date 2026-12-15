@@ -1,5 +1,5 @@
 //! The words that let a program read its input, take strings apart, compare
-//! values and stop: `read`, `length`, `char-at`, `=` and `fail`.
+//! values and stop: `read`, `length`, `char-at`, `slice`, `=` and `fail`.
 //!
 //! Each case is a program and its input, with either its type, the stack it
 //! leaves (top first) and what it prints, or the way it stops.
@@ -49,6 +49,20 @@ fn cases() -> Vec<(String, &'static str, Want)> {
             Gives("(R -> R num)", "[294]", "")),
         (s(r#"\sub [s from to -> if < from to ["%c%s" s.char-at from sub s + from 1 to] [""]]; sub "hello, world" 7 12"#), "",
             Gives("(R -> R str)", "['world']", "")),
+
+        // ---- slice: the characters from one position up to another
+        (s(r#"slice "hello, world" 7 12"#), "", Gives("(R -> R str)", "['world']", "")),
+        (s(r#"\s "héllo λ"; s.slice 0 5 s.slice 6 7 s.slice 3 3 s.slice 0 s.length"#), "",
+            Gives("(R -> R str str str str)", "['héllo', 'λ', '', 'héllo λ']", "")),
+        (s(r#"length slice read 1 3 slice "" 0 0"#), "aλcd", Gives("(R -> R num str)", "[2, '']", "")),
+        (s(r#"\word [s i -> s.slice i + i 3]; word "abcdef" 1 = "bcd" word "abcdef" 1"#), "",
+            Gives("(R -> R str bool)", "['bcd', 1]", "")),
+        (s(r#"slice "abc" 2 1"#), "", Faults("slice: no part from 2 to 1 in a string of 3 characters")),
+        (s(r#"slice "abc" 0 4"#), "", Faults("slice: no part from 0 to 4 in a string of 3 characters")),
+        (s(r#"slice "aλ" -1 1"#), "", Faults("slice: no part from -1 to 1 in a string of 2 characters")),
+        (s(r#"slice "aλ" 1 3"#), "", Faults("slice: no part from 1 to 3 in a string of 2 characters")),
+        (s(r#"slice 1 2 3"#), "", Rejected("Type error: Cannot unify num with str")),
+        (s(r#"slice "a" "b" 1"#), "", Rejected("Type error: Cannot unify str with num")),
 
         // ---- =: any two values of one type
         (s(r#"= "ab" "ab" = "ab" "ac" = read "x""#), "x", Gives("(R -> R bool bool bool)", "[1, 0, 1]", "")),

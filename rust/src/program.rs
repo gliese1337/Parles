@@ -18,8 +18,10 @@
 //! value for each directive of the format string that is its argument.
 //! `eq` compares any two values of one type.  `read` is the rest of the
 //! machine's input as a string, `len rN` the number of characters in a
-//! string, `char rN rM` the code point of the character at a position, and
-//! `fail rN` ends the run with the string as the message.
+//! string, `char rN rM` the code point of the character at a position,
+//! `slice rN rM` the part of a string from a position up to another, which
+//! it pops from the stack, and `fail rN` ends the run with the string as the
+//! message.
 //!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
@@ -105,9 +107,13 @@ pub enum Op {
     Char,
     /// Stop the program: the first argument is the message.
     Fail,
+    /// The part of the string in the first argument that starts at the
+    /// position in the second and ends before the position that is popped
+    /// from the stack.
+    Slice,
 }
 
-const OPS: [(Op, &str); 28] = [
+const OPS: [(Op, &str); 29] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -136,6 +142,7 @@ const OPS: [(Op, &str); 28] = [
     (Op::Len, "len"),
     (Op::Char, "char"),
     (Op::Fail, "fail"),
+    (Op::Slice, "slice"),
 ];
 
 impl Op {

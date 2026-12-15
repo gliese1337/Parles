@@ -1,0 +1,83 @@
+//! The compiler written in Parles, `../selfhost/parlesc.par`: compiled by
+//! this compiler and run on this machine, it must write for a program what
+//! this compiler writes, and stop with the same message where this one does.
+//!
+//! The test that it compiles itself to the same text takes a quarter of a
+//! minute in a release build and far longer in a debug build, where it is
+//! left out: `cargo test --release`.
+
+use parles::vm::{load_program, run_with, Program, Stop};
+use parles::compile;
+use std::path::Path;
+
+fn source() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost/parlesc.par");
+    std::fs::read_to_string(path).expect("the compiler in Parles is in ../selfhost")
+}
+
+/// The compiler in Parles, compiled by the one in Rust: the text and the
+/// loaded program.
+fn compiler() -> (String, Program) {
+    let text = compile(&source()).expect("the compiler in Parles compiles").serialize();
+    let program = load_program(&text).expect("the compiled compiler loads");
+    (text, program)
+}
+
+/// What the compiler in Parles writes for a program, or its message.
+fn selfhosted(compiler: &Program, src: &str) -> Result<String, String> {
+    let mut out = Vec::new();
+    match run_with(compiler, &mut src.as_bytes(), &mut out) {
+        Ok(_) => Ok(String::from_utf8(out).expect("the output is text")),
+        Err(Stop::Failed(message)) => Err(message),
+        Err(Stop::Fault(message)) => Err(format!("VM: {}", message)),
+    }
+}
+
+/// What this compiler writes for a program, as `parlesc` prints it.
+fn native(src: &str) -> Result<String, String> {
+    compile(src).map(|c| format!("{}\n", c.serialize())).map_err(|e| e.to_string())
+}
+
+#[test]
+fn compiles_programs_as_parlesc_does() {
+    let (_, compiler) = compiler();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut programs = Vec::new();
+    for sub in ["../tests", "tests/programs"] {
+        for entry in std::fs::read_dir(dir.join(sub)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().map_or(false, |e| e == "par") {
+                programs.push(std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    assert!(programs.len() >= 17);
+    let also = [
+        "",
+        r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 10",
+        r#"#type (list 'a) {nil | cons 'a (list 'a)}; \len [#match {nil [0] | cons [h t -> + 1 len t]}]; len cons "a" nil"#,
+        r#"#type point {x : num y : num}; #type size {x : num y : num}; \p #struct point {y : 4 x : 3}; "%d %s" p.x "λ→""#,
+        r"\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; ap [+ 1]",
+        // rejected: by the parser, by the declarations, by the type checker
+        "[1",
+        r#""%q""#,
+        "#type a {b}; #type a {c}; 1",
+        r#"+ 1 "a""#,
+        "(+ 1)",
+        r"\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; ap [print]",
+        "#type point {x : num y : num}; #type size {x : num y : num}; [p -> x p]",
+        "#type shape {circle r : num | empty}; #match {circle [r -> r]} empty",
+        r"\f [n -> if = n 0 [] [1 f - n 1]]; f 3",
+        "undefined 1",
+    ];
+    for src in programs.iter().map(|p| p.as_str()).chain(also) {
+        assert_eq!(selfhosted(&compiler, src), native(src), "{}", src);
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in a debug build; run with --release")]
+fn compiles_itself() {
+    let (text, compiler) = compiler();
+    assert_eq!(selfhosted(&compiler, &source()), Ok(format!("{}\n", text)));
+}
