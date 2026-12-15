@@ -182,6 +182,12 @@ python3 tools/fuzzgen.py .. 4000 2 > /tmp/fuzz.txt
 python3 tools/compare.py .. target/release /tmp/fuzz.txt
 ```
 
+## Changing the compiler without changing what it does
+
+`tools/fuzz` has the generators of programs and the checkers that were used to show that the
+rewrites of the passes left the compiled text and the error messages as they were, and the
+harness that measured how deep programs can nest. See `tools/fuzz/README.md`.
+
 ## Differences
 
 These are the differences for programs that both implementations accept or

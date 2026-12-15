@@ -1,0 +1,94 @@
+# Tools for changing the compiler without changing what it does
+
+The compiler has been rewritten pass by pass more than once (the parser, then every other pass,
+to stop them recursing; the type checker's generalisation and its handling of words inside
+recursive words, for speed). Each time the requirement was that programs compile to the same
+text and are rejected with the same messages as before. These are the tools that checked it.
+They need Python 3 and nothing else.
+
+The method:
+
+1. Keep a release build of the compiler from before the change (`cp target/release/parlesc
+   /somewhere/old-parlesc`).
+2. Generate programs, one per line.
+3. Run both builds on every program and compare exit status, output and error text
+   (`diff.py`). Any difference is either a bug or a change that was meant.
+4. Run the new debug build on the same programs (`crashes.py`). A debug build checks the type
+   checker's levels against the definition they stand in for, and panics where they disagree.
+5. Reduce whatever turns up to a few tokens (`reduce.py`) and make it a test.
+
+```
+cargo build --release && cargo build
+python3 tools/fuzz/gen_typed.py 9000 1 0.8 | sort -u > typed.txt
+python3 tools/fuzz/gen_mutate.py 12000 1   | sort -u > mutated.txt
+python3 tools/fuzz/diff.py /somewhere/old-parlesc target/release/parlesc typed.txt mutated.txt
+python3 tools/fuzz/crashes.py target/debug/parlesc typed.txt mutated.txt
+```
+
+About 10,000 programs take a minute or two to compare.
+
+## Generators
+
+Each writes one program per line and is repeatable from its seed.
+
+| | what it writes | compile |
+|---|---|---|
+| `gen_typed.py COUNT SEED [RECURSIVE]` | well-typed programs in which every expression is a number: closures capturing variables from several levels out, words with arguments, curried functions, blocks, polymorphic words used at two types, recursive words with further words defined inside | 60% |
+| `gen_loose.py COUNT SEED` | the same kinds of thing put together without regard to types, with type declarations | 9% |
+| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion` and `nested` are built in) | 10% |
+| `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the type test cases and the programs in `../tests`; reads them from the Python implementation's directory | 8% |
+| `gen_comments.py PROGRAMS SEED` | the programs of a file with `#;`, operators and brackets put in at random | 6% |
+| `gen_soup.py COUNT SEED` | random token sequences, for parsers | 20% parse |
+
+The first is the test of the code generator and the machine, since its programs compile and
+run. The second and fourth are for error messages. The third is the one that has found what
+the others missed: both mistakes in the rewrite of the type checker were found by mutating a
+few dozen programs written about the part being changed (see the regression tests in
+`tests/types.rs`). When working on a part of the checker, write seeds for it.
+
+It is worth counting how often the new code is reached, with a temporary `eprintln!` on the
+new path and a count of the lines it prints: programs that agree without reaching it show
+nothing.
+
+## Checkers
+
+| | |
+|---|---|
+| `diff.py OLD NEW FILE...` | the programs on which two builds of `parlesc` differ |
+| `crashes.py PARLESC FILE...` | the programs a build neither compiles nor rejects (panic, overflow, timeout) |
+| `vmdiff.py PARLESC OLD_VM NEW_VM FILE...` | compiled programs on which two builds of `parlesvm` differ |
+| `comment_model.py REFERENCE PARLESC FILE` | `#;` comments against a model of them written independently, in Python |
+| `reduce.py crash PARLESC FILE`, `reduce.py differ OLD NEW FILE` | the first failing program of a file, cut down to a small one that still fails |
+| `dump.rs` | an example program that prints syntax trees, for comparing two parsers on `gen_soup.py`'s output (instructions inside) |
+| `../compare.py` | the Rust implementation against the Python one |
+
+All of them exit with status 1 if they found something.
+
+## Depth and time
+
+`depth.py` writes programs nested to a chosen depth in some two dozen shapes (`--list`), and
+with `--run` compiles them at growing depths under a limited stack, reporting time, peak memory
+and, where the compiler failed, the last pass that finished:
+
+```
+python3 tools/fuzz/depth.py --run target/release/parlesc --sizes 1000,100000 quotes closures words
+python3 tools/fuzz/depth.py --run target/release/parlesc --sizes 8,12,16 rec-outer-arg
+python3 tools/fuzz/depth.py closures 5
+```
+
+The shapes whose names begin `rec-` are recursive words inside recursive words. `rec-outer-arg`
+is the one case whose time still doubles with each level; `rec-declared` and `rec-passed` are
+the two ways of writing it that do not.
+
+The peak memory includes a few megabytes of the harness itself. Every shape must leave the
+stack no higher at the bottom of the nest than at the top, or what is measured is the cost of
+a tall stack and not of nesting: a program that leaves n values has a type with n items.
+
+`passes.py PROGRAM PARLESC...` times each pass of one or more builds on a program, taking the
+least of seven runs. Timings on a shared machine vary by a factor of two or more from run to
+run, so compare builds within one invocation and do not compare numbers taken at different
+times.
+
+A warning from experience: do not compare with an old build on a program that the old build
+takes exponential time on (the `rec-` shapes, before words inside recursive words were kept).
+`diff.py` gives up on a program after a minute; `passes.py` does not.
