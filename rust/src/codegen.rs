@@ -14,12 +14,12 @@
 //! `depth - level` links up the chain, and the global environment `depth`
 //! links up.
 
-use crate::ast::{Flat, Func, Lit, Word};
+use crate::ast::{Flat, Func, Lit, Usage, Word};
 use crate::builtins;
 use crate::program::{Arg, Dest, Instr, Op, Quotation};
 use crate::types::Type;
 use crate::Error;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -32,26 +32,40 @@ struct VarRecord {
     captured: bool,
 }
 
+/// The variables that the code being generated can see.
+///
+/// They are kept in one table that is added to on entering a function and
+/// put back on leaving it, so that looking a name up takes the same time
+/// however many functions are open.
 #[derive(Default)]
-struct SymTable<'p> {
-    parent: Option<&'p SymTable<'p>>,
-    table: HashMap<String, VarRecord>,
+struct SymTable<'f> {
+    /// for each name, the variables that have it, innermost last
+    table: HashMap<&'f str, Vec<VarRecord>>,
+    /// the names added so far, in order
+    trail: Vec<&'f str>,
 }
 
-impl<'p> SymTable<'p> {
+impl<'f> SymTable<'f> {
     fn get(&self, name: &str) -> Option<&VarRecord> {
-        let mut table = Some(self);
-        while let Some(t) = table {
-            if let Some(record) = t.table.get(name) {
-                return Some(record);
-            }
-            table = t.parent;
-        }
-        None
+        self.table.get(name)?.last()
     }
 
-    fn extend(&'p self, table: HashMap<String, VarRecord>) -> SymTable<'p> {
-        SymTable { parent: Some(self), table }
+    fn add(&mut self, name: &'f str, record: VarRecord) {
+        self.table.entry(name).or_default().push(record);
+        self.trail.push(name);
+    }
+
+    /// Takes out everything added since the trail was `mark` long.
+    fn leave(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            let name = self.trail.pop().expect("the trail is longer than the mark");
+            if let Some(records) = self.table.get_mut(name) {
+                records.pop();
+                if records.is_empty() {
+                    self.table.remove(name);
+                }
+            }
+        }
     }
 }
 
@@ -82,50 +96,34 @@ fn genword(val: &str, depth: usize, symtable: &SymTable) -> Result<Vec<Instr>> {
 /// Splits the variables a function binds into those used only by its own
 /// code and those used by the functions nested in it.
 fn capanalysis(func: &Func) -> (Vec<&Word>, Vec<&Word>) {
-    let mut cused: BTreeSet<&String> = BTreeSet::new();
-    for node in &func.body {
-        if let Flat::Func(f) = node {
-            cused.extend(&f.used);
-        }
-    }
-    let locals =
-        func.vars.iter().filter(|a| func.used.contains(&a.val) && !cused.contains(&a.val));
-    let captured = func.vars.iter().filter(|a| cused.contains(&a.val));
-    (locals.collect(), captured.collect())
+    let of = |usage: Usage| {
+        let vars = func.vars.iter().zip(&func.usage);
+        vars.filter(move |(_, u)| **u == usage).map(|(a, _)| a).collect()
+    };
+    (of(Usage::Local), of(Usage::Captured))
 }
 
 fn is_word(arg: &Word) -> bool {
     matches!(arg.ty, Some(Type::Func(_)))
 }
 
-/// Assigns a home to each variable of a function.  `level` is the depth of
-/// the environment that will hold the function's captured variables, if it
-/// turns out to have any.  Returns the number of locals, the number of
-/// captured variables and the new symbol table.
-fn gensymtable<'p>(
-    func: &Func,
-    level: usize,
-    symtable: &'p SymTable<'p>,
-) -> (usize, usize, SymTable<'p>) {
+/// Assigns a home to each variable of a function and adds them to the
+/// symbol table.  `level` is the depth of the environment that will hold the
+/// function's captured variables, if it turns out to have any.  Returns the
+/// number of locals and the number of captured variables.
+fn gensymtable<'f>(func: &'f Func, level: usize, symtable: &mut SymTable<'f>) -> (usize, usize) {
     // variable capture analysis
     let (locals, captured) = capanalysis(func);
 
-    let mut vtable = HashMap::new();
     // assign display variable indices
     for (i, a) in captured.iter().enumerate() {
-        vtable.insert(
-            a.val.clone(),
-            VarRecord { level, index: i, word: is_word(a), captured: true },
-        );
+        symtable.add(&a.val, VarRecord { level, index: i, word: is_word(a), captured: true });
     }
     // assign local variable indices; registers 0 and 1 are scratch
     for (i, a) in locals.iter().enumerate() {
-        vtable.insert(
-            a.val.clone(),
-            VarRecord { level, index: i + 2, word: is_word(a), captured: false },
-        );
+        symtable.add(&a.val, VarRecord { level, index: i + 2, word: is_word(a), captured: false });
     }
-    (locals.len(), captured.len(), symtable.extend(vtable))
+    (locals.len(), captured.len())
 }
 
 /// Replace a push that is immediately popped with a direct move.
@@ -148,129 +146,187 @@ fn optimize(instrs: Vec<Instr>) -> Vec<Instr> {
     out
 }
 
-struct Generator {
-    qid: usize,
-    /// finished quotations, innermost first
-    quots: Vec<Quotation>,
+/// A function whose code is being generated.
+struct Open<'f> {
+    body: &'f [Flat],
+    /// the next step of the body to generate code for
+    next: usize,
+    code: Vec<Instr>,
+    /// the variables of this frame that have not been stored yet
+    unset: HashSet<&'f String>,
+    /// the depth of the environment of the frame that runs this code
+    depth: usize,
+    /// the depth of the environment that holds its captured variables, if
+    /// it has any
+    level: usize,
+    /// how long the symbol table's trail was before the function's variables
+    mark: usize,
+    id: usize,
+    rsize: usize,
+    vsize: usize,
+    dskip: usize,
 }
 
-impl Generator {
-    fn genquot(&mut self, func: &Func, depth: usize, symtable: &SymTable) -> Result<Vec<Instr>> {
-        // find the deepest environment from which we are capturing variables;
-        // the closure is made over that environment
-        let accesslevel = func
-            .used
-            .iter()
-            .filter_map(|v| symtable.get(v))
-            .filter(|record| record.captured)
-            .map(|record| record.level)
-            .max()
-            .unwrap_or(0);
-
-        // generate new symtable and get local allocation sizes
-        // our own captured variables, if any, live one level below the access
-        // link
-        let (lsize, csize, nsymtable) = gensymtable(func, accesslevel + 1, symtable);
-        let ndepth = if csize == 0 { accesslevel } else { accesslevel + 1 };
-        let skip = depth
-            .checked_sub(accesslevel)
-            .ok_or_else(|| Error::Internal("closure over a deeper environment".to_string()))?;
-
-        self.qid += 1;
-        let id = self.qid;
-        let instrs = optimize(self.genbody(&func.body, ndepth, &nsymtable)?);
-        self.quots.push(Quotation { id, rsize: lsize + 2, vsize: csize, instrs, dskip: skip });
-        // quotations live in the global environment, `depth` links up
-        Ok(vec![Instr::new(Dest::Stack, Op::Clos, Arg::Display(depth, id), Arg::Unused)])
-    }
-
-    /// `unset`: the variables of this frame that have not been stored yet
-    fn gennode(
-        &mut self,
-        node: &Flat,
-        depth: usize,
-        symtable: &SymTable,
-        unset: &HashSet<&String>,
-    ) -> Result<Vec<Instr>> {
-        match node {
-            // format the values on the stack
-            Flat::Literal(Lit::Fmt(format)) => Ok(vec![Instr::new(
-                Dest::Stack,
-                Op::Fmt,
-                Arg::Const(Lit::Str(format.clone())),
-                Arg::Unused,
-            )]),
-            // push value
-            Flat::Literal(val) => {
-                Ok(vec![Instr::new(Dest::Stack, Op::Mov, Arg::Const(val.clone()), Arg::Unused)])
-            }
-            Flat::Word(val) => genword(val, depth, symtable),
-            Flat::Pop(arg) => {
-                // since mutation is not implemented, we don't need to check
-                // the level: this is guaranteed to always be local
-                let dest = match symtable.get(&arg.val) {
-                    None => Dest::None, // unused variable == drop
-                    // move to the captured variable display or registers
-                    Some(record) if record.captured => Dest::Var(record.index),
-                    Some(record) => Dest::Reg(record.index),
-                };
-                Ok(vec![Instr::new(dest, Op::Pop, Arg::Unused, Arg::Unused)])
-            }
-            Flat::Func(func) => {
-                // check special cases- re-use known quotations
-                if func.vars.is_empty() && func.body.len() == 1 {
-                    // check if we need to unwrap and push a quoted function
-                    // (unless the function is this quote itself or a later
-                    // word of its group, whose variable is not set yet)
-                    if let Flat::Word(val) = &func.body[0] {
-                        if let Some(record) = symtable.get(val) {
-                            if record.word && !unset.contains(val) {
-                                let arg = var_arg(record, depth)?;
-                                return Ok(vec![Instr::new(
-                                    Dest::Stack,
-                                    Op::Mov,
-                                    arg,
-                                    Arg::Unused,
-                                )]);
-                            }
-                        }
-                    }
-                }
-                // generate a new quotation
-                self.genquot(func, depth, symtable)
-            }
-        }
-    }
-
-    fn genbody(&mut self, nlist: &[Flat], depth: usize, symtable: &SymTable) -> Result<Vec<Instr>> {
-        let mut code = Vec::new();
-        let mut unset: HashSet<&String> = nlist
+impl<'f> Open<'f> {
+    fn new(func: &'f Func, depth: usize, mark: usize, id: usize) -> Open<'f> {
+        let unset = func
+            .body
             .iter()
             .filter_map(|n| match n {
                 Flat::Pop(arg) => Some(&arg.val),
                 _ => None,
             })
             .collect();
-        for n in nlist {
-            if let Flat::Pop(arg) = n {
-                unset.remove(&arg.val);
-            }
-            code.extend(self.gennode(n, depth, symtable, &unset)?);
+        Open {
+            body: &func.body,
+            next: 0,
+            code: Vec::new(),
+            unset,
+            depth,
+            level: 1,
+            mark,
+            id,
+            rsize: 0,
+            vsize: 0,
+            dskip: 0,
         }
-        Ok(code)
     }
+}
+
+/// Opens the quotation for a function that code at `depth` makes a closure
+/// of.  `accesslevel` is the depth of the deepest environment from which the
+/// function captures variables; the closure is made over that environment.
+fn genquot<'f>(
+    func: &'f Func,
+    depth: usize,
+    accesslevel: usize,
+    id: usize,
+    symtable: &mut SymTable<'f>,
+) -> Result<Open<'f>> {
+    // add the function's variables to the symbol table and get local
+    // allocation sizes; our own captured variables, if any, live one level
+    // below the access link
+    let mark = symtable.trail.len();
+    let (lsize, csize) = gensymtable(func, accesslevel + 1, symtable);
+    let ndepth = if csize == 0 { accesslevel } else { accesslevel + 1 };
+    let skip = depth
+        .checked_sub(accesslevel)
+        .ok_or_else(|| Error::Internal("closure over a deeper environment".to_string()))?;
+    let mut open = Open::new(func, ndepth, mark, id);
+    (open.level, open.rsize, open.vsize, open.dskip) = (accesslevel + 1, lsize + 2, csize, skip);
+    Ok(open)
+}
+
+/// The code for a step that is not a function to make a closure of.
+fn gennode(
+    node: &Flat,
+    depth: usize,
+    symtable: &SymTable,
+    unset: &HashSet<&String>,
+) -> Result<Option<Vec<Instr>>> {
+    Ok(Some(match node {
+        // format the values on the stack
+        Flat::Literal(Lit::Fmt(format)) => vec![Instr::new(
+            Dest::Stack,
+            Op::Fmt,
+            Arg::Const(Lit::Str(format.clone())),
+            Arg::Unused,
+        )],
+        // push value
+        Flat::Literal(val) => {
+            vec![Instr::new(Dest::Stack, Op::Mov, Arg::Const(val.clone()), Arg::Unused)]
+        }
+        Flat::Word(val) => genword(val, depth, symtable)?,
+        Flat::Pop(arg) => {
+            // since mutation is not implemented, we don't need to check
+            // the level: this is guaranteed to always be local
+            let dest = match symtable.get(&arg.val) {
+                None => Dest::None, // unused variable == drop
+                // move to the captured variable display or registers
+                Some(record) if record.captured => Dest::Var(record.index),
+                Some(record) => Dest::Reg(record.index),
+            };
+            vec![Instr::new(dest, Op::Pop, Arg::Unused, Arg::Unused)]
+        }
+        Flat::Func(func) => {
+            // check special cases- re-use known quotations
+            if func.vars.is_empty() && func.body.len() == 1 {
+                // check if we need to unwrap and push a quoted function
+                // (unless the function is this quote itself or a later
+                // word of its group, whose variable is not set yet)
+                if let Flat::Word(val) = &func.body[0] {
+                    if let Some(record) = symtable.get(val) {
+                        if record.word && !unset.contains(val) {
+                            let arg = var_arg(record, depth)?;
+                            return Ok(Some(vec![Instr::new(
+                                Dest::Stack,
+                                Op::Mov,
+                                arg,
+                                Arg::Unused,
+                            )]));
+                        }
+                    }
+                }
+            }
+            // a new quotation
+            return Ok(None);
+        }
+    }))
 }
 
 /// Generates the quotations of a program.  The main program has id 0 and
 /// comes last; every other quotation comes after the ones nested in it.
+///
+/// Functions nest as deep as the quotes of the source, so the ones being
+/// generated are kept in a list and not on the call stack.
 pub fn codegen(main: &Func) -> Result<Vec<Quotation>> {
-    let mut generator = Generator { qid: 0, quots: Vec::new() };
+    let mut qid = 0;
+    // finished quotations, innermost first
+    let mut quots: Vec<Quotation> = Vec::new();
+    let mut symtable = SymTable::default();
     // main is closed over the global environment (depth 0)
-    let top = SymTable::default();
-    let (lsize, csize, symtable) = gensymtable(main, 1, &top);
-    let depth = if csize == 0 { 0 } else { 1 };
-    let instrs = generator.genbody(&main.body, depth, &symtable)?;
-    let mut quots = generator.quots;
-    quots.push(Quotation { id: 0, rsize: lsize + 2, vsize: csize, instrs, dskip: 0 });
-    Ok(quots)
+    let (lsize, csize) = gensymtable(main, 1, &mut symtable);
+    let mut open = Open::new(main, if csize == 0 { 0 } else { 1 }, 0, 0);
+    (open.rsize, open.vsize) = (lsize + 2, csize);
+    // the functions that the one being generated is nested in
+    let mut outer: Vec<Open> = Vec::new();
+    loop {
+        if let Some(node) = open.body.get(open.next) {
+            open.next += 1;
+            if let Flat::Pop(arg) = node {
+                open.unset.remove(&arg.val);
+            }
+            match (gennode(node, open.depth, &symtable, &open.unset)?, node) {
+                (Some(code), _) => open.code.extend(code),
+                (None, Flat::Func(func)) => {
+                    qid += 1;
+                    // the variables of the innermost function it captures
+                    // from are the deepest (that function captures from the
+                    // others)
+                    let accesslevel = match func.access {
+                        None => 0,
+                        Some(n) => outer.get(n).unwrap_or(&open).level,
+                    };
+                    let inner = genquot(func, open.depth, accesslevel, qid, &mut symtable)?;
+                    outer.push(std::mem::replace(&mut open, inner));
+                }
+                (None, _) => unreachable!("only a function is left to the caller"),
+            }
+            continue;
+        }
+        // the function is complete
+        symtable.leave(open.mark);
+        let Open { code, id, rsize, vsize, dskip, .. } = open;
+        open = match outer.pop() {
+            Some(parent) => parent,
+            None => {
+                quots.push(Quotation { id, rsize, vsize, instrs: code, dskip });
+                return Ok(quots);
+            }
+        };
+        quots.push(Quotation { id, rsize, vsize, instrs: optimize(code), dskip });
+        // quotations live in the global environment, `depth` links up
+        let depth = open.depth;
+        open.code.push(Instr::new(Dest::Stack, Op::Clos, Arg::Display(depth, id), Arg::Unused));
+    }
 }

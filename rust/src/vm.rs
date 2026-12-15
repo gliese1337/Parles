@@ -28,7 +28,41 @@ use std::rc::Rc;
 pub struct Env {
     /// access link
     parent: Option<Rc<Env>>,
+    /// the global environment, at the far end of the access links, and how
+    /// many links away it is; `None` and 0 in the global environment itself
+    global: Option<Rc<Env>>,
+    depth: usize,
     vars: RefCell<Vec<Value>>,
+}
+
+/// Environments form chains as long as closures are nested (and values in
+/// them can hold further chains), so an environment that is no longer
+/// reachable is taken apart from a work list and not by recursion.
+impl Drop for Env {
+    fn drop(&mut self) {
+        /// Moves what an environment holds to the work list, if freeing it
+        /// here would free more environments in turn.
+        fn detach(env: &mut Env, work: &mut Vec<Rc<Env>>) {
+            let last = |e: &Rc<Env>| Rc::strong_count(e) == 1;
+            if env.parent.as_ref().map_or(false, last) {
+                work.extend(env.parent.take());
+            }
+            for value in env.vars.get_mut().iter_mut() {
+                if matches!(value, Value::Clos(_, e) if last(e)) {
+                    if let Value::Clos(_, e) = std::mem::replace(value, Value::None) {
+                        work.push(e);
+                    }
+                }
+            }
+        }
+        let mut work = Vec::new();
+        detach(self, &mut work);
+        while let Some(env) = work.pop() {
+            if let Ok(mut env) = Rc::try_unwrap(env) {
+                detach(&mut env, &mut work);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -112,7 +146,10 @@ impl Frame {
         let env = if q.vsize == 0 {
             penv
         } else {
-            Rc::new(Env { parent: Some(penv), vars: RefCell::new(vec![Value::None; q.vsize]) })
+            let global = Some(penv.global.clone().unwrap_or_else(|| penv.clone()));
+            let depth = penv.depth + 1;
+            let vars = RefCell::new(vec![Value::None; q.vsize]);
+            Rc::new(Env { parent: Some(penv), global, depth, vars })
         };
         Ok(Frame { quot, env, rfile: vec![Value::None; q.rsize], r_ip })
     }
@@ -120,6 +157,11 @@ impl Frame {
 
 /// The environment `links` steps up the chain from `env`.
 fn ancestor(env: &Rc<Env>, links: usize) -> Result<&Rc<Env>, String> {
+    // the global environment, where the quotations are, is reached from
+    // everywhere, however long the chain: straight to it
+    if links == env.depth {
+        return Ok(env.global.as_ref().unwrap_or(env));
+    }
     let mut env = env;
     for _ in 0..links {
         env = env.parent.as_ref().ok_or("environment chain too short")?;
@@ -168,6 +210,8 @@ pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Ve
     // set up the global environment
     let genv = Rc::new(Env {
         parent: None,
+        global: None,
+        depth: 0,
         vars: RefCell::new((0..prog.len()).map(Value::Quot).collect()),
     });
     // start up the main function

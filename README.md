@@ -221,7 +221,14 @@ Comments
     #;(foo bar) baz     _comments out_ (foo bar)
     + 1 #; 100 2        _is_ + 1 2
 
-A type declared for the node goes with it (`#; x : num`), and `#;` works inside argument lists and type declarations as well as in code. Two in a row, `#; #; a b`, comment out the two nodes that follow. An operator (`;`, `|`, `.`, `\`, `:`, `->`) or a closing bracket is not a node, so `#; \x 5` is an error; to comment out a whole statement, bracket it: `#;{\x 5}`.
+A type declared for the node goes with it (`#; x : num`), and `#;` works inside argument lists and type declarations as well as in code. Two in a row, `#; #; a b`, comment out the two things that follow.
+
+Before an operator (`;`, `|`, `.`, `\`, `!`, `:`, `->`), `#;` comments out the operator alone, and what the operator applied to stays:
+
+    print "a" #; ; print "b"    _is_ print "a" print "b"
+    #; \x 5                     _is_ x 5
+
+Whether what is left still makes sense is a separate matter: the second line is now a reference to an `x` that nothing binds. To comment out a whole statement, bracket it: `#;{\x 5}`. Only a closing bracket and the end of the program cannot be commented out, so `[1 #; ]` is an error.
 
 The commented-out text has to consist of tokens with matching brackets, but is not checked otherwise: it may contain unbound words, strings with bad directives, and so on. A string serves as a comment in prose: `#; "This explains the next line."`
 

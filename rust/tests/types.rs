@@ -203,6 +203,86 @@ fn type_cases() {
     );
 }
 
+/// Words defined inside a recursive word.  The quote of a recursive word is
+/// inferred twice; the types of the words inside it are worked out the first
+/// time and used again the second, unless they depend on something outside
+/// them that may have changed.
+#[test]
+fn words_inside_recursive_words() {
+    let cases = [
+        // nothing from outside: kept
+        (r"\f [n -> \g [m -> if < m 1 [0] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2", "[0]"),
+        // uses the argument of the word around it: inferred again
+        (r"\f [n -> \g [m -> if < m 1 [n] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2", "[0]"),
+        // kept, and polymorphic where it is used
+        (r#"\f [n -> \i [x -> x]; drop i "s"; if < n 1 [i 7] [f - n 1]]; f 2"#, "[7]"),
+        // the binders inside a kept word are still on record: g is called,
+        // v is pushed
+        (r"\f [n -> \ap [g : (A num -> A num) x -> g x]; if < n 1 [ap [+ 1] 1] [f - n 1]]; f 2", "[2]"),
+        (r"\f [n -> \h [\v 5; \w [+ v]; w 1]; if < n 1 [h] [f - n 1]]; f 3", "[6]"),
+        // a kept pair of words that use each other
+        (
+            r"\f [n -> \ev [k -> if < k 1 [1] [od - k 1]]; \od [k -> if < k 1 [0] [ev - k 1]];
+              if < n 1 [ev 4] [f - n 1]]; f 2",
+            "[1]",
+        ),
+        // three deep: the innermost uses the middle one's argument, and the
+        // middle one, with it inside, is kept
+        (
+            r"\f [n -> \g [m -> \h [k -> if < k 1 [m] [h - k 1]]; if < m 1 [h 2] [g - m 1]];
+              if < n 1 [g 3] [f - n 1]]; f 2",
+            "[0]",
+        ),
+    ];
+    for (src, stack) in cases {
+        if let Err(problem) = check(src, &Run("(R -> R num)", stack)) {
+            panic!("{}\n      {}", src, problem);
+        }
+    }
+    // a kept type is the same type the second time
+    match compile(r#"\f [n -> \g [m -> if < m 1 ["s"] [g - m 1]]; if < n 1 [g 3] [+ 1 f - n 1]]; f 2"#) {
+        Err(Error::Type(message)) => assert_eq!(message, "Cannot unify num with str"),
+        _ => panic!("a string is not a number"),
+    }
+}
+
+/// The whole message of a type error, for programs that have caught the
+/// type checker out.
+#[test]
+fn type_error_messages() {
+    let cases = [
+        // the type found for the word quantifies the variable that stands
+        // for the first `any`, and the failed check then gives it a value:
+        // both types are shown with that value
+        (
+            r"\x : (A any -> A any) [f -> x]; f 1",
+            "(forall R 'a 'c . R 'a 'b -> R 'c) is not as polymorphic as (forall S . S 'b -> S 'c)\n  \
+             (Stack depth mismatch: R against S 'a; a quantified row variable cannot be given a particular shape)",
+        ),
+        // the guess for f after one pass mentions the type of v, by a
+        // variable of that pass: in the next pass it is not to be
+        // generalised in the quotes (a debug build checks this)
+        (
+            r"[\v; \f [a -> [[\w v; \g [\h []] w] f]];]",
+            "Cannot infer a type for the recursive word(s) f; declare one",
+        ),
+        // a failed check inside a failed check
+        (
+            r#"\ap [f : (forall A . A (forall B . B num -> B num) -> A num) -> f [+ 1]]; ap [g : (forall B . B str -> B str) -> g "s"]"#,
+            "(forall R . R (forall S . S str -> S str) -> R str) is not as polymorphic as \
+             (forall T . T (forall U . U num -> U num) -> T num)\n  \
+             ((forall R . R num -> R num) is not as polymorphic as (forall S . S str -> S str)\n  \
+             (Cannot unify str with num))",
+        ),
+    ];
+    for (src, message) in cases {
+        match compile(src) {
+            Err(Error::Type(found)) => assert_eq!(found, message, "{}", src),
+            _ => panic!("{} should be a type error", src),
+        }
+    }
+}
+
 #[test]
 fn syntax_errors() {
     for src in ["[1", "(1]", "\"abc", ": num", "\\ 1", "x : 5", ".print", "1 . 2",

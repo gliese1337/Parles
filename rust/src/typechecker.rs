@@ -32,11 +32,16 @@
 
 use crate::ast::{flat, islet, letchain, node_id, Lit, Node, Scope, ScopeKind, SeqKind};
 use crate::format::{self, ArgType};
-use crate::types::{FuncType, Key, Kind, Name, StackType, Type, VarSet};
+use crate::types::{FuncType, Key, Kind, Name, Poly, StackType, Type, VarSet};
 use crate::Error;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+// Nothing in this module recurses along the nesting of the program or of a
+// type.  Inference keeps the constructs it is inside of in a list (`Frame`),
+// matching two types keeps what is still to be matched in a list (`Job`),
+// and every traversal of a type keeps its own list of what is left to visit.
 
 /// The result of a step of inference; the error is the message of a type
 /// error.
@@ -53,11 +58,27 @@ pub struct Binding {
     pub quantified: VarSet,
     /// has it been referenced?
     pub used: Cell<bool>,
+    /// May the type be another the next time the code around the binder is
+    /// inferred?  It may if it has free variables, or is only assumed (see
+    /// "Types that do not depend on their surroundings").
+    varies: bool,
+    /// Where in the list of names in scope the outermost binding is that
+    /// the type was worked out from and that varies; `FIXED` if there is
+    /// none.
+    floor: usize,
 }
 
+/// The `floor` of a type that was worked out from nothing that varies.
+const FIXED: usize = usize::MAX;
+
 impl Binding {
+    fn make(ty: Type, word: bool, quantified: VarSet, varies: bool, floor: usize) -> Rc<Binding> {
+        Rc::new(Binding { ty, word, quantified, used: Cell::new(false), varies, floor })
+    }
+
     fn new(ty: Type, word: bool, quantified: VarSet) -> Rc<Binding> {
-        Rc::new(Binding { ty, word, quantified, used: Cell::new(false) })
+        let varies = !closed(&ty, &quantified);
+        Binding::make(ty, word, quantified, varies, FIXED)
     }
 
     fn word(effect: FuncType, quantified: VarSet) -> Rc<Binding> {
@@ -65,81 +86,17 @@ impl Binding {
     }
 }
 
-/// The variables in scope, in levels.
-///
-/// A level can be added to while only the code that made it holds it: the
-/// scopes that follow one another down a program (see `Checker::infer`) and
-/// the words of a group of definitions share a level, so that the number of
-/// levels to search follows the nesting of the source and not its length.
+/// Is it certain that the type has no free variables?  That is so if every
+/// variable written in it is quantified.  The substitution is not consulted,
+/// so the answer holds whatever is learnt later (or forgotten, see
+/// `Checker::undo`).
+fn closed(ty: &Type, quantified: &VarSet) -> bool {
+    ty.all_written(|kind, name| kind != Kind::Rigid && quantified.contains(&(kind, name.clone())))
+}
+
+/// The outermost environment: the built-in words.
 pub struct Env {
-    parent: Option<Rc<Env>>,
-    table: RefCell<HashMap<String, Rc<Binding>>>,
-    /// the bindings of this level whose types may have free variables
-    open: RefCell<Vec<Rc<Binding>>>,
-}
-
-impl Env {
-    fn lookup(&self, name: &str) -> Option<Rc<Binding>> {
-        let mut e = Some(self);
-        while let Some(env) = e {
-            if let Some(b) = env.table.borrow().get(name) {
-                return Some(b.clone());
-            }
-            e = env.parent.as_deref();
-        }
-        None
-    }
-
-    fn extend(env: &Rc<Env>, bindings: Vec<(String, Rc<Binding>)>) -> Rc<Env> {
-        let level = Env {
-            parent: Some(env.clone()),
-            table: RefCell::new(HashMap::new()),
-            open: RefCell::new(Vec::new()),
-        };
-        level.add(bindings);
-        Rc::new(level)
-    }
-
-    fn add(&self, bindings: Vec<(String, Rc<Binding>)>) {
-        for (name, b) in bindings {
-            if !b.closed() {
-                self.open.borrow_mut().push(b.clone());
-            }
-            self.table.borrow_mut().insert(name, b);
-        }
-    }
-}
-
-/// Are all the variables written in a type among `quantified`?  The
-/// substitution is not consulted, so the answer holds whatever is learnt
-/// later (or forgotten, see `Checker::undo`): quantified variables are never
-/// given a value.
-fn closed_type(t: &Type, quantified: &VarSet, inner: &[&VarSet]) -> bool {
-    let has = |kind: Kind, name: &Name| {
-        let key = (kind, name.clone());
-        quantified.contains(&key) || inner.iter().any(|vars| vars.contains(&key))
-    };
-    let stack = |s: &StackType, inner: &[&VarSet]| {
-        has(Kind::Row, &s.row) && s.top.iter().all(|x| closed_type(x, quantified, inner))
-    };
-    match t {
-        Type::Var(name) => has(Kind::Value, name),
-        Type::Skolem(_) => false,
-        Type::Atom(_) => true,
-        Type::Func(f) => stack(&f.input, inner) && stack(&f.output, inner),
-        Type::Forall(vars, f) => {
-            let mut inner = inner.to_vec();
-            inner.push(vars);
-            stack(&f.input, &inner) && stack(&f.output, &inner)
-        }
-    }
-}
-
-impl Binding {
-    /// Is it certain that the type has no free variables?
-    fn closed(&self) -> bool {
-        closed_type(&self.ty, &self.quantified, &[])
-    }
+    table: HashMap<String, Rc<Binding>>,
 }
 
 /// The outermost environment: the built-in words, each fully generalised.
@@ -153,19 +110,130 @@ pub fn builtin_env(typetable: Vec<(&'static str, FuncType)>) -> Rc<Env> {
             (name.to_string(), Binding::word(t, vars))
         })
         .collect();
-    Rc::new(Env { parent: None, table: RefCell::new(table), open: RefCell::new(Vec::new()) })
+    Rc::new(Env { table })
+}
+
+/// How far the variables in scope reached at some point (see
+/// `Scopes::leave`).
+type Mark = (usize, usize);
+
+/// The variables in scope.
+///
+/// They are kept in one table that is added to on entering a scope and put
+/// back on leaving it, so that looking a name up takes the same time however
+/// many scopes are open.
+#[derive(Default)]
+struct Scopes {
+    /// for each name, the bindings that have it, innermost last, each with
+    /// its place in `trail`
+    table: HashMap<String, Vec<(Rc<Binding>, usize)>>,
+    /// the names bound so far, in order
+    trail: Vec<String>,
+    /// the bindings in scope whose types may have free variables; kept only
+    /// in a debug build, for `Checker::check_levels`
+    open: Vec<Rc<Binding>>,
+}
+
+impl Scopes {
+    fn mark(&self) -> Mark {
+        (self.trail.len(), self.open.len())
+    }
+
+    fn enter(&mut self, bindings: Vec<(String, Rc<Binding>)>) {
+        for (name, b) in bindings {
+            if cfg!(debug_assertions) && b.varies {
+                self.open.push(b.clone());
+            }
+            let entry = (b, self.trail.len());
+            match self.table.get_mut(&name) {
+                Some(bound) => bound.push(entry),
+                None => {
+                    self.table.insert(name.clone(), vec![entry]);
+                }
+            }
+            self.trail.push(name);
+        }
+    }
+
+    /// Takes out of scope everything that entered it since `mark`.
+    fn leave(&mut self, mark: Mark) {
+        while self.trail.len() > mark.0 {
+            let name = self.trail.pop().expect("the trail is longer than the mark");
+            if let Some(bound) = self.table.get_mut(&name) {
+                bound.pop();
+                if bound.is_empty() {
+                    self.table.remove(&name);
+                }
+            }
+        }
+        self.open.truncate(mark.1);
+    }
 }
 
 // ---------------------------------------------------------------- state
 
-/// Each binder met during inference, by its (unique) name, with its binding.
-type Records = Vec<(String, Rc<Binding>)>;
+/// The binders met during inference.
+type Records = Vec<Record>;
+
+enum Record {
+    /// A binder, by its (unique) name, with its binding.
+    Binder(String, Rc<Binding>),
+    /// The binders met in the definitions of words whose types are kept (see
+    /// `Kept`).
+    Kept(Rc<Chunk>),
+}
+
+/// A list of records that is in the record more than once.  Such lists are
+/// inside each other as deep as the definitions they come from, so one is
+/// freed from a work list and not by recursion.
+struct Chunk(Records);
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        let mut work = std::mem::take(&mut self.0);
+        while let Some(record) = work.pop() {
+            if let Record::Kept(mut chunk) = record {
+                // (a chunk that is held elsewhere too is left for later)
+                if let Some(chunk) = Rc::get_mut(&mut chunk) {
+                    work.append(&mut chunk.0);
+                }
+            }
+        }
+    }
+}
+
+// Types that do not depend on their surroundings
+//
+// The type of a recursive word is found by inferring its quote more than
+// once (see `Checker::component`), and everything defined inside the quote
+// is inferred again each time: words inside words inside words, each
+// recursive, would take time that doubles with each level.  But most of that
+// work gives the same answer every time.  The types of a set of words depend
+// on their surroundings only through the names their quotes refer to, and
+// only through those whose types vary: variables whose types have free
+// variables, and words whose types are only assumed for now, or were worked
+// out from such things.  A set of words that refers to nothing of the kind
+// from outside itself has the same types wherever and whenever it is
+// inferred, so they are kept and used again.
+//
+// To know, every binding has a `floor`: the place, in the list of names in
+// scope, of the outermost varying binding that its type was worked out from.
+// While a set of words is inferred the checker keeps the least floor of what
+// is referred to (`Checker::reach`); if that is not outside the set, the
+// types are kept.
+
+/// The types of a set of words that do not depend on their surroundings.
+struct Kept {
+    lets: Vec<Rc<Binding>>,
+    /// the binders met in their quotes, with their final types
+    records: Rc<Chunk>,
+}
 
 /// A polymorphic function type in two parts.
 type Scheme = (VarSet, FuncType);
 
 fn forall(scheme: &Scheme) -> Type {
-    Type::Forall(scheme.0.clone(), Box::new(scheme.1.clone()))
+    Type::forall(scheme.0.clone(), scheme.1.clone())
 }
 
 #[derive(Clone, Copy)]
@@ -186,14 +254,66 @@ pub struct Checker {
     trail: Vec<Key>,
     /// rigid row names
     row_skolems: HashSet<Name>,
+    /// how many quote literals and groups of definitions the code being
+    /// inferred is inside of (see "levels" below)
+    level: u32,
+    /// the level of each variable, by the number in its name
+    levels: Vec<u32>,
+    /// the variables whose level was lowered, with the level each had, in
+    /// order (see `undo`)
+    lowered: Vec<(usize, u32)>,
     /// identity of a binder -> Binding, for words whose group is done
     solved: HashMap<usize, Rc<Binding>>,
+    builtins: Option<Rc<Env>>,
+    scopes: Scopes,
+    records: Records,
+    /// the least `floor` of the bindings referred to since the set of words
+    /// being inferred was begun, and their own places if they vary
+    reach: usize,
+    /// how many sets of words are being inferred, one inside the other
+    inferring: usize,
+    /// the kept types, by the identity of the binder of the first word
+    kept: HashMap<usize, Rc<Kept>>,
 }
 
 impl Default for Checker {
     fn default() -> Self {
         Checker::new()
     }
+}
+
+/// Something still to be visited in a traversal that follows the
+/// substitution.
+enum Walk<'a> {
+    Type(&'a Type),
+    Row(&'a Name),
+}
+
+/// A function type that `Checker::copy_func` is building.
+struct Copying<'a> {
+    /// the quantified variables, if it is polymorphic
+    vars: Option<&'a VarSet>,
+    src: &'a FuncType,
+    /// the input stack, once it is complete
+    input: Option<StackType>,
+    /// the row of the stack being built
+    row: Name,
+    /// the items still to copy into it, the next one last
+    todo: Vec<&'a Type>,
+    /// the items copied so far
+    items: Vec<Type>,
+}
+
+/// Something that matching two types still has to do.
+enum Job {
+    Relate(Type, Type, Relation),
+    Stacks(StackType, StackType, Relation),
+    /// What is left of two stacks after their items have been matched.
+    Rest(StackType, StackType, Relation),
+    /// `a` is supplied where the polymorphic `e` is expected.
+    Poly(Type, Type),
+    /// The end of that: the function types have been matched.
+    PolyEnd { a: Type, e: Type, rigids: VarSet },
 }
 
 impl Checker {
@@ -204,35 +324,91 @@ impl Checker {
             rsub: HashMap::new(),
             trail: Vec::new(),
             row_skolems: HashSet::new(),
+            level: 0,
+            levels: vec![0],
+            lowered: Vec::new(),
             solved: HashMap::new(),
+            builtins: None,
+            scopes: Scopes::default(),
+            records: Records::new(),
+            reach: FIXED,
+            inferring: 0,
+            kept: HashMap::new(),
         }
     }
 
     fn name(&mut self, prefix: char) -> Name {
         self.count += 1;
+        self.levels.push(self.level);
         format!("{}{}", prefix, self.count).into()
+    }
+
+    // Levels
+    //
+    // The type of a quote literal or of a word is generalised over the
+    // variables in it that are free in the type of nothing in scope.  To
+    // find those without going through everything in scope, every variable
+    // has a level.  It starts as the number of quote literals and groups of
+    // definitions around the code that made the variable, and is lowered,
+    // when a variable is given a value, to that variable's level for every
+    // variable in the value.  A variable that something in scope outside a
+    // quote can reach is then never above the level outside the quote, and
+    // one that only the quote's own code made stays above it.
+
+    /// The number in the name of a variable made by `name`.
+    fn number(name: &Name) -> Option<usize> {
+        name.get(1..)?.parse().ok()
+    }
+
+    fn level_of(&self, name: &Name) -> u32 {
+        Checker::number(name).and_then(|i| self.levels.get(i)).copied().unwrap_or(0)
+    }
+
+    /// Lowers to `level` the variables that are above it.
+    fn lower(&mut self, vars: &VarSet, level: u32) {
+        for (_, name) in vars {
+            if let Some(i) = Checker::number(name) {
+                if self.levels.get(i).map_or(false, |l| *l > level) {
+                    self.lowered.push((i, self.levels[i]));
+                    self.levels[i] = level;
+                }
+            }
+        }
     }
 
     fn fresh(&mut self) -> Name {
         self.name('#')
     }
 
+    /// The binding of a name and its place in the list of names in scope.
+    fn lookup(&self, name: &str) -> Option<(Rc<Binding>, usize)> {
+        if let Some(found) = self.scopes.table.get(name).and_then(|bound| bound.last()) {
+            return Some(found.clone());
+        }
+        Some((self.builtins.as_ref()?.table.get(name)?.clone(), 0))
+    }
+
     // ------------------------------------------------------------ substitution
 
     /// Forgets the values of the variables that were given one since the
-    /// trail was `mark` long, which puts the substitution back as it was
-    /// then.  (A variable is only ever given a value once.)
-    fn undo(&mut self, mark: usize) {
-        for (kind, name) in self.trail.drain(mark..) {
+    /// trail was `mark.0` long, which puts the substitution back as it was
+    /// then (a variable is only ever given a value once), and likewise puts
+    /// the levels back.
+    fn undo(&mut self, mark: (usize, usize)) {
+        for (kind, name) in self.trail.drain(mark.0..) {
             if kind == Kind::Row {
                 self.rsub.remove(&name);
             } else {
                 self.vsub.remove(&name);
             }
         }
+        while self.lowered.len() > mark.1 {
+            let (i, level) = self.lowered.pop().expect("the list is longer than the mark");
+            self.levels[i] = level;
+        }
     }
 
-    fn vprune(&self, t: &Type) -> Type {
+    fn vprune<'a>(&'a self, t: &'a Type) -> &'a Type {
         let mut t = t;
         while let Type::Var(name) = t {
             match self.vsub.get(name) {
@@ -240,51 +416,112 @@ impl Checker {
                 None => break,
             }
         }
-        t.clone()
+        t
+    }
+
+    /// The row a stack ends in and the items known to be on it, bottom
+    /// first.
+    fn stack_items<'a>(&'a self, s: &'a StackType) -> (&'a Name, Vec<&'a Type>) {
+        let mut row = &s.row;
+        // the parts of the stack, the top one first
+        let mut parts: Vec<&'a [Type]> = vec![&s.top];
+        while let Some(r) = self.rsub.get(row) {
+            parts.push(&r.top);
+            row = &r.row;
+        }
+        let mut items = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+        for part in parts.into_iter().rev() {
+            items.extend(part);
+        }
+        (row, items)
     }
 
     fn sprune(&self, s: &StackType) -> StackType {
-        let mut row = &s.row;
-        let mut top = s.top.clone();
-        while let Some(r) = self.rsub.get(row) {
-            let mut below = r.top.clone();
-            below.append(&mut top);
-            top = below;
-            row = &r.row;
+        if !self.rsub.contains_key(&s.row) {
+            return s.clone();
         }
-        StackType { row: row.clone(), top }
+        let (row, items) = self.stack_items(s);
+        StackType { row: row.clone(), top: items.into_iter().cloned().collect() }
     }
 
     /// The number of items known to be on a stack.
     fn height(&self, s: &StackType) -> usize {
-        self.sprune(s).top.len()
+        self.stack_items(s).1.len()
     }
 
     fn resolve_stack(&self, s: &StackType) -> StackType {
-        let s = self.sprune(s);
-        StackType { row: s.row, top: s.top.iter().map(|x| self.resolve(x)).collect() }
+        let unused = StackType { row: s.row.clone(), top: Vec::new() };
+        let mut f = self.resolve_func(&FuncType { input: s.clone(), output: unused.clone() });
+        std::mem::replace(&mut f.input, unused)
     }
 
     fn resolve_func(&self, f: &FuncType) -> FuncType {
-        FuncType { input: self.resolve_stack(&f.input), output: self.resolve_stack(&f.output) }
+        self.copy_func(f, &HashMap::new())
     }
 
     fn resolve(&self, t: &Type) -> Type {
-        match self.vprune(t) {
-            Type::Func(f) => Type::func(self.resolve_func(&f)),
-            Type::Forall(vars, body) => Type::Forall(vars, Box::new(self.resolve_func(&body))),
-            t => t,
+        self.copy(t, &HashMap::new())
+    }
+
+    /// Adds to `acc` the free variables of what is in `work`: rows (rigid
+    /// ones included), value variables and rigid value types.
+    fn ftv_walk<'a>(&'a self, mut work: Vec<Walk<'a>>, acc: &mut VarSet) {
+        while let Some(item) = work.pop() {
+            match item {
+                Walk::Row(mut row) => {
+                    while let Some(s) = self.rsub.get(row) {
+                        work.extend(s.top.iter().map(Walk::Type));
+                        row = &s.row;
+                    }
+                    acc.insert((Kind::Row, row.clone()));
+                }
+                Walk::Type(t) => match self.vprune(t) {
+                    Type::Var(name) => {
+                        acc.insert((Kind::Value, name.clone()));
+                    }
+                    Type::Skolem(name) => {
+                        acc.insert((Kind::Rigid, name.clone()));
+                    }
+                    Type::Atom(_) => {}
+                    Type::Func(f) => {
+                        for s in [&f.input, &f.output] {
+                            work.push(Walk::Row(&s.row));
+                            work.extend(s.top.iter().map(Walk::Type));
+                        }
+                    }
+                    Type::Forall(p) if !self.sound(p) => {
+                        // the long way: the variables left when every value
+                        // has been put in
+                        let resolved = Poly::new(p.vars.clone(), self.resolve_func(&p.body));
+                        acc.extend(resolved.written().iter().cloned());
+                    }
+                    // the quantified variables stand for nothing, so only
+                    // the others can lead anywhere
+                    Type::Forall(p) => {
+                        for (kind, name) in p.written() {
+                            match kind {
+                                Kind::Row => work.push(Walk::Row(name)),
+                                Kind::Value => match self.vsub.get(name) {
+                                    Some(t) => work.push(Walk::Type(t)),
+                                    None => {
+                                        acc.insert((Kind::Value, name.clone()));
+                                    }
+                                },
+                                Kind::Rigid => {
+                                    acc.insert((Kind::Rigid, name.clone()));
+                                }
+                            }
+                        }
+                    }
+                },
+            }
         }
     }
 
-    /// Adds to `acc` the free variables of a stack: rows (rigid ones
-    /// included), value variables and rigid value types.
     fn ftv_stack(&self, s: &StackType, acc: &mut VarSet) {
-        let s = self.sprune(s);
-        acc.insert((Kind::Row, s.row));
-        for x in &s.top {
-            self.ftv(x, acc);
-        }
+        let mut work = vec![Walk::Row(&s.row)];
+        work.extend(s.top.iter().map(Walk::Type));
+        self.ftv_walk(work, acc);
     }
 
     fn ftv_func(&self, f: &FuncType, acc: &mut VarSet) {
@@ -293,21 +530,7 @@ impl Checker {
     }
 
     fn ftv(&self, t: &Type, acc: &mut VarSet) {
-        match self.vprune(t) {
-            Type::Var(name) => {
-                acc.insert((Kind::Value, name));
-            }
-            Type::Skolem(name) => {
-                acc.insert((Kind::Rigid, name));
-            }
-            Type::Func(f) => self.ftv_func(&f, acc),
-            Type::Forall(vars, body) => {
-                let mut inner = VarSet::new();
-                self.ftv_func(&body, &mut inner);
-                acc.extend(inner.into_iter().filter(|k| !vars.contains(k)));
-            }
-            Type::Atom(_) => {}
-        }
+        self.ftv_walk(vec![Walk::Type(t)], acc);
     }
 
     fn free(&self, t: &Type) -> VarSet {
@@ -328,52 +551,149 @@ impl Checker {
         acc
     }
 
-    /// The free variables of the types in an environment.
-    fn env_free(&self, env: &Env) -> VarSet {
+    /// The free variables of the types of the variables in scope (in a debug
+    /// build).
+    fn env_free(&self) -> VarSet {
         let mut acc = VarSet::new();
-        let mut e = env;
-        // the outermost table holds only closed built-ins
-        while let Some(parent) = &e.parent {
-            for b in e.open.borrow().iter() {
-                acc.extend(self.free(&b.ty).into_iter().filter(|k| !b.quantified.contains(k)));
-            }
-            e = parent;
+        for b in &self.scopes.open {
+            acc.extend(self.free(&b.ty).into_iter().filter(|k| !b.quantified.contains(k)));
         }
         acc
     }
 
-    fn generalizable(&self, f: &FuncType, env: &Env) -> VarSet {
-        let bound = self.env_free(env);
-        self.free_func(f).into_iter().filter(|k| !bound.contains(k)).collect()
+    /// The variables of `f`, the type of code at the level being left, that
+    /// are free in the type of nothing in scope outside it.
+    fn generalizable(&self, f: &FuncType) -> VarSet {
+        let mut free = self.free_func(f);
+        free.retain(|(_, name)| self.level_of(name) >= self.level);
+        if cfg!(debug_assertions) && self.scopes.open.len() <= 64 {
+            // the definition, which the levels are a quick way to (checked
+            // where it is not too slow a way)
+            let bound = self.env_free();
+            let slow: VarSet = self.free_func(f).into_iter().filter(|k| !bound.contains(k)).collect();
+            assert_eq!(free, slow, "levels disagree with the variables in scope");
+        }
+        free
     }
 
-    /// A copy of a stack with the variables in `m` (keyed like ftv) replaced.
-    /// A row is replaced by the name of the variable it is mapped to.
-    fn copy_stack(&self, s: &StackType, m: &HashMap<Key, Type>) -> StackType {
-        let s = self.sprune(s);
-        let row = match m.get(&(Kind::Row, s.row.clone())) {
+    fn known(&self, key: &Key) -> bool {
+        match key.0 {
+            Kind::Row => self.rsub.contains_key(&key.1),
+            Kind::Value => self.vsub.contains_key(&key.1),
+            Kind::Rigid => false,
+        }
+    }
+
+    /// Do the quantified variables of the polymorphic type stand for
+    /// nothing, as quantified variables should?  One can have been given a
+    /// value all the same, where a type that it is free in was matched with
+    /// something: the type found for a word quantifies the variables that
+    /// stand for the `any`s of the word's declared type, and is then checked
+    /// against that type.
+    fn sound(&self, p: &Poly) -> bool {
+        !p.vars.iter().any(|key| self.known(key))
+    }
+
+    /// Would a copy of the polymorphic type be the type itself?  It is if
+    /// none of the variables written in it has a value or is to be replaced.
+    fn unchanged(&self, p: &Poly, m: &HashMap<Key, Type>) -> bool {
+        self.sound(p) && p.written().iter().all(|key| !self.known(key) && !m.contains_key(key))
+    }
+
+    /// The start of the copy of a stack: its row, and its items, the bottom
+    /// one last.
+    fn copy_stack<'a>(
+        &'a self,
+        s: &'a StackType,
+        m: &HashMap<Key, Type>,
+    ) -> (Name, Vec<&'a Type>) {
+        let (row, mut items) = self.stack_items(s);
+        items.reverse();
+        // a row is replaced by the name of the variable it is mapped to
+        let row = match m.get(&(Kind::Row, row.clone())) {
             Some(Type::Var(name)) | Some(Type::Skolem(name)) => name.clone(),
-            _ => s.row,
+            _ => row.clone(),
         };
-        StackType { row, top: s.top.iter().map(|x| self.copy(x, m)).collect() }
+        (row, items)
     }
 
+    fn copying<'a>(
+        &'a self,
+        vars: Option<&'a VarSet>,
+        src: &'a FuncType,
+        m: &HashMap<Key, Type>,
+    ) -> Copying<'a> {
+        let (row, todo) = self.copy_stack(&src.input, m);
+        Copying { vars, src, input: None, row, todo, items: Vec::new() }
+    }
+
+    /// A copy of a function type with the variables in `m` (keyed like ftv)
+    /// replaced and those that have a value replaced by it.
     fn copy_func(&self, f: &FuncType, m: &HashMap<Key, Type>) -> FuncType {
-        FuncType { input: self.copy_stack(&f.input, m), output: self.copy_stack(&f.output, m) }
+        // the function types being built, each for the one before
+        let mut building = vec![self.copying(None, f, m)];
+        // an item that is ready for the function type being built
+        let mut done: Option<Type> = None;
+        loop {
+            let top = building.last_mut().expect("a function type is being built");
+            top.items.extend(done.take());
+            if let Some(t) = top.todo.pop() {
+                match self.vprune(t) {
+                    Type::Var(name) => {
+                        done = Some(match m.get(&(Kind::Value, name.clone())) {
+                            Some(t) => t.clone(),
+                            None => Type::Var(name.clone()),
+                        })
+                    }
+                    Type::Func(g) => building.push(self.copying(None, g, m)),
+                    t @ Type::Forall(p) => {
+                        if self.unchanged(p, m) {
+                            done = Some(t.clone());
+                        } else {
+                            building.push(self.copying(Some(&p.vars), &p.body, m));
+                        }
+                    }
+                    t => done = Some(t.clone()),
+                }
+                continue;
+            }
+            // the stack being built is complete
+            let stack = StackType { row: top.row.clone(), top: std::mem::take(&mut top.items) };
+            if top.input.is_none() {
+                top.input = Some(stack);
+                let (row, todo) = self.copy_stack(&top.src.output, m);
+                top.row = row;
+                top.todo = todo;
+                continue;
+            }
+            let top = building.pop().expect("a function type is being built");
+            let input = top.input.expect("the input stack is complete");
+            let copy = FuncType { input, output: stack };
+            if building.is_empty() {
+                return copy;
+            }
+            done = Some(match top.vars {
+                Some(vars) => Type::forall(vars.clone(), copy),
+                None => Type::func(copy),
+            });
+        }
     }
 
     fn copy(&self, t: &Type, m: &HashMap<Key, Type>) -> Type {
         match self.vprune(t) {
-            Type::Var(name) => {
-                let key = (Kind::Value, name);
-                match m.get(&key) {
-                    Some(t) => t.clone(),
-                    None => Type::Var(key.1),
+            Type::Var(name) => match m.get(&(Kind::Value, name.clone())) {
+                Some(t) => t.clone(),
+                None => Type::Var(name.clone()),
+            },
+            Type::Func(f) => Type::func(self.copy_func(f, m)),
+            t @ Type::Forall(p) => {
+                if self.unchanged(p, m) {
+                    t.clone()
+                } else {
+                    Type::forall(p.vars.clone(), self.copy_func(&p.body, m))
                 }
             }
-            Type::Func(f) => Type::func(self.copy_func(&f, m)),
-            Type::Forall(vars, body) => Type::Forall(vars, Box::new(self.copy_func(&body, m))),
-            t => t,
+            t => t.clone(),
         }
     }
 
@@ -429,63 +749,107 @@ impl Checker {
     /// The quantified variables of a Forall in order of first use, so that
     /// two Foralls can be compared whatever their variables are called.
     fn qorder(&self, vars: &VarSet, body: &FuncType) -> Vec<Key> {
-        let mut order = Vec::new();
-        self.qorder_func(vars, body, &mut order);
-        order
-    }
-
-    fn qorder_func(&self, vars: &VarSet, f: &FuncType, order: &mut Vec<Key>) {
-        self.qorder_stack(vars, &f.input, order);
-        self.qorder_stack(vars, &f.output, order);
-    }
-
-    fn qorder_stack(&self, vars: &VarSet, s: &StackType, order: &mut Vec<Key>) {
-        let s = self.sprune(s);
-        let k = (Kind::Row, s.row);
-        if vars.contains(&k) && !order.contains(&k) {
-            order.push(k);
+        enum Visit<'a> {
+            Type(&'a Type),
+            Stack(&'a StackType),
         }
-        for x in s.top.iter().rev() {
-            self.qorder_type(vars, x, order);
-        }
-    }
-
-    fn qorder_type(&self, vars: &VarSet, t: &Type, order: &mut Vec<Key>) {
-        match self.vprune(t) {
-            Type::Var(name) => {
-                let k = (Kind::Value, name);
-                if vars.contains(&k) && !order.contains(&k) {
-                    order.push(k);
-                }
+        let mut order: Vec<Key> = Vec::new();
+        let mut note = |key: Key| {
+            if vars.contains(&key) && !order.contains(&key) {
+                order.push(key);
             }
-            Type::Func(f) => self.qorder_func(vars, &f, order),
-            Type::Forall(_, body) => self.qorder_func(vars, &body, order),
-            _ => {}
+        };
+        // what is still to be visited, the next thing last: the input
+        // before the output, a row before the items above it, and those
+        // from the top down
+        let mut work = vec![Visit::Stack(&body.output), Visit::Stack(&body.input)];
+        while let Some(visit) = work.pop() {
+            match visit {
+                Visit::Stack(s) => {
+                    let (row, items) = self.stack_items(s);
+                    note((Kind::Row, row.clone()));
+                    work.extend(items.into_iter().map(Visit::Type));
+                }
+                Visit::Type(t) => match self.vprune(t) {
+                    Type::Var(name) => note((Kind::Value, name.clone())),
+                    Type::Func(f) => {
+                        work.push(Visit::Stack(&f.output));
+                        work.push(Visit::Stack(&f.input));
+                    }
+                    t @ Type::Forall(p) => {
+                        // nothing to find where none of the variables is free
+                        if !self.free(t).is_disjoint(vars) {
+                            work.push(Visit::Stack(&p.body.output));
+                            work.push(Visit::Stack(&p.body.input));
+                        }
+                    }
+                    _ => {}
+                },
+            }
         }
+        order
     }
 
     // ------------------------------------------------------------ unification
 
+    /// Works through `first` and everything it leads to.
+    ///
+    /// An error inside the check of a polymorphic type (`Job::Poly`) is
+    /// reported as that check failing, with the error as the reason, and
+    /// that again by the checks around it.  The jobs of a check sit above
+    /// its `PolyEnd`, so the checks that an error is inside of are the
+    /// `PolyEnd`s still waiting.
+    fn solve(&mut self, first: Job) -> Check<()> {
+        let mut jobs = vec![first];
+        while let Some(job) = jobs.pop() {
+            let step = match job {
+                Job::Relate(p, q, Relation::Unify) => self.unify(&p, &q, &mut jobs),
+                Job::Relate(p, q, Relation::Subsume) => self.subsume(&p, &q, &mut jobs),
+                Job::Stacks(p, q, relation) => {
+                    self.match_stack(&p, &q, relation, &mut jobs);
+                    Ok(())
+                }
+                Job::Rest(p, q, relation) => self.match_rest(&p, &q, relation, &mut jobs),
+                Job::Poly(a, e) => self.check_poly(&a, &e, &mut jobs),
+                Job::PolyEnd { a, e, rigids } => self.check_escape(&a, &e, &rigids),
+            };
+            if let Err(mut err) = step {
+                while let Some(job) = jobs.pop() {
+                    if let Job::PolyEnd { a, e, .. } = job {
+                        let (sa, se) = self.showall(&a, &e);
+                        err = format!("{} is not as polymorphic as {}\n  ({})", sa, se, err);
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     /// Make two value types equal.
-    fn unify(&mut self, a: &Type, b: &Type) -> Check<()> {
-        let (a, b) = (self.vprune(a), self.vprune(b));
+    fn unify(&mut self, a: &Type, b: &Type, jobs: &mut Vec<Job>) -> Check<()> {
+        let (mut a, mut b) = (self.vprune(a).clone(), self.vprune(b).clone());
+        if !matches!(a, Type::Var(_)) && matches!(b, Type::Var(_)) {
+            std::mem::swap(&mut a, &mut b);
+        }
         match (&a, &b) {
             (Type::Var(x), _) => {
                 if a == b {
                     return Ok(());
                 }
-                if self.free(&b).contains(&(Kind::Value, x.clone())) {
+                let free = self.free(&b);
+                if free.contains(&(Kind::Value, x.clone())) {
                     return Err(format!(
                         "Recursive type: {} occurs in {}",
                         self.show(&a),
                         self.show(&b)
                     ));
                 }
+                self.lower(&free, self.level_of(x));
                 self.trail.push((Kind::Value, x.clone()));
                 self.vsub.insert(x.clone(), b.clone());
                 Ok(())
             }
-            (_, Type::Var(_)) => self.unify(&b, &a),
             (Type::Skolem(_), _) | (_, Type::Skolem(_)) => {
                 if a == b {
                     return Ok(());
@@ -497,8 +861,8 @@ impl Checker {
                     sa, sb
                 ))
             }
-            (Type::Forall(va, ba), Type::Forall(vb, bb)) => {
-                let (oa, ob) = (self.qorder(va, ba), self.qorder(vb, bb));
+            (Type::Forall(pa), Type::Forall(pb)) => {
+                let (oa, ob) = (self.qorder(&pa.vars, &pa.body), self.qorder(&pb.vars, &pb.body));
                 if !oa.iter().map(|k| k.0).eq(ob.iter().map(|k| k.0)) {
                     let (sa, sb) = self.showall(&a, &b);
                     return Err(format!("Cannot unify {} with {}", sa, sb));
@@ -506,10 +870,14 @@ impl Checker {
                 let shared: Vec<Type> = oa.iter().map(|k| self.rigid(k.0)).collect();
                 let ma = oa.into_iter().zip(shared.iter().cloned()).collect();
                 let mb = ob.into_iter().zip(shared.iter().cloned()).collect();
-                let (ca, cb) = (self.copy_func(ba, &ma), self.copy_func(bb, &mb));
-                self.unify_func(&ca, &cb)
+                let (ca, cb) = (self.copy_func(&pa.body, &ma), self.copy_func(&pb.body, &mb));
+                unify_func(&ca, &cb, jobs);
+                Ok(())
             }
-            (Type::Func(fa), Type::Func(fb)) => self.unify_func(fa, fb),
+            (Type::Func(fa), Type::Func(fb)) => {
+                unify_func(fa, fb, jobs);
+                Ok(())
+            }
             (Type::Atom(x), Type::Atom(y)) if x == y => Ok(()),
             (Type::Forall(..), Type::Func(_)) => {
                 let (sa, sb) = self.showall(&a, &b);
@@ -526,59 +894,56 @@ impl Checker {
         }
     }
 
-    fn unify_func(&mut self, a: &FuncType, b: &FuncType) -> Check<()> {
-        self.match_stack(&a.input, &b.input, Relation::Unify)?;
-        self.match_stack(&a.output, &b.output, Relation::Unify)
-    }
-
     /// Check that a value of type `actual` may be used where `expected` is
     /// wanted, instantiating polymorphic actual types and checking that
     /// actual types are polymorphic enough for polymorphic expected ones.
-    fn subsume(&mut self, actual: &Type, expected: &Type) -> Check<()> {
-        let (a, e) = (self.vprune(actual), self.vprune(expected));
+    fn subsume(&mut self, actual: &Type, expected: &Type, jobs: &mut Vec<Job>) -> Check<()> {
+        let (a, e) = (self.vprune(actual).clone(), self.vprune(expected).clone());
         match (&a, &e) {
-            (Type::Var(_), Type::Forall(..)) => self.unify(&a, &e),
-            (_, Type::Forall(..)) => self.check_poly(&a, &e),
-            (Type::Forall(vars, body), _) => {
+            (Type::Var(_), Type::Forall(..)) => self.unify(&a, &e, jobs),
+            (_, Type::Forall(..)) => self.check_poly(&a, &e, jobs),
+            (Type::Forall(p), _) => {
                 if !matches!(e, Type::Var(_) | Type::Func(_)) {
                     let (sa, se) = self.showall(&a, &e);
                     return Err(format!("Cannot unify {} with {}", sa, se));
                 }
-                let inst = Type::func(self.instantiate_func(vars, body));
-                self.subsume(&inst, &e)
+                let inst = Type::func(self.instantiate_func(&p.vars, &p.body));
+                jobs.push(Job::Relate(inst, e.clone(), Relation::Subsume));
+                Ok(())
             }
-            (Type::Func(fa), Type::Func(fe)) => self.subsume_func(fa, fe),
-            _ => self.unify(&a, &e),
+            (Type::Func(fa), Type::Func(fe)) => {
+                subsume_func(fa, fe, jobs);
+                Ok(())
+            }
+            _ => self.unify(&a, &e, jobs),
         }
-    }
-
-    fn subsume_func(&mut self, a: &FuncType, e: &FuncType) -> Check<()> {
-        // arguments are contravariant
-        self.match_stack(&e.input, &a.input, Relation::Subsume)?;
-        self.match_stack(&a.output, &e.output, Relation::Subsume)
     }
 
     /// `a` is supplied where the polymorphic function type `e` is expected:
     /// a must work for every choice of e's quantified variables.
-    fn check_poly(&mut self, a: &Type, e: &Type) -> Check<()> {
-        let (evars, ebody) = match e {
-            Type::Forall(vars, body) => (vars, body),
+    fn check_poly(&mut self, a: &Type, e: &Type, jobs: &mut Vec<Job>) -> Check<()> {
+        let expected = match e {
+            Type::Forall(p) => p,
             _ => unreachable!("check_poly expects a polymorphic type"),
         };
         if !matches!(a, Type::Forall(..) | Type::Func(_)) {
             let (sa, se) = self.showall(a, e);
             return Err(format!("Cannot unify {} with {}", sa, se));
         }
-        let (body, rigids) = self.skolemize(evars, ebody);
+        let (body, rigids) = self.skolemize(&expected.vars, &expected.body);
         let inst = match a {
-            Type::Forall(vars, body) => self.instantiate_func(vars, body),
+            Type::Forall(p) => self.instantiate_func(&p.vars, &p.body),
             Type::Func(f) => (**f).clone(),
             _ => unreachable!(),
         };
-        if let Err(err) = self.subsume_func(&inst, &body) {
-            let (sa, se) = self.showall(a, e);
-            return Err(format!("{} is not as polymorphic as {}\n  ({})", sa, se, err));
-        }
+        jobs.push(Job::PolyEnd { a: a.clone(), e: e.clone(), rigids });
+        subsume_func(&inst, &body, jobs);
+        Ok(())
+    }
+
+    /// The end of `check_poly`: none of the rigid types that stood for e's
+    /// quantified variables may have got into a or e.
+    fn check_escape(&mut self, a: &Type, e: &Type, rigids: &VarSet) -> Check<()> {
         let mut seen = self.free(a);
         self.ftv(e, &mut seen);
         if rigids.iter().any(|k| seen.contains(k)) {
@@ -593,29 +958,35 @@ impl Checker {
         Ok(())
     }
 
-    fn relate(&mut self, p: &Type, q: &Type, relation: Relation) -> Check<()> {
-        match relation {
-            Relation::Unify => self.unify(p, q),
-            Relation::Subsume => self.subsume(p, q),
+    /// Match two stack types, relating aligned items with
+    /// relation(p_item, q_item).
+    fn match_stack(&mut self, p: &StackType, q: &StackType, relation: Relation, jobs: &mut Vec<Job>) {
+        let (p, q) = (self.sprune(p), self.sprune(q));
+        let n = p.top.len().min(q.top.len());
+        // matching the items may bind p.row or q.row, so the rests are
+        // looked at after it
+        let prest = StackType { top: p.top[..p.top.len() - n].to_vec(), row: p.row.clone() };
+        let qrest = StackType { top: q.top[..q.top.len() - n].to_vec(), row: q.row.clone() };
+        jobs.push(Job::Rest(prest, qrest, relation));
+        // stacks are aligned at the top, and the top items are related
+        // first: they are the last to go on the list
+        for i in (1..=n).rev() {
+            let (pi, qi) = (&p.top[p.top.len() - i], &q.top[q.top.len() - i]);
+            jobs.push(Job::Relate(pi.clone(), qi.clone(), relation));
         }
     }
 
-    /// Match two stack types, relating aligned items with
-    /// relation(p_item, q_item).
-    fn match_stack(&mut self, p: &StackType, q: &StackType, relation: Relation) -> Check<()> {
-        let (p, q) = (self.sprune(p), self.sprune(q));
-        let n = p.top.len().min(q.top.len());
-        for i in 1..=n {
-            // stacks are aligned at the top
-            self.relate(&p.top[p.top.len() - i], &q.top[q.top.len() - i], relation)?;
-        }
-        // matching the items may have bound p.row or q.row, so prune the
-        // rests again
-        let prest = StackType { top: p.top[..p.top.len() - n].to_vec(), row: p.row };
-        let qrest = StackType { top: q.top[..q.top.len() - n].to_vec(), row: q.row };
-        let (mut prest, mut qrest) = (self.sprune(&prest), self.sprune(&qrest));
+    fn match_rest(
+        &mut self,
+        prest: &StackType,
+        qrest: &StackType,
+        relation: Relation,
+        jobs: &mut Vec<Job>,
+    ) -> Check<()> {
+        let (mut prest, mut qrest) = (self.sprune(prest), self.sprune(qrest));
         if !prest.top.is_empty() && !qrest.top.is_empty() {
-            return self.match_stack(&prest, &qrest, relation);
+            jobs.push(Job::Stacks(prest, qrest, relation));
+            return Ok(());
         }
         if !prest.top.is_empty() {
             // make prest the one that is a bare row
@@ -625,16 +996,21 @@ impl Checker {
             return Ok(());
         }
         if !self.row_skolems.contains(&prest.row) {
-            if self.free_stack(&qrest).contains(&(Kind::Row, prest.row.clone())) {
+            let free = self.free_stack(&qrest);
+            if free.contains(&(Kind::Row, prest.row.clone())) {
                 return Err(format!(
                     "Stack depth mismatch: {} would have to contain itself",
                     self.show_stack(&qrest)
                 ));
             }
+            self.lower(&free, self.level_of(&prest.row));
             self.trail.push((Kind::Row, prest.row.clone()));
             self.rsub.insert(prest.row, qrest);
             Ok(())
         } else if qrest.top.is_empty() && !self.row_skolems.contains(&qrest.row) {
+            // (prest is a bare rigid row here)
+            let free = VarSet::from([(Kind::Row, prest.row.clone())]);
+            self.lower(&free, self.level_of(&qrest.row));
             self.trail.push((Kind::Row, qrest.row.clone()));
             self.rsub.insert(qrest.row, prest);
             Ok(())
@@ -664,57 +1040,96 @@ impl Checker {
         names.entry(key).or_insert_with(|| self.fresh()).clone()
     }
 
-    fn annot_stack(
-        &mut self,
-        s: &StackType,
-        names: &mut HashMap<Key, Name>,
-        bound: &HashMap<Key, Name>,
-    ) -> StackType {
-        let row = self.annot_var((Kind::Row, s.row.clone()), names, bound);
-        let top = s.top.iter().map(|x| self.annot(Some(x), names, bound)).collect();
-        StackType { row, top }
-    }
-
-    fn annot_func(
-        &mut self,
-        f: &FuncType,
-        names: &mut HashMap<Key, Name>,
-        bound: &HashMap<Key, Name>,
-    ) -> FuncType {
-        let input = self.annot_stack(&f.input, names, bound);
-        let output = self.annot_stack(&f.output, names, bound);
-        FuncType { input, output }
-    }
-
     /// Convert a parsed annotation into a type.
     ///
     /// `names` holds the variables named so far in the annotation's scope and
-    /// is extended as new names are met; `bound` holds those of enclosing
-    /// foralls.  Row variables are named by an ordinary word, value type
-    /// variables by a word beginning with ', and each `any` is a separate
-    /// anonymous variable.
-    fn annot(
-        &mut self,
-        t: Option<&Type>,
-        names: &mut HashMap<Key, Name>,
-        bound: &HashMap<Key, Name>,
-    ) -> Type {
-        match t {
-            None => Type::Var(self.fresh()),
-            Some(Type::Func(f)) => Type::func(self.annot_func(f, names, bound)),
-            Some(Type::Forall(vars, body)) => {
-                let mut inner = bound.clone();
-                for key in vars {
-                    inner.insert(key.clone(), self.fresh());
-                }
-                let qvars = vars.iter().map(|k| (k.0, inner[k].clone())).collect();
-                Type::Forall(qvars, Box::new(self.annot_func(body, names, &inner)))
+    /// is extended as new names are met.  Row variables are named by an
+    /// ordinary word, value type variables by a word beginning with ', and
+    /// each `any` is a separate anonymous variable.
+    fn annot(&mut self, t: Option<&Type>, names: &mut HashMap<Key, Name>) -> Type {
+        /// A function type that is being converted.
+        struct Frame<'a> {
+            /// the new quantified variables, if it is polymorphic
+            vars: Option<VarSet>,
+            /// what its quantified variables were bound to outside it
+            outside: Vec<(Key, Option<Name>)>,
+            src: &'a FuncType,
+            input: Option<StackType>,
+            row: Name,
+            /// the items still to convert, the next one last
+            todo: Vec<&'a Type>,
+            items: Vec<Type>,
+        }
+        let mut next = match t {
+            Some(t) => Some(t),
+            None => return Type::Var(self.fresh()),
+        };
+        // the variables of the foralls around the type being converted
+        let mut bound: HashMap<Key, Name> = HashMap::new();
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut done: Option<Type> = None;
+        loop {
+            if let Some(t) = next.take() {
+                let (vars, outside, src) = match t {
+                    Type::Func(f) => (None, Vec::new(), &**f),
+                    Type::Forall(p) => {
+                        let mut qvars = VarSet::new();
+                        let mut outside = Vec::new();
+                        for key in &p.vars {
+                            let name = self.fresh();
+                            qvars.insert((key.0, name.clone()));
+                            outside.push((key.clone(), bound.insert(key.clone(), name)));
+                        }
+                        (Some(qvars), outside, &p.body)
+                    }
+                    Type::Atom(val) if &**val == "any" => {
+                        done = Some(Type::Var(self.fresh()));
+                        continue;
+                    }
+                    Type::Atom(val) if val.starts_with('\'') => {
+                        let name = self.annot_var((Kind::Value, val.clone()), names, &bound);
+                        done = Some(Type::Var(name));
+                        continue;
+                    }
+                    t => {
+                        done = Some(t.clone());
+                        continue;
+                    }
+                };
+                let row = self.annot_var((Kind::Row, src.input.row.clone()), names, &bound);
+                let todo = src.input.top.iter().rev().collect();
+                frames.push(Frame { vars, outside, src, input: None, row, todo, items: Vec::new() });
             }
-            Some(Type::Atom(val)) if &**val == "any" => Type::Var(self.fresh()),
-            Some(Type::Atom(val)) if val.starts_with('\'') => {
-                Type::Var(self.annot_var((Kind::Value, val.clone()), names, bound))
+            let top = match frames.last_mut() {
+                Some(top) => top,
+                None => return done.expect("a type was converted"),
+            };
+            top.items.extend(done.take());
+            if let Some(t) = top.todo.pop() {
+                next = Some(t);
+                continue;
             }
-            Some(t) => t.clone(),
+            // the stack being converted is complete
+            let stack = StackType { row: top.row.clone(), top: std::mem::take(&mut top.items) };
+            if top.input.is_none() {
+                top.input = Some(stack);
+                let output = &top.src.output;
+                top.row = self.annot_var((Kind::Row, output.row.clone()), names, &bound);
+                top.todo = output.top.iter().rev().collect();
+                continue;
+            }
+            let top = frames.pop().expect("a function type is being converted");
+            for (key, name) in top.outside.into_iter().rev() {
+                match name {
+                    Some(name) => bound.insert(key, name),
+                    None => bound.remove(&key),
+                };
+            }
+            let f = FuncType { input: top.input.expect("the input is complete"), output: stack };
+            done = Some(match top.vars {
+                Some(vars) => Type::forall(vars, f),
+                None => Type::func(f),
+            });
         }
     }
 
@@ -737,9 +1152,12 @@ impl Checker {
     }
 
     /// The effect of running f and then g.
-    fn then(&mut self, f: FuncType, g: FuncType) -> Check<FuncType> {
-        self.match_stack(&f.output, &g.input, Relation::Subsume)?;
-        Ok(FuncType { input: f.input, output: g.output })
+    fn then(&mut self, mut f: FuncType, mut g: FuncType) -> Check<FuncType> {
+        self.solve(Job::Stacks(f.output.clone(), g.input.clone(), Relation::Subsume))?;
+        // (the fields of a function type cannot be moved out of it: see
+        // its `Drop` in types.rs)
+        std::mem::swap(&mut f.output, &mut g.output);
+        Ok(f)
     }
 
     /// The bindings of the arguments of a scope and the types of the
@@ -749,7 +1167,6 @@ impl Checker {
     fn scope_bindings(
         &mut self,
         node: &Scope,
-        records: &mut Records,
         bound: Option<Rc<Binding>>,
     ) -> (Vec<(String, Rc<Binding>)>, Vec<Type>) {
         let mut names = HashMap::new();
@@ -760,10 +1177,10 @@ impl Checker {
             let b = match bound.take() {
                 Some(b) if i == 0 => b,
                 _ => {
-                    let t = self.annot(a.ty.as_ref(), &mut names, &HashMap::new());
+                    let t = self.annot(a.ty.as_ref(), &mut names);
                     argtypes.push(t.clone());
                     match t {
-                        Type::Forall(vars, body) => Binding::word(*body, vars),
+                        Type::Forall(p) => Binding::word(p.body.clone(), p.vars.clone()),
                         t => {
                             let word = matches!(t, Type::Func(_));
                             Binding::new(t, word, VarSet::new())
@@ -772,7 +1189,7 @@ impl Checker {
                 }
             };
             bindings.push((a.val.clone(), b.clone()));
-            records.push((a.val.clone(), b));
+            self.records.push(Record::Binder(a.val.clone(), b));
         }
         (bindings, argtypes)
     }
@@ -783,44 +1200,248 @@ impl Checker {
         &mut self,
         kind: ScopeKind,
         argtypes: Vec<Type>,
-        body: FuncType,
+        mut body: FuncType,
     ) -> Check<FuncType> {
         let mut inp = self.sprune(&body.input);
         if kind == ScopeKind::Paren && !inp.top.is_empty() {
             return Err("Paren bodies cannot require arguments".to_string());
         }
         inp.top.extend(argtypes.into_iter().rev());
-        Ok(FuncType { input: inp, output: body.output })
+        body.input = inp;
+        Ok(body)
     }
 
-    /// Stack effect of a scope.
-    fn scope_effect(
-        &mut self,
-        node: &Scope,
-        env: &Rc<Env>,
-        records: &mut Records,
-        bound: Option<Rc<Binding>>,
-    ) -> Check<FuncType> {
-        let (bindings, argtypes) = self.scope_bindings(node, records, bound);
-        let inside = Env::extend(env, bindings);
-        let body = self.infer(node.body.as_deref(), &inside, records)?;
-        self.scope_exit(node.kind, argtypes, body)
-    }
-
-    /// The binding of a word: `binder` is the scope that binds the quote
-    /// before it.  The word's type is worked out along with the rest of its
-    /// group when the first definition of the group is reached.
-    fn let_binding(
-        &mut self,
-        quote: &Scope,
-        binder: &Scope,
-        env: &Rc<Env>,
-        records: &mut Records,
-    ) -> Check<Option<Rc<Binding>>> {
-        if !self.solved.contains_key(&node_id(binder)) {
-            self.solve_group(&letchain(quote, binder), env, records)?;
+    /// The stack effect of a literal or a word.
+    fn leaf(&mut self, node: &Node) -> Check<FuncType> {
+        match node {
+            Node::Literal(l) => match &l.val {
+                Lit::Fmt(text) => self.format_effect(text),
+                _ => Ok(self.produce(l.ty.clone())),
+            },
+            Node::Word(w) => {
+                let (b, place) = match self.lookup(&w.val) {
+                    Some(found) => found,
+                    None => return Err(format!("Unbound word: {}", w.val)),
+                };
+                b.used.set(true);
+                self.reach = self.reach.min(if b.varies { place.min(b.floor) } else { b.floor });
+                let t = self.instantiate(&b.quantified, &b.ty);
+                if !b.word {
+                    return Ok(self.produce(t));
+                }
+                match t {
+                    Type::Func(f) => Ok(Rc::try_unwrap(f).unwrap_or_else(|f| (*f).clone())),
+                    _ => unreachable!("a word has a function type"),
+                }
+            }
+            Node::Sequence(_) | Node::Scope(_) => unreachable!("not a leaf"),
         }
-        Ok(self.solved.remove(&node_id(binder)))
+    }
+
+    /// Enters a scope: brings its arguments into scope and goes on to its
+    /// body.
+    fn enter_scope<'a>(
+        &mut self,
+        scope: &'a Scope,
+        bound: Option<Rc<Binding>>,
+        frames: &mut Vec<Frame<'a>>,
+    ) -> Step<'a> {
+        let (bindings, argtypes) = self.scope_bindings(scope, bound);
+        let mark = self.scopes.mark();
+        self.scopes.enter(bindings);
+        frames.push(Frame::Scope { kind: scope.kind, argtypes, mark });
+        Step::Enter(scope.body.as_deref())
+    }
+
+    /// Starts on the code `node`.
+    fn enter<'a>(&mut self, node: &'a Node, frames: &mut Vec<Frame<'a>>) -> Check<Step<'a>> {
+        Ok(match node {
+            Node::Literal(_) | Node::Word(_) => Step::Return(self.leaf(node)?),
+            Node::Sequence(s) => match s.kind {
+                SeqKind::Seq => {
+                    let acc = self.identity();
+                    frames.push(Frame::Seq { items: flat(node), next: 0, acc });
+                    Step::Resume
+                }
+                SeqKind::Pipe => {
+                    frames.push(Frame::Pipe { right: &s.right, left: None });
+                    Step::Enter(Some(&s.left))
+                }
+                SeqKind::Method => {
+                    frames.push(Frame::Method { right: &s.right, left: None });
+                    Step::Enter(Some(&s.left))
+                }
+            },
+            Node::Scope(s) => {
+                if s.kind == ScopeKind::Quote {
+                    self.level += 1;
+                    frames.push(Frame::Quote);
+                }
+                self.enter_scope(s, None, frames)
+            }
+        })
+    }
+
+    /// Goes on with `frame`, which was waiting for `value`: the effect of
+    /// the code inside it, or nothing if it was waiting for something else
+    /// to be done.
+    fn resume<'a>(
+        &mut self,
+        frame: Frame<'a>,
+        value: Option<FuncType>,
+        frames: &mut Vec<Frame<'a>>,
+        uses: &mut Uses<'a>,
+    ) -> Check<Step<'a>> {
+        let effect = |value: Option<FuncType>| value.expect("the frame was waiting for an effect");
+        match frame {
+            Frame::Seq { items, mut next, mut acc } => {
+                if let Some(value) = value {
+                    acc = self.then(acc, value)?;
+                }
+                while next < items.len() {
+                    let pair = match items.get(next + 1) {
+                        Some(after) => islet(items[next], after),
+                        None => None,
+                    };
+                    if let Some((quote, binder)) = pair {
+                        // a word: its type is worked out along with the rest
+                        // of its group when the first definition of the
+                        // group is reached
+                        if !self.solved.contains_key(&node_id(binder)) {
+                            let group = self.group(letchain(quote, binder), uses);
+                            frames.push(Frame::Seq { items, next, acc });
+                            frames.push(Frame::Group(group));
+                            return Ok(Step::Resume);
+                        }
+                        let bound = self.solved.remove(&node_id(binder));
+                        frames.push(Frame::Seq { items, next: next + 2, acc });
+                        return Ok(self.enter_scope(binder, bound, frames));
+                    }
+                    let item = items[next];
+                    next += 1;
+                    if let Node::Literal(_) | Node::Word(_) = item {
+                        let value = self.leaf(item)?;
+                        acc = self.then(acc, value)?;
+                    } else {
+                        frames.push(Frame::Seq { items, next, acc });
+                        return self.enter(item, frames);
+                    }
+                }
+                Ok(Step::Return(acc))
+            }
+            Frame::Scope { kind, argtypes, mark } => {
+                let effect = self.scope_exit(kind, argtypes, effect(value))?;
+                self.scopes.leave(mark);
+                Ok(Step::Return(effect))
+            }
+            Frame::Quote => {
+                // the type of a quote literal is generalised on the spot
+                let qt = self.resolve_func(&effect(value));
+                let qvars = self.generalizable(&qt);
+                self.level -= 1;
+                let t = if qvars.is_empty() { Type::func(qt) } else { Type::forall(qvars, qt) };
+                Ok(Step::Return(self.produce(t)))
+            }
+            Frame::Pipe { right, left: None } => {
+                frames.push(Frame::Pipe { right, left: value });
+                Ok(Step::Enter(Some(right)))
+            }
+            Frame::Pipe { left: Some(l), .. } => {
+                let r = effect(value);
+                if self.height(&l.output) != self.height(&r.input) {
+                    return Err("Pipe mismatch".to_string());
+                }
+                Ok(Step::Return(self.then(l, r)?))
+            }
+            Frame::Method { right, left: None } => {
+                let mut l = effect(value);
+                // (in a chain of calls each receiver's input is the one
+                // before's, a row further on: keep it short)
+                l.input = self.sprune(&l.input);
+                if !l.input.top.is_empty() {
+                    return Err("Receiver expression cannot require arguments".to_string());
+                }
+                if self.height(&l.output) != 1 {
+                    return Err("Receiver expression must produce a single output".to_string());
+                }
+                frames.push(Frame::Method { right, left: Some(l) });
+                Ok(Step::Enter(Some(right)))
+            }
+            Frame::Method { left: Some(l), .. } => {
+                let r = effect(value);
+                if self.height(&r.input) == 0 {
+                    return Err("Method calls must take at least one argument (the receiver)"
+                        .to_string());
+                }
+                Ok(Step::Return(self.then(l, r)?))
+            }
+            Frame::Group(mut group) => {
+                let comp = match group.comps.get(group.next) {
+                    Some(comp) => comp,
+                    None => {
+                        self.scopes.leave(group.mark);
+                        return Ok(Step::Resume);
+                    }
+                };
+                let members: Vec<(&Scope, &Scope)> = comp.iter().map(|&i| group.chain[i]).collect();
+                group.next += 1;
+                frames.push(Frame::Group(group));
+                if let Some(kept) = self.kept.get(&node_id(members[0].1)).cloned() {
+                    // these words were inferred before and have the same
+                    // types whatever is around them
+                    self.records.push(Record::Kept(kept.records.clone()));
+                    self.define(&members, kept.lets.clone());
+                    return Ok(Step::Resume);
+                }
+                let component = self.component(members);
+                Ok(self.pass(component, frames))
+            }
+            Frame::Component(mut component) => {
+                component.types.push(effect(value));
+                if let Some(&(quote, _)) = component.members.get(component.types.len()) {
+                    frames.push(Frame::Component(component));
+                    return Ok(self.enter_scope(quote, None, frames));
+                }
+                self.scopes.leave(component.inside);
+                match self.settle(&mut component)? {
+                    Some(lets) => {
+                        self.level -= 1;
+                        self.inferring -= 1;
+                        // Types worked out from nothing that varies outside
+                        // these words are the same every time.  They are
+                        // kept if this may be done again, which is if the
+                        // words are inside a quote that is being inferred
+                        // for a word.
+                        let fixed = self.reach >= component.place && lets.iter().all(|b| !b.varies);
+                        // (places inside the words mean nothing outside them)
+                        self.reach = if fixed { component.reach } else { self.reach.min(component.reach) };
+                        if fixed && self.inferring > 0 {
+                            self.keep(&component, &lets);
+                        }
+                        self.define(&component.members, lets);
+                        Ok(Step::Resume)
+                    }
+                    None => {
+                        self.records.truncate(component.records);
+                        component.passes += 1;
+                        if component.passes == RECURSION_PASSES {
+                            let stuck: Vec<&str> = component
+                                .members
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| component.guesses[*i].is_some())
+                                .map(|(_, (_, b))| b.args[0].val.split(':').next().unwrap_or(""))
+                                .collect();
+                            return Err(format!(
+                                "Cannot infer a type for the recursive word(s) {}; declare one",
+                                stuck.join(", ")
+                            ));
+                        }
+                        Ok(self.pass(component, frames))
+                    }
+                }
+            }
+        }
     }
 
     /// Find the types of a group of word definitions (see `ast::letchain`).
@@ -830,44 +1451,69 @@ impl Checker {
     /// are solved one at a time, each after the ones it uses, so that a word
     /// is as polymorphic as it can be wherever it is merely used and not
     /// recursed into.
-    fn solve_group(
-        &mut self,
-        chain: &[(&Scope, &Scope)],
-        env: &Rc<Env>,
-        records: &mut Records,
-    ) -> Check<()> {
-        let names: Vec<&String> = chain.iter().map(|(_, b)| &b.args[0].val).collect();
-        let position: HashMap<&String, usize> =
-            names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-        let deps: Vec<Vec<usize>> = chain
-            .iter()
-            .map(|(q, _)| {
-                let mut refs = HashSet::new();
-                references(q.body.as_deref(), &mut refs);
-                let mut d: Vec<usize> =
-                    refs.iter().filter_map(|n| position.get(n).copied()).collect();
-                d.sort_unstable();
-                d.dedup();
-                d
-            })
-            .collect();
-        // the words solved so far
-        let env = Env::extend(env, Vec::new());
-        for comp in components(&deps) {
-            let members: Vec<(&Scope, &Scope)> = comp.iter().map(|&i| chain[i]).collect();
-            let lets = self.solve_component(&members, &env, records)?;
-            let mut bindings = Vec::with_capacity(comp.len());
-            for (&i, bound) in comp.iter().zip(lets) {
-                self.solved.insert(node_id(chain[i].1), bound.clone());
-                bindings.push((names[i].clone(), bound));
-            }
-            env.add(bindings);
+    fn group<'a>(&mut self, chain: Vec<(&'a Scope, &'a Scope)>, uses: &mut Uses<'a>) -> Group<'a> {
+        let comps = if chain.len() == 1 {
+            // (whether a lone word uses itself is found out by inferring it)
+            vec![vec![0]]
+        } else {
+            let position: HashMap<&String, usize> =
+                chain.iter().enumerate().map(|(i, (_, b))| (&b.args[0].val, i)).collect();
+            let deps: Vec<Vec<usize>> = chain
+                .iter()
+                .map(|(q, _)| {
+                    // the words of the group that the quote refers to: found
+                    // by going through the quote if it is small, and by
+                    // looking each word up if the group is
+                    let (from, to) = uses.span(q);
+                    let mut d: Vec<usize> = if (to - from) / 8 <= chain.len() {
+                        let mut refs = HashSet::new();
+                        references(q.body.as_deref(), &mut refs);
+                        refs.iter().filter_map(|n| position.get(n).copied()).collect()
+                    } else {
+                        let used = position.iter().filter(|(name, _)| uses.within(name, from, to));
+                        used.map(|(_, i)| *i).collect()
+                    };
+                    d.sort_unstable();
+                    d.dedup();
+                    d
+                })
+                .collect();
+            components(&deps)
+        };
+        // the words solved so far come into scope here
+        Group { chain, comps, next: 0, mark: self.scopes.mark() }
+    }
+
+    /// Brings a set of words whose types are known into scope for the rest
+    /// of their group.
+    fn define(&mut self, members: &[(&Scope, &Scope)], lets: Vec<Rc<Binding>>) {
+        let mut bindings = Vec::with_capacity(lets.len());
+        for ((_, binder), bound) in members.iter().zip(lets) {
+            self.solved.insert(node_id(binder), bound.clone());
+            bindings.push((binder.args[0].val.clone(), bound));
         }
-        Ok(())
+        self.scopes.enter(bindings);
+    }
+
+    /// Keeps the types of a set of words that has just been inferred, and
+    /// the binders met in their quotes with the types those have now: what
+    /// the variables in them stand for may be forgotten before the types are
+    /// used again (see `undo`).
+    fn keep(&mut self, component: &Component, lets: &[Rc<Binding>]) {
+        let mut records: Records = self.records.drain(component.records..).collect();
+        for record in &mut records {
+            if let Record::Binder(_, b) = record {
+                *b = Binding::make(self.resolve(&b.ty), b.word, VarSet::new(), false, FIXED);
+            }
+        }
+        let records = Rc::new(Chunk(records));
+        self.records.push(Record::Kept(records.clone()));
+        let kept = Kept { lets: lets.to_vec(), records };
+        self.kept.insert(node_id(component.members[0].1), Rc::new(kept));
     }
 
     /// Types for words that are defined in terms of each other (or one word,
-    /// recursive or not).  Returns their Bindings.
+    /// recursive or not).
     ///
     /// Each word is polymorphic inside the quotes as well as after them: a
     /// recursive call usually happens with more on the stack than the outer
@@ -884,26 +1530,27 @@ impl Checker {
     /// to have its candidate type under those assumptions.  (The earlier
     /// passes only supply guesses.  The accepting pass is an ordinary check
     /// of the quotes against assumed signatures.)
-    fn solve_component(
-        &mut self,
-        members: &[(&Scope, &Scope)],
-        env: &Rc<Env>,
-        records: &mut Records,
-    ) -> Check<Vec<Rc<Binding>>> {
+    fn component<'a>(&mut self, members: Vec<(&'a Scope, &'a Scope)>) -> Component<'a> {
+        // everything to do with the words is a level down, until their types
+        // have been generalised
+        self.level += 1;
+        self.inferring += 1;
+        // what the words refer to is noted from here on
+        let reach = std::mem::replace(&mut self.reach, FIXED);
         let n = members.len();
         let mut sigs: Vec<Option<Scheme>> = vec![None; n];
         let mut guesses: Vec<Option<Scheme>> = vec![None; n];
         for (i, (_, binder)) in members.iter().enumerate() {
             if let Some(declared_type) = &binder.args[0].ty {
                 let mut names = HashMap::new();
-                let sig = self.annot(Some(declared_type), &mut names, &HashMap::new());
+                let sig = self.annot(Some(declared_type), &mut names);
                 let mut declared: VarSet = names.into_iter().map(|((k, _), v)| (k, v)).collect();
                 let body = match sig {
-                    Type::Forall(vars, body) => {
-                        declared.extend(vars);
-                        *body
+                    Type::Forall(p) => {
+                        declared.extend(p.vars.iter().cloned());
+                        p.body.clone()
                     }
-                    Type::Func(f) => *f,
+                    Type::Func(f) => (*f).clone(),
                     _ => unreachable!("a word's declared type is a function type"),
                 };
                 sigs[i] = Some((declared, body));
@@ -917,228 +1564,124 @@ impl Checker {
                 guesses[i] = Some((vars, body));
             }
         }
+        Component {
+            members,
+            sigs,
+            guesses,
+            entry: (self.trail.len(), self.lowered.len()),
+            passes: 0,
+            recs: Vec::new(),
+            types: Vec::new(),
+            records: 0,
+            inside: self.scopes.mark(),
+            reach,
+            place: self.scopes.trail.len(),
+        }
+    }
 
-        let entry = self.trail.len();
-        for _ in 0..RECURSION_PASSES {
-            // each pass starts again from the substitution as it was on entry
-            self.undo(entry);
-            let mut inner = Records::new();
-            let mut settled = true;
-            let recs: Vec<Rc<Binding>> = (0..n)
-                .map(|i| {
-                    let (vars, body) = sigs[i].as_ref().or(guesses[i].as_ref()).unwrap();
-                    Binding::word(body.clone(), vars.clone())
-                })
-                .collect();
-            let assumed = members
-                .iter()
-                .zip(&recs)
-                .map(|((_, b), rec)| (b.args[0].val.clone(), rec.clone()))
-                .collect();
-            let inside = Env::extend(env, assumed);
-            let mut types = Vec::with_capacity(n);
-            for (quote, _) in members {
-                types.push(self.scope_effect(quote, &inside, &mut inner, None)?);
-            }
-            // (only now is it known which of the words were referred to)
-            for (i, qt) in types.iter().enumerate() {
-                let qt = self.resolve_func(qt);
-                let found: Scheme = (self.generalizable(&qt, env), qt);
-                if let Some(sig) = &sigs[i] {
-                    self.check_poly(&forall(&found), &forall(sig))?;
-                } else if !recs[i].used.get() {
-                    // not recursive after all: nothing was assumed
+    /// Starts a pass over the quotes of a component, with the words assumed
+    /// to have their declared or guessed types.
+    fn pass<'a>(&mut self, mut component: Component<'a>, frames: &mut Vec<Frame<'a>>) -> Step<'a> {
+        // each pass starts again from the substitution as it was on entry
+        self.undo(component.entry);
+        component.records = self.records.len();
+        component.types.clear();
+        component.recs = (0..component.members.len())
+            .map(|i| {
+                let (vars, body) =
+                    component.sigs[i].as_ref().or(component.guesses[i].as_ref()).unwrap();
+                // (assumed: it varies whatever its type is)
+                Binding::make(Type::func(body.clone()), true, vars.clone(), true, FIXED)
+            })
+            .collect();
+        let assumed = component
+            .members
+            .iter()
+            .zip(&component.recs)
+            .map(|((_, b), rec)| (b.args[0].val.clone(), rec.clone()))
+            .collect();
+        // A guess from the pass before may mention variables of that pass,
+        // which is over: they stand for the types of things in scope then.
+        // While the guess is assumed they are free in the type of something
+        // in scope, so they are at this level and not at the one they were
+        // made at, inside the quotes (see "Levels").
+        for rec in &component.recs {
+            let mut free = self.free(&rec.ty);
+            free.retain(|k| !rec.quantified.contains(k));
+            self.lower(&free, self.level);
+        }
+        component.inside = self.scopes.mark();
+        self.scopes.enter(assumed);
+        let quote = component.members[0].0;
+        frames.push(Frame::Component(component));
+        self.enter_scope(quote, None, frames)
+    }
+
+    /// The end of a pass.  Returns the bindings of the words if the pass
+    /// bore out what it assumed, and otherwise leaves better guesses for the
+    /// next one.
+    fn settle(&mut self, component: &mut Component) -> Check<Option<Vec<Rc<Binding>>>> {
+        let Component { sigs, guesses, recs, types, place, .. } = component;
+        let mut settled = true;
+        // (only now is it known which of the words were referred to)
+        for (i, qt) in types.iter().enumerate() {
+            let qt = self.resolve_func(qt);
+            let found: Scheme = (self.generalizable(&qt), qt);
+            if let Some(sig) = &sigs[i] {
+                self.solve(Job::Poly(forall(&found), forall(sig)))?;
+            } else if !recs[i].used.get() {
+                // not recursive after all: nothing was assumed
+                guesses[i] = Some(found);
+            } else {
+                let guess = forall(guesses[i].as_ref().unwrap());
+                if self.solve(Job::Poly(forall(&found), guess)).is_err() {
                     guesses[i] = Some(found);
-                } else {
-                    let guess = forall(guesses[i].as_ref().unwrap());
-                    if self.check_poly(&forall(&found), &guess).is_err() {
-                        guesses[i] = Some(found);
-                        settled = false;
-                    }
+                    settled = false;
                 }
-            }
-            if settled {
-                records.extend(inner);
-                let mut lets = Vec::with_capacity(n);
-                for i in 0..n {
-                    lets.push(match (&sigs[i], &guesses[i]) {
-                        (Some((vars, body)), _) => {
-                            let mut vars = vars.clone();
-                            vars.extend(self.generalizable(body, env));
-                            Binding::word(body.clone(), vars)
-                        }
-                        (None, Some((vars, body))) => Binding::word(body.clone(), vars.clone()),
-                        (None, None) => unreachable!(),
-                    });
-                }
-                return Ok(lets);
             }
         }
-        let stuck: Vec<&str> = members
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| guesses[*i].is_some())
-            .map(|(_, (_, b))| b.args[0].val.split(':').next().unwrap_or(""))
-            .collect();
-        Err(format!(
-            "Cannot infer a type for the recursive word(s) {}; declare one",
-            stuck.join(", ")
-        ))
+        if !settled {
+            return Ok(None);
+        }
+        // what the types were worked out from, if that is outside the words
+        let floor = if self.reach < *place { self.reach } else { FIXED };
+        let mut lets = Vec::with_capacity(sigs.len());
+        for i in 0..sigs.len() {
+            let (vars, body) = match (&sigs[i], &guesses[i]) {
+                (Some((vars, body)), _) => {
+                    let mut vars = vars.clone();
+                    vars.extend(self.generalizable(body));
+                    (vars, body)
+                }
+                (None, Some((vars, body))) => (vars.clone(), body),
+                (None, None) => unreachable!(),
+            };
+            let ty = Type::func(body.clone());
+            let varies = !closed(&ty, &vars);
+            lets.push(Binding::make(ty, true, vars, varies, floor));
+        }
+        Ok(Some(lets))
     }
 
     /// The stack effect of the code `node`.
-    ///
-    /// A scope that is the whole of the code or the last member of its
-    /// sequence, which is what the rest of a program after `\name value;`
-    /// is, is not inferred by recursion (see "deep trees" in ast.rs): it is
-    /// noted in `open`, the loop goes on with its body, and the scopes are
-    /// left in turn once the innermost body is done.
-    fn infer(
-        &mut self,
-        node: Option<&Node>,
-        env: &Rc<Env>,
-        records: &mut Records,
-    ) -> Check<FuncType> {
-        /// A scope whose body is being inferred.
-        struct Open {
-            /// the effect of the members of the sequence that the scope ends
-            before: Option<FuncType>,
-            kind: ScopeKind,
-            argtypes: Vec<Type>,
-        }
-        let mut open: Vec<Open> = Vec::new();
-        let mut env = env.clone();
-        // is `env` a level that this call made, and so may add to?
-        let mut own = false;
-        let mut enter = |env: &mut Rc<Env>, bindings: Vec<(String, Rc<Binding>)>| {
-            if own {
-                env.add(bindings);
-            } else if !bindings.is_empty() {
-                *env = Env::extend(env, bindings);
-                own = true;
-            }
-        };
-        let mut node = node;
-        let mut effect = 'descend: loop {
-            let n = match node {
-                Some(n) => n,
-                None => break self.identity(),
+    fn infer(&mut self, node: Option<&Node>) -> Check<FuncType> {
+        // the constructs that the code being inferred is inside of
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut uses = Uses { program: node, index: None };
+        let mut step = Step::Enter(node);
+        loop {
+            step = match step {
+                Step::Enter(None) => Step::Return(self.identity()),
+                Step::Enter(Some(node)) => self.enter(node, &mut frames)?,
+                Step::Return(effect) => match frames.pop() {
+                    Some(frame) => self.resume(frame, Some(effect), &mut frames, &mut uses)?,
+                    None => return Ok(effect),
+                },
+                Step::Resume => {
+                    let frame = frames.pop().expect("something is waiting to go on");
+                    self.resume(frame, None, &mut frames, &mut uses)?
+                }
             };
-            match n {
-                Node::Sequence(s) if s.kind == SeqKind::Seq => {
-                    let items = flat(n);
-                    let mut acc = self.identity();
-                    let mut i = 0;
-                    while i < items.len() {
-                        let pair =
-                            if i + 1 < items.len() { islet(items[i], items[i + 1]) } else { None };
-                        // the scope to infer next and the binding of its
-                        // first argument
-                        let (scope, bound) = if let Some((quote, binder)) = pair {
-                            i += 1;
-                            (binder, self.let_binding(quote, binder, &env, records)?)
-                        } else {
-                            match items[i] {
-                                Node::Scope(s) if s.kind != ScopeKind::Quote => (s, None),
-                                item => {
-                                    let effect = self.infer_one(item, &env, records)?;
-                                    acc = self.then(acc, effect)?;
-                                    i += 1;
-                                    continue;
-                                }
-                            }
-                        };
-                        let (bindings, argtypes) = self.scope_bindings(scope, records, bound);
-                        if i + 1 == items.len() {
-                            open.push(Open { before: Some(acc), kind: scope.kind, argtypes });
-                            enter(&mut env, bindings);
-                            node = scope.body.as_deref();
-                            continue 'descend;
-                        }
-                        let inside = Env::extend(&env, bindings);
-                        let body = self.infer(scope.body.as_deref(), &inside, records)?;
-                        let effect = self.scope_exit(scope.kind, argtypes, body)?;
-                        acc = self.then(acc, effect)?;
-                        i += 1;
-                    }
-                    break acc;
-                }
-                Node::Scope(s) if s.kind != ScopeKind::Quote => {
-                    let (bindings, argtypes) = self.scope_bindings(s, records, None);
-                    open.push(Open { before: None, kind: s.kind, argtypes });
-                    enter(&mut env, bindings);
-                    node = s.body.as_deref();
-                }
-                _ => break self.infer_one(n, &env, records)?,
-            }
-        };
-        while let Some(scope) = open.pop() {
-            effect = self.scope_exit(scope.kind, scope.argtypes, effect)?;
-            if let Some(before) = scope.before {
-                effect = self.then(before, effect)?;
-            }
-        }
-        Ok(effect)
-    }
-
-    /// The stack effect of code that is neither a plain sequence nor a scope
-    /// that runs in place.
-    fn infer_one(&mut self, node: &Node, env: &Rc<Env>, records: &mut Records) -> Check<FuncType> {
-        match node {
-            Node::Literal(l) => match &l.val {
-                Lit::Fmt(text) => self.format_effect(text),
-                _ => Ok(self.produce(l.ty.clone())),
-            },
-            Node::Word(w) => {
-                let b = match env.lookup(&w.val) {
-                    Some(b) => b,
-                    None => return Err(format!("Unbound word: {}", w.val)),
-                };
-                b.used.set(true);
-                let t = self.instantiate(&b.quantified, &b.ty);
-                if !b.word {
-                    return Ok(self.produce(t));
-                }
-                match t {
-                    Type::Func(f) => Ok(*f),
-                    _ => unreachable!("a word has a function type"),
-                }
-            }
-            Node::Sequence(s) if s.kind == SeqKind::Pipe => {
-                let l = self.infer(Some(&s.left), env, records)?;
-                let r = self.infer(Some(&s.right), env, records)?;
-                if self.height(&l.output) != self.height(&r.input) {
-                    return Err("Pipe mismatch".to_string());
-                }
-                self.then(l, r)
-            }
-            Node::Sequence(s) if s.kind == SeqKind::Method => {
-                let l = self.infer(Some(&s.left), env, records)?;
-                if self.height(&l.input) > 0 {
-                    return Err("Receiver expression cannot require arguments".to_string());
-                }
-                if self.height(&l.output) != 1 {
-                    return Err("Receiver expression must produce a single output".to_string());
-                }
-                let r = self.infer(Some(&s.right), env, records)?;
-                if self.height(&r.input) == 0 {
-                    return Err("Method calls must take at least one argument (the receiver)"
-                        .to_string());
-                }
-                self.then(l, r)
-            }
-            Node::Scope(s) if s.kind == ScopeKind::Quote => {
-                let qt = self.scope_effect(s, env, records, None)?;
-                let qvars = self.generalizable(&qt, env);
-                let t = if qvars.is_empty() {
-                    Type::func(qt)
-                } else {
-                    Type::Forall(qvars, Box::new(qt))
-                };
-                Ok(self.produce(t))
-            }
-            // a plain sequence or a scope that runs in place
-            Node::Sequence(_) | Node::Scope(_) => self.infer(Some(node), env, records),
         }
     }
 
@@ -1178,6 +1721,153 @@ impl Checker {
         let sa = namer.show(&self.resolve(a));
         let sb = namer.show(&self.resolve(b));
         (sa, sb)
+    }
+}
+
+fn unify_func(a: &FuncType, b: &FuncType, jobs: &mut Vec<Job>) {
+    // the inputs first: they are the last to go on the list
+    jobs.push(Job::Stacks(a.output.clone(), b.output.clone(), Relation::Unify));
+    jobs.push(Job::Stacks(a.input.clone(), b.input.clone(), Relation::Unify));
+}
+
+fn subsume_func(a: &FuncType, e: &FuncType, jobs: &mut Vec<Job>) {
+    jobs.push(Job::Stacks(a.output.clone(), e.output.clone(), Relation::Subsume));
+    // arguments are contravariant
+    jobs.push(Job::Stacks(e.input.clone(), a.input.clone(), Relation::Subsume));
+}
+
+/// What inference does next.
+enum Step<'a> {
+    /// Start on this code.
+    Enter(Option<&'a Node>),
+    /// The code last started on has this effect: hand it to what was
+    /// waiting for it.
+    Return(FuncType),
+    /// Go on with what was waiting, which was not waiting for an effect.
+    Resume,
+}
+
+/// A construct that inference is inside of.
+enum Frame<'a> {
+    /// A plain sequence: its members in execution order, the next one to
+    /// infer, and the effect of those before it.
+    Seq { items: Vec<&'a Node>, next: usize, acc: FuncType },
+    /// A scope, whose body is being inferred.
+    Scope { kind: ScopeKind, argtypes: Vec<Type>, mark: Mark },
+    /// A quote literal, whose scope is being inferred.
+    Quote,
+    /// `left | right`; `left` is its effect once that is known.
+    Pipe { right: &'a Node, left: Option<FuncType> },
+    /// `left . right`
+    Method { right: &'a Node, left: Option<FuncType> },
+    Group(Group<'a>),
+    Component(Component<'a>),
+}
+
+/// A group of word definitions that is being solved.
+struct Group<'a> {
+    /// the (quote, binder) of each word
+    chain: Vec<(&'a Scope, &'a Scope)>,
+    /// the words in sets that depend on each other, in the order to solve
+    /// them
+    comps: Vec<Vec<usize>>,
+    /// the next set to solve
+    next: usize,
+    /// where the scope stood before the group
+    mark: Mark,
+}
+
+/// A set of words that depend on each other, being solved (see
+/// `Checker::component`).
+struct Component<'a> {
+    members: Vec<(&'a Scope, &'a Scope)>,
+    /// the declared types
+    sigs: Vec<Option<Scheme>>,
+    /// the candidate types of the words without one
+    guesses: Vec<Option<Scheme>>,
+    /// where the substitution and the levels stood before the first pass
+    /// (see `Checker::undo`)
+    entry: (usize, usize),
+    /// the passes that have failed
+    passes: usize,
+    // the pass in progress:
+    /// what the words are assumed to be
+    recs: Vec<Rc<Binding>>,
+    /// the effects of the quotes inferred so far
+    types: Vec<FuncType>,
+    /// how many binders were on record before it
+    records: usize,
+    /// where the scope stood before the assumptions
+    inside: Mark,
+    /// `Checker::reach` as it was before these words
+    reach: usize,
+    /// how many names were in scope before these words
+    place: usize,
+}
+
+/// Where in the program each name is referred to, worked out when it is
+/// first asked for.  The references are numbered in the order of a walk over
+/// the program, so that those inside a scope are a range of numbers.
+struct Uses<'a> {
+    program: Option<&'a Node>,
+    index: Option<UseIndex<'a>>,
+}
+
+#[derive(Default)]
+struct UseIndex<'a> {
+    /// the references to each name, in order
+    at: HashMap<&'a str, Vec<usize>>,
+    /// the references inside each scope (by `node_id`): from, to
+    spans: HashMap<usize, (usize, usize)>,
+}
+
+impl<'a> Uses<'a> {
+    fn index(&mut self) -> &UseIndex<'a> {
+        let program = self.program;
+        self.index.get_or_insert_with(|| {
+            enum Visit<'a> {
+                Node(&'a Node),
+                /// The end of the scope that began at this reference.
+                End(&'a Scope, usize),
+            }
+            let mut index = UseIndex::default();
+            let mut count = 0;
+            let mut work: Vec<Visit> = program.into_iter().map(Visit::Node).collect();
+            while let Some(visit) = work.pop() {
+                match visit {
+                    Visit::Node(Node::Word(w)) => {
+                        index.at.entry(&w.val).or_default().push(count);
+                        count += 1;
+                    }
+                    Visit::Node(Node::Sequence(s)) => {
+                        work.push(Visit::Node(&s.left));
+                        work.push(Visit::Node(&s.right));
+                    }
+                    Visit::Node(Node::Scope(s)) => {
+                        work.push(Visit::End(s, count));
+                        work.extend(s.body.as_deref().map(Visit::Node));
+                    }
+                    Visit::Node(Node::Literal(_)) => {}
+                    Visit::End(scope, from) => {
+                        index.spans.insert(node_id(scope), (from, count));
+                    }
+                }
+            }
+            index
+        })
+    }
+
+    /// The range of the references inside a scope.
+    fn span(&mut self, scope: &Scope) -> (usize, usize) {
+        self.index().spans.get(&node_id(scope)).copied().unwrap_or((0, 0))
+    }
+
+    /// Is `name` referred to in the range?
+    fn within(&mut self, name: &str, from: usize, to: usize) -> bool {
+        match self.index().at.get(name) {
+            Some(at) => at.get(at.partition_point(|&n| n < from)).map_or(false, |&n| n < to),
+            None => false,
+        }
     }
 }
 
@@ -1267,18 +1957,37 @@ fn components(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
 struct Namer<'a> {
     checker: &'a Checker,
     names: HashMap<Key, String>,
+    /// how many rows, and how many value types, have a name
+    named: [usize; 2],
+}
+
+/// Something still to be written out by `Namer::write`.
+enum Show<'a> {
+    Type(&'a Type),
+    Stack(&'a StackType),
+    Text(&'static str),
+    /// The end of a polymorphic type, whose opening bracket is the piece at
+    /// `open`.
+    Quantifier { open: usize, poly: &'a Poly },
+}
+
+/// A function type after its opening bracket, the last part first.
+fn inside(f: &FuncType) -> [Show<'_>; 4] {
+    [Show::Text(")"), Show::Stack(&f.output), Show::Text(" -> "), Show::Stack(&f.input)]
 }
 
 impl<'a> Namer<'a> {
     fn new(checker: &'a Checker) -> Namer<'a> {
-        Namer { checker, names: HashMap::new() }
+        Namer { checker, names: HashMap::new(), named: [0, 0] }
     }
 
     fn name(&mut self, key: Key, alphabet: &str) -> String {
         if let Some(name) = self.names.get(&key) {
             return name.clone();
         }
-        let n = self.names.keys().filter(|k| k.0 == key.0).count();
+        let count = &mut self.named[if key.0 == Kind::Row { 0 } else { 1 }];
+        let n = *count;
+        *count += 1;
         let name = if n < alphabet.len() {
             alphabet[n..n + 1].to_string()
         } else {
@@ -1288,45 +1997,65 @@ impl<'a> Namer<'a> {
         name
     }
 
-    fn stack(&mut self, s: &StackType) -> String {
-        let mut parts = vec![self.name((Kind::Row, s.row.clone()), "RSTUVW")];
-        for x in s.top.iter().rev() {
-            parts.push(self.show(x));
+    /// Writes out what is in `work`, the last thing first.
+    fn write(&mut self, mut work: Vec<Show>) -> String {
+        let mut pieces: Vec<String> = Vec::new();
+        while let Some(show) = work.pop() {
+            match show {
+                Show::Text(text) => pieces.push(text.to_string()),
+                Show::Stack(s) => {
+                    pieces.push(self.name((Kind::Row, s.row.clone()), "RSTUVW"));
+                    // the top item is written first: it goes on the list last
+                    for x in &s.top {
+                        work.push(Show::Type(x));
+                        work.push(Show::Text(" "));
+                    }
+                }
+                Show::Type(Type::Func(f)) => {
+                    pieces.push("(".to_string());
+                    work.extend(inside(f));
+                }
+                Show::Type(Type::Forall(p)) => {
+                    // the quantifier is written when it is known which of
+                    // the variables got a name
+                    work.push(Show::Quantifier { open: pieces.len(), poly: p });
+                    pieces.push("(".to_string());
+                    work.extend(inside(&p.body));
+                }
+                Show::Type(Type::Var(name)) | Show::Type(Type::Skolem(name)) => {
+                    let name = self.name((Kind::Value, name.clone()), "abcdefgh");
+                    pieces.push(format!("'{}", name));
+                }
+                Show::Type(Type::Atom(val)) => pieces.push(val.to_string()),
+                Show::Quantifier { open, poly } => {
+                    let qs: Vec<String> = self
+                        .checker
+                        .qorder(&poly.vars, &poly.body)
+                        .iter()
+                        .filter_map(|k| {
+                            let name = self.names.get(k)?;
+                            Some(if k.0 == Kind::Value { format!("'{}", name) } else { name.clone() })
+                        })
+                        .collect();
+                    if !qs.is_empty() {
+                        pieces[open] = format!("(forall {} . ", qs.join(" "));
+                    }
+                }
+            }
         }
-        parts.join(" ")
+        pieces.concat()
+    }
+
+    fn stack(&mut self, s: &StackType) -> String {
+        self.write(vec![Show::Stack(s)])
     }
 
     fn func(&mut self, f: &FuncType) -> String {
-        let input = self.stack(&f.input);
-        let output = self.stack(&f.output);
-        format!("({} -> {})", input, output)
+        format!("({}", self.write(Vec::from(inside(f))))
     }
 
     fn show(&mut self, t: &Type) -> String {
-        match t {
-            Type::Func(f) => self.func(f),
-            Type::Forall(vars, f) => {
-                let body = self.func(f);
-                let qs: Vec<String> = self
-                    .checker
-                    .qorder(vars, f)
-                    .iter()
-                    .filter_map(|k| {
-                        let name = self.names.get(k)?;
-                        Some(if k.0 == Kind::Value { format!("'{}", name) } else { name.clone() })
-                    })
-                    .collect();
-                if qs.is_empty() {
-                    body
-                } else {
-                    format!("(forall {} . {}", qs.join(" "), &body[1..])
-                }
-            }
-            Type::Var(name) | Type::Skolem(name) => {
-                format!("'{}", self.name((Kind::Value, name.clone()), "abcdefgh"))
-            }
-            Type::Atom(val) => val.to_string(),
-        }
+        self.write(vec![Show::Type(t)])
     }
 }
 
@@ -1345,19 +2074,35 @@ pub fn show(t: &FuncType) -> String {
 /// calls a variable iff its type is a function type and pushes it otherwise.
 pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>) -> Result<FuncType, Error> {
     let mut checker = Checker::new();
-    let mut records = Records::new();
-    let effect = checker.infer(node.as_ref(), env, &mut records).map_err(Error::Type)?;
+    checker.builtins = Some(env.clone());
+    let effect = checker.infer(node.as_ref()).map_err(Error::Type)?;
     let effect = checker.resolve_func(&effect);
     let mut types: HashMap<String, Option<Type>> = HashMap::new();
-    for (name, b) in records {
-        let rt = checker.resolve(&b.ty);
-        let ty = if b.word || !matches!(rt, Type::Func(_) | Type::Forall(..) | Type::Var(_)) {
-            Some(rt)
-        } else {
-            None
+    let records = std::mem::take(&mut checker.records);
+    // the lists of records still to go through, the innermost last
+    let mut lists: Vec<&[Record]> = vec![&records];
+    while let Some(list) = lists.pop() {
+        let (first, rest) = match list.split_first() {
+            Some(split) => split,
+            None => continue,
         };
-        types.insert(name, ty);
+        lists.push(rest);
+        match first {
+            Record::Kept(chunk) => lists.push(&chunk.0),
+            Record::Binder(name, b) => {
+                let rt = checker.resolve(&b.ty);
+                let ty = if b.word || !matches!(rt, Type::Func(_) | Type::Forall(..) | Type::Var(_))
+                {
+                    Some(rt)
+                } else {
+                    None
+                };
+                types.insert(name.clone(), ty);
+            }
+        }
     }
+    // (freed without recursion: see `Chunk`)
+    drop(Chunk(records));
     if let Some(node) = node {
         set_types(node, &types);
     }

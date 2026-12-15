@@ -63,6 +63,9 @@ impl Names {
             let index = self.trail.pop().expect("the trail is longer than the mark");
             if let Some(names) = self.bound.get_mut(&index) {
                 names.pop();
+                if names.is_empty() {
+                    self.bound.remove(&index);
+                }
             }
         }
     }
@@ -104,7 +107,7 @@ impl Names {
     /// covers the quotes of the group and all the code after it.  Where
     /// several words of the group have the same name, that name means the
     /// last of them, except in the quote of an earlier one, where it means
-    /// that quote's own word (see `vary_quote`).
+    /// that quote's own word (see `resume`).
     fn enter_group(&mut self, quote: &Scope, binder: &Scope) {
         let group = letchain(quote, binder);
         for (_, b) in &group {
@@ -128,128 +131,165 @@ fn chain(items: Vec<Node>) -> Node {
     acc
 }
 
-/// Renames a scope.
-fn vary_scope(node: &Scope, names: &mut Names) -> Result<Node> {
-    let mark = names.trail.len();
-    let args = names.name_args(node)?;
-    names.bind_args(node, &args);
-    let body = vary(node.body.as_deref(), names)?;
-    names.leave(mark);
-    Ok(Node::scope(node.kind, args, body))
+/// What renaming does next.
+enum Step<'a> {
+    /// Start on this code.
+    Enter(Option<&'a Node>),
+    /// The code last started on has been renamed: hand it to what was
+    /// waiting for it.
+    Return(Option<Node>),
+    /// Go on with what was waiting.
+    Resume,
 }
 
-/// Renames the quote that defines a word.  Inside it the word's name means
-/// that word, whatever else in its group has the same name.
-fn vary_quote(quote: &Scope, binder: &Scope, names: &mut Names) -> Result<Node> {
-    let mark = names.trail.len();
-    let own = names.prenamed[&node_id(binder)].clone();
-    names.bind(&binder.args[0].val, own);
-    let renamed = vary_scope(quote, names)?;
-    names.leave(mark);
-    Ok(renamed)
+/// A construct that the code being renamed is inside of.
+enum Frame<'a> {
+    /// A plain sequence: its members in execution order, the next one to
+    /// rename, and the renamed ones before it.  `binder` is the scope that
+    /// binds the quote being renamed, if that is what is going on: the
+    /// scope, the new names of its arguments, and where the names stood
+    /// before the pair.
+    Seq {
+        items: Vec<&'a Node>,
+        next: usize,
+        out: Vec<Node>,
+        binder: Option<(&'a Scope, Vec<Word>, usize)>,
+    },
+    /// A scope, whose body is being renamed.  When it is done the names go
+    /// back to where they stood at `before`: code after a scope does not see
+    /// what it bound.
+    Scope { kind: ScopeKind, args: Vec<Word>, before: usize },
+    /// A pipe or a method call; `left` is the left-hand side once it has
+    /// been renamed.
+    Pair { kind: SeqKind, right: &'a Node, left: Option<Node> },
 }
 
-/// A scope whose body is being renamed.
-struct Open {
-    /// the members of the sequence that the scope ends, already renamed;
-    /// `None` if it is not in a sequence
-    before: Option<Vec<Node>>,
-    kind: ScopeKind,
-    args: Vec<Word>,
+/// Starts on a scope: names its arguments, brings them into scope and goes
+/// on to its body.
+fn enter_scope<'a>(
+    scope: &'a Scope,
+    before: usize,
+    names: &mut Names,
+    frames: &mut Vec<Frame<'a>>,
+) -> Result<Step<'a>> {
+    let args = names.name_args(scope)?;
+    names.bind_args(scope, &args);
+    frames.push(Frame::Scope { kind: scope.kind, args, before });
+    Ok(Step::Enter(scope.body.as_deref()))
+}
+
+fn rename(word: &Word, names: &Names) -> Node {
+    Node::Word(match names.get(&word.val) {
+        Some(name) => Word { val: name.clone(), ty: word.ty.clone() },
+        None => word.clone(),
+    })
+}
+
+fn enter<'a>(node: &'a Node, names: &mut Names, frames: &mut Vec<Frame<'a>>) -> Result<Step<'a>> {
+    Ok(match node {
+        Node::Word(w) => Step::Return(Some(rename(w, names))),
+        Node::Literal(_) => Step::Return(Some(node.clone())),
+        Node::Sequence(s) if s.kind == SeqKind::Seq => {
+            frames.push(Frame::Seq { items: flat(node), next: 0, out: Vec::new(), binder: None });
+            Step::Resume
+        }
+        Node::Sequence(s) => {
+            frames.push(Frame::Pair { kind: s.kind, right: &s.right, left: None });
+            Step::Enter(Some(&s.left))
+        }
+        Node::Scope(s) => enter_scope(s, names.trail.len(), names, frames)?,
+    })
+}
+
+/// Goes on with `frame`, which was waiting for `value` if it was waiting
+/// for anything.
+fn resume<'a>(
+    frame: Frame<'a>,
+    value: Option<Node>,
+    names: &mut Names,
+    frames: &mut Vec<Frame<'a>>,
+) -> Result<Step<'a>> {
+    match frame {
+        Frame::Seq { items, mut next, mut out, binder } => {
+            out.extend(value);
+            if let Some((scope, args, before)) = binder {
+                // the quote is done; now the scope that binds it
+                names.bind_args(scope, &args);
+                frames.push(Frame::Seq { items, next, out, binder: None });
+                frames.push(Frame::Scope { kind: scope.kind, args, before });
+                return Ok(Step::Enter(scope.body.as_deref()));
+            }
+            while next < items.len() {
+                let before = names.trail.len();
+                let pair = match items.get(next + 1) {
+                    Some(after) => islet(items[next], after),
+                    None => None,
+                };
+                if let Some((quote, binder)) = pair {
+                    if !names.prenamed.contains_key(&node_id(binder)) {
+                        names.enter_group(quote, binder);
+                    }
+                    let args = names.name_args(binder)?;
+                    // inside the quote the word's name means that word,
+                    // whatever else in its group has the same name
+                    let inside = names.trail.len();
+                    let own = names.prenamed[&node_id(binder)].clone();
+                    names.bind(&binder.args[0].val, own);
+                    let binder = Some((binder, args, before));
+                    frames.push(Frame::Seq { items, next: next + 2, out, binder });
+                    return enter_scope(quote, inside, names, frames);
+                }
+                let item = items[next];
+                next += 1;
+                match item {
+                    Node::Word(w) => out.push(rename(w, names)),
+                    Node::Literal(_) => out.push(item.clone()),
+                    Node::Scope(s) => {
+                        frames.push(Frame::Seq { items, next, out, binder: None });
+                        return enter_scope(s, before, names, frames);
+                    }
+                    Node::Sequence(_) => {
+                        frames.push(Frame::Seq { items, next, out, binder: None });
+                        return enter(item, names, frames);
+                    }
+                }
+            }
+            Ok(Step::Return(Some(chain(out))))
+        }
+        Frame::Scope { kind, args, before } => {
+            names.leave(before);
+            Ok(Step::Return(Some(Node::scope(kind, args, value))))
+        }
+        Frame::Pair { kind, right, left: None } => {
+            frames.push(Frame::Pair { kind, right, left: Some(value.expect("code stays code")) });
+            Ok(Step::Enter(Some(right)))
+        }
+        Frame::Pair { kind, left: Some(left), .. } => {
+            Ok(Step::Return(Some(Node::sequence(kind, left, value.expect("code stays code")))))
+        }
+    }
 }
 
 /// Renames the code `node`.  The names in scope are the same after as
 /// before.
-///
-/// A scope that is the whole of the code or the last member of its sequence
-/// is not renamed by recursion (see "deep trees" in ast.rs): it is noted in
-/// `open`, the loop goes on with its body, and the scopes are put back
-/// together at the end.
 fn vary(node: Option<&Node>, names: &mut Names) -> Result<Option<Node>> {
-    let mark = names.trail.len();
-    let mut open: Vec<Open> = Vec::new();
-    let mut node = node;
-    let mut result = 'descend: loop {
-        let n = match node {
-            Some(n) => n,
-            None => break None,
+    // the constructs that the code being renamed is inside of
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut step = Step::Enter(node);
+    loop {
+        step = match step {
+            Step::Enter(None) => Step::Return(None),
+            Step::Enter(Some(node)) => enter(node, names, &mut frames)?,
+            Step::Return(value) => match frames.pop() {
+                Some(frame) => resume(frame, value, names, &mut frames)?,
+                None => return Ok(value),
+            },
+            Step::Resume => {
+                let frame = frames.pop().expect("something is waiting to go on");
+                resume(frame, None, names, &mut frames)?
+            }
         };
-        match n {
-            Node::Word(w) => {
-                break Some(match names.get(&w.val) {
-                    Some(name) => Node::Word(Word { val: name.clone(), ty: w.ty.clone() }),
-                    None => n.clone(),
-                })
-            }
-            Node::Literal(_) => break Some(n.clone()),
-            Node::Sequence(s) if s.kind == SeqKind::Seq => {
-                let items = flat(n);
-                let mut out = Vec::with_capacity(items.len());
-                let mut i = 0;
-                while i < items.len() {
-                    let pair =
-                        if i + 1 < items.len() { islet(items[i], items[i + 1]) } else { None };
-                    // where the names stood before the scope to rename next,
-                    // that scope, and the new names of its arguments
-                    let before = names.trail.len();
-                    let (scope, args) = if let Some((quote, binder)) = pair {
-                        if !names.prenamed.contains_key(&node_id(binder)) {
-                            names.enter_group(quote, binder);
-                        }
-                        let args = names.name_args(binder)?;
-                        out.push(vary_quote(quote, binder, names)?);
-                        i += 1;
-                        (binder, args)
-                    } else if let Node::Scope(s) = items[i] {
-                        (s, names.name_args(s)?)
-                    } else {
-                        out.extend(vary(Some(items[i]), names)?);
-                        i += 1;
-                        continue;
-                    };
-                    names.bind_args(scope, &args);
-                    if i + 1 == items.len() {
-                        open.push(Open { before: Some(out), kind: scope.kind, args });
-                        node = scope.body.as_deref();
-                        continue 'descend;
-                    }
-                    let body = vary(scope.body.as_deref(), names)?;
-                    out.push(Node::scope(scope.kind, args, body));
-                    // code after a scope does not see what it bound
-                    names.leave(before);
-                    i += 1;
-                }
-                break Some(chain(out));
-            }
-            Node::Sequence(s) => {
-                let left = vary(Some(&s.left), names)?;
-                let right = vary(Some(&s.right), names)?;
-                break Some(Node::sequence(
-                    s.kind,
-                    left.expect("code stays code"),
-                    right.expect("code stays code"),
-                ));
-            }
-            Node::Scope(s) => {
-                let args = names.name_args(s)?;
-                names.bind_args(s, &args);
-                open.push(Open { before: None, kind: s.kind, args });
-                node = s.body.as_deref();
-            }
-        }
-    };
-    while let Some(scope) = open.pop() {
-        let node = Node::scope(scope.kind, scope.args, result);
-        result = Some(match scope.before {
-            Some(mut items) => {
-                items.push(node);
-                chain(items)
-            }
-            None => node,
-        });
     }
-    names.leave(mark);
-    Ok(result)
 }
 
 pub fn alphavary(node: &Node) -> Result<Node> {

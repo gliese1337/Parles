@@ -1,7 +1,6 @@
 //! The syntax tree, and the flattened form the code generator works from.
 
 use crate::types::Type;
-use std::collections::BTreeSet;
 
 /// A word: a reference to something by name or, in the argument list of a
 /// scope, a binder.
@@ -112,10 +111,11 @@ pub fn flat(node: &Node) -> Vec<&Node> {
 // ---------------------------------------------------------------- deep trees
 //
 // A program of n statements is a tree n levels deep: each `;` nests what
-// follows it, and each `\name` nests the rest of its scope in a block.  The
-// compiler therefore never recurses along the tail of a sequence or into the
-// scope that ends one, and the same goes for freeing a tree, which the
-// compiler-generated drop code would do by recursion.
+// follows it, and each `\name` nests the rest of its scope in a block.
+// Brackets nest as deep as they are written.  The compiler therefore never
+// recurses along a tree, in either direction: each pass keeps the nodes it
+// is inside of in a list of its own.  The same goes for freeing a tree,
+// which the compiler-generated drop code would do by recursion.
 
 /// Does freeing this node take more than a fixed amount of recursion?
 fn deep(node: &Node) -> bool {
@@ -263,13 +263,45 @@ pub enum Flat {
     Func(Func),
 }
 
+/// What a function does with one of its variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Usage {
+    /// Nothing refers to it.
+    Unused,
+    /// Only the function's own code refers to it.
+    Local,
+    /// A function nested in this one refers to it.
+    Captured,
+}
+
 /// A function: a quote, or the whole program.  Scopes that are not quotes
 /// have been dissolved into the function that contains them.
 #[derive(Clone, Debug)]
 pub struct Func {
     /// Every variable bound in the function, outside its nested functions.
     pub vars: Vec<Word>,
-    /// Every name referred to in the function, nested functions included.
-    pub used: BTreeSet<String>,
+    /// What becomes of each of them.
+    pub usage: Vec<Usage>,
+    /// The innermost of the functions around this one that it, or a
+    /// function nested in it, uses a variable of: 0 is the whole program,
+    /// 1 a quote directly in it, and so on.
+    pub access: Option<usize>,
     pub body: Vec<Flat>,
+}
+
+/// Functions nest as deep as the quotes of the source, so they are freed
+/// from a work list and not by recursion.  (Because of this the fields of a
+/// `Func` cannot be moved out of it.)
+impl Drop for Func {
+    fn drop(&mut self) {
+        if !self.body.iter().any(|flat| matches!(flat, Flat::Func(_))) {
+            return;
+        }
+        let mut work = std::mem::take(&mut self.body);
+        while let Some(flat) = work.pop() {
+            if let Flat::Func(mut func) = flat {
+                work.append(&mut func.body);
+            }
+        }
+    }
 }

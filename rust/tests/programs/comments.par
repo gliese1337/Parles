@@ -6,4 +6,6 @@
 }
 print "%d" double #; 100 21;
 #; #; these two
-+ 1 #; (but not the two after this) 2 3
++ 1 #; (but not the two after this) 2 3;
+#; "An operator can be commented out too.  Without its semicolon this line is one statement, which runs right to left."
+print "second" #; ; print "first"

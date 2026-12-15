@@ -72,7 +72,8 @@ them.
   each directive (the first directive's first) and pushes the result. A
   literal without directives is still `s = mov "<text>`.
 * `#;` comments. They are removed from the token list before parsing, so
-  they cost the later passes nothing.
+  they cost the later passes nothing. What is removed is the node after the
+  `#;`, or the operator after it, alone.
 * `#t`, `#f`, `and`, `or`. The first two are `s = mov #1` and `s = mov #0`;
   the others are the new instructions `and` and `or`.
 * Programs of any length. A program of n statements is a tree n levels deep,
@@ -81,13 +82,86 @@ them.
   types in scope are found in one step instead of by searching a chain of n
   scopes, and the type checker undoes its trial substitutions instead of
   copying the whole substitution. Measured with a 1 MiB stack (the Windows
-  default): 100,000 definitions compile in 5 to 12 s, where the version
-  before overflowed the stack at 1,000 and, given an 8 MiB stack, took 17 s
-  for 3,000.
+  default): 100,000 definitions compile in 2 to 7 s, where the first version
+  overflowed the stack at 1,000 and, given an 8 MiB stack, took 17 s for
+  3,000. A program that mixes definitions with bindings of values no longer
+  takes time quadratic in its length either (3,000 statements: 2.1 s
+  before, 0.1 s now), because of the levels described below.
 
-  Recursion still follows the nesting of brackets, which is as deep as the
-  programmer wrote it: 400 quotes nested inside each other compile with a
-  1 MiB stack, 500 do not.
+* Brackets nested to any depth. Nothing recurses along the nesting of the
+  source, in code or in a type declaration: not the parser, not a pass over
+  the tree, not a traversal of a type, not the freeing of any of them, and
+  not the virtual machine. Each keeps what it is inside of in a list on the
+  heap (the parser the lines waiting for a bracket to close, the type
+  checker the constructs being inferred and the pairs of types still to be
+  matched, the code generator the functions being generated, and so on), so
+  the depth of a program is bounded by memory and not by the stack. The same
+  goes for chains of pipes and method calls, which nest to the left.
+
+  Time is linear in the depth as well. The changes that made it so:
+
+  * Function types are shared, so copying one takes the same time whatever
+    is nested in it, and a polymorphic type remembers which variables are
+    written in it and not quantified. A traversal that is after variables
+    passes over a closed polymorphic type, which is what the type of a quote
+    usually is, in one step.
+  * Which variables of a quote's or a word's type can be generalised is
+    decided by levels, as in ML compilers, in place of collecting the free
+    variables of everything in scope (see "Levels" in `typechecker.rs`; a
+    debug build checks the levels against that definition wherever at most
+    64 variables of unsettled type are in scope).
+  * Names in scope are in one table in the type checker and in the code
+    generator, as they already were in `alphavary`.
+  * The code generator is told what each function does with each of its
+    variables and which enclosing function it reaches into
+    (`Func::usage`, `Func::access`); it used to be handed the set of every
+    name used in the function and in the functions inside it.
+  * The machine reaches the global environment, where the quotations are,
+    directly; it used to walk the whole chain of environments to it for
+    every closure it made.
+
+  Measured with a 1 MiB stack (the Windows default), compiling programs
+  nested 100,000 and 1,000,000 deep; the last column is the deepest that
+  compiled before, and what stopped the next size tried:
+
+  | nested                                        | 100,000 | 1,000,000       | before                     |
+  |-----------------------------------------------|---------|-----------------|----------------------------|
+  | quotes, `[[[1]]]`                             | 0.3 s   | 1.9 s, 1.5 GB   | 300 (time; stack at 800)   |
+  | quotes with arguments, `[x -> x [x -> x 1]]`  | 1.1 s   | 17 s, 2.8 GB    | 500 (stack)                |
+  | quotes that are called, `call [call [7]]`     | 0.7 s   | 9.4 s, 1.7 GB   | 500 (stack)                |
+  | blocks or parens, `{{{1}}}`                   | 0.04 s  | 0.3 s, 0.2 GB   | 1,500 (stack)              |
+  | a block that runs first, `+ 1 {+ 1 {0}}`      | 0.4 s   | 5.8 s, 1.2 GB   | 700 (stack)                |
+  | a block that runs last, `{{{1} 1} 1}`         | 0.5 s   | 4.6 s, 1.2 GB   | 50,000 (time)              |
+  | closures, each using the last one's variable  | 3.5 s   | 91 s, 3.3 GB    | 500 (stack)                |
+  | words defined inside words, `\f [\g [\h [7]]]` | 1.9 s   | 20 s, 2.7 GB    | 300 (stack)                |
+  | bindings in a value, `\a \b \c 1`             | 0.4 s   | 6.7 s, 0.8 GB   | 100,000 (time)             |
+  | pipes, `1 \| + 1 \| + 1`                       | 0.5 s   | 9.9 s, 1.2 GB   | 500 (stack)                |
+  | a function type in a declaration              | 0.07 s  | 0.6 s, 0.8 GB   | 100,000 (stack)            |
+
+  The compiled programs run on the same stack (those that are called,
+  the closures, the definitions and the pipes were run at 100,000 deep).
+  Memory is what bounds the depth now: up to four kilobytes for each level.
+
+  Two things still grow faster than the nesting:
+
+  * A recursive word defined inside a recursive word, where the inner one
+    uses a variable of the outer one. The type of a recursive word is found
+    by inferring its quote twice, and each time the words defined inside it
+    are inferred again, unless their types cannot depend on what is around
+    them: a set of words whose quotes refer to nothing outside themselves
+    that varies (a variable whose type is not settled, a word whose type is
+    only assumed so far, or a word whose type was worked out from such
+    things) has the same types every time, and they are kept and used again
+    (see "Types that do not depend on their surroundings" in
+    `typechecker.rs`). Recursive words nested 100,000 deep that use only
+    their own arguments, each other and words from outside the nest compile
+    in 14 to 24 s, where 16 levels took 3 to 14 s and 20 levels 80 s. Where
+    every level uses the argument of the level around it, the time still
+    doubles with each level (16 levels: 10 s), as it did.
+  * A program that leaves n values on the stack, or takes n, has a type
+    with n items, and each step of inference copies the items of the stacks
+    it matches: `1 1 1 ...` takes time quadratic in its length. This too is
+    as it was, and has to do with the height of the stack, not with nesting.
 
 ## Compatibility with the Python implementation
 

@@ -1,11 +1,17 @@
-//! Programs of many statements.
+//! Programs of many statements, and deeply nested brackets.
 //!
 //! Each `;` and each `\\name` nests the code after it, so a program of n
-//! statements is a tree n levels deep.  The compiler must not recurse once
-//! per level, when it builds the tree, in any pass over it, or when it frees
-//! it.  Everything here runs on a thread with a small stack, where recursion
-//! of that kind overflows long before the sizes used.
+//! statements is a tree n levels deep, and brackets nest as deep as they are
+//! written, in code and in type declarations.  Nothing in the compiler may
+//! recurse once per level: not the parser, not a pass over the tree or over
+//! a type, and not the freeing of either.  The same goes for the virtual
+//! machine and its chains of environments.
+//!
+//! Everything here runs on a thread with a small stack, where recursion of
+//! that kind overflows long before the sizes used.
 
+use parles::ast::{Lit, Node};
+use parles::parser::parse;
 use parles::vm::{format_stack, run};
 use parles::{compile, Error};
 
@@ -97,4 +103,231 @@ fn errors_at_the_end() {
     assert_eq!(kind(format!("{};\n1 )", defs)), "syntax");
     assert_eq!(kind(format!("{{ {};\n1 ]", defs)), "syntax");
     assert_eq!(kind(format!("{};\n{{x x -> 1}}", defs)), "syntax");
+}
+
+// ---------------------------------------------------------------- brackets
+
+const DEPTH: usize = 100_000;
+
+/// `open` written DEPTH times, then `inside`, then `close` DEPTH times.
+fn nested(open: &str, inside: &str, close: &str) -> String {
+    open.repeat(DEPTH) + inside + &close.repeat(DEPTH)
+}
+
+/// Parses on a small stack, and frees the tree there; returns the error.
+fn parse_error(src: String) -> Option<String> {
+    on_small_stack(move || parse(&src).err().map(|e| e.to_string()))
+}
+
+#[test]
+fn nested_brackets_parse() {
+    let shapes = [
+        ("[", "]"),
+        ("(", ")"),
+        ("{", "}"),
+        ("[{(", ")}]"),
+        // with an argument list
+        ("[x -> x ", "]"),
+        ("{x y -> ", "}"),
+        // the bracket runs first in its line, or last
+        ("1 {", "}"),
+        ("{", "} 1"),
+        // inside the value of a binding, after a pipe, after a statement
+        ("\\v [", "]"),
+        ("1 | (", ")"),
+        ("1; [", "]"),
+        ("\\v 1; {", "}"),
+    ];
+    for (open, close) in shapes {
+        assert_eq!(parse_error(nested(open, "1", close)), None, "{} ... {}", open, close);
+    }
+}
+
+#[test]
+fn nesting_is_kept() {
+    let depth = on_small_stack(|| {
+        let tree = parse(&nested("[", "7", "]")).unwrap().unwrap();
+        let mut node = &tree;
+        let mut depth = 0;
+        while let Node::Scope(scope) = node {
+            depth += 1;
+            node = scope.body.as_deref().unwrap();
+        }
+        assert!(matches!(node, Node::Literal(l) if l.val == Lit::Num(7)));
+        depth
+    });
+    assert_eq!(depth, DEPTH);
+}
+
+/// The value of a binding is a line inside the line that binds it, and so is
+/// the right-hand side of a pipe.
+#[test]
+fn nested_lines_parse() {
+    assert_eq!(parse_error("\\v ".repeat(DEPTH) + "1"), None);
+    assert_eq!(parse_error("1 | ".repeat(DEPTH) + "1"), None);
+    assert_eq!(parse_error("\\v 1 | ".repeat(DEPTH) + "1"), None);
+}
+
+#[test]
+fn nested_types_parse() {
+    let ty = nested("(A ", "num", " -> A num)");
+    assert_eq!(parse_error(format!("x : {}", ty)), None);
+    assert_eq!(parse_error(format!("\\f : {} [];", ty)), None);
+    assert_eq!(parse_error(format!("[f : {} -> f]", ty)), None);
+    // a declaration that the parser reads and throws away
+    assert_eq!(parse_error(format!("[] : {}", ty)), None);
+    let forall = nested("(forall A . A ", "num", " -> A num)");
+    assert_eq!(parse_error(format!("x : {}", forall)), None);
+}
+
+/// An error found at the bottom of the nesting, or after it: everything read
+/// so far is freed on the way out.
+#[test]
+fn errors_in_nested_brackets() {
+    let message = |src: String| parse_error(src).unwrap();
+    assert_eq!(message("[".repeat(DEPTH)), "Syntax error: Expected ']', saw 'EOF'");
+    assert_eq!(message(nested("[", ")", "]")), "Syntax error: Expected ']', saw ')'");
+    assert_eq!(message(nested("{", "1", "}") + " ]"), "Syntax error: Unmatched ']'");
+    assert_eq!(message(nested("[", ".", "]")), "Syntax error: Missing method receiver");
+    assert_eq!(message(nested("[1 ", "\"abc", "]")), "Syntax error: Unclosed String");
+    let ty = nested("(A ", "num", " -> A num)");
+    assert_eq!(
+        message(format!("x : {}", &ty[..ty.len() - 1])),
+        "Syntax error: Invalid type declaration: expected ')'"
+    );
+    assert_eq!(message(format!("x : {} )", ty)), "Syntax error: Unmatched ')'");
+    assert_eq!(
+        message(format!("x : {}", nested("(A ", "", ")"))),
+        "Syntax error: Invalid type declaration: expected '->'"
+    );
+}
+
+#[test]
+fn a_deep_comment() {
+    assert_eq!(exec(format!("#; {} 7", nested("[x -> (", "y", ")]"))), "[7]");
+}
+
+// ---------------------------------------------------------------- every pass
+
+/// How deep the programs that are compiled and run nest.
+const LEVELS: usize = 20_000;
+
+/// `open` written LEVELS times, then `inside`, then `close` LEVELS times.
+fn levels(open: &str, inside: &str, close: &str) -> String {
+    open.repeat(LEVELS) + inside + &close.repeat(LEVELS)
+}
+
+/// The message of the error that compiling on a small stack gives.
+fn compile_error(src: String) -> String {
+    on_small_stack(move || compile(&src).err().expect("an error").to_string())
+}
+
+#[test]
+fn nested_scopes_run() {
+    assert_eq!(exec(levels("{", "7", "}")), "[7]");
+    assert_eq!(exec(levels("(", "7", ")")), "[7]");
+    assert_eq!(exec(levels("[{(", "7", ")}]")), "[<closure>]");
+    // scopes with arguments
+    assert_eq!(exec(levels("{x -> ", "7", "} 7")), "[7]");
+    assert_eq!(exec(levels("{x -> + x ", "0", "} 1")), format!("[{}]", LEVELS));
+    // a scope that runs first in its line, and one that runs last
+    assert_eq!(exec(levels("+ 1 {", "0", "}")), format!("[{}]", LEVELS));
+    assert_eq!(exec(levels("{", "0", "} | + 1")), format!("[{}]", LEVELS));
+}
+
+#[test]
+fn nested_quotes_run() {
+    assert_eq!(exec(levels("call [", "7", "]")), "[7]");
+    assert_eq!(exec(levels("call [x -> ", "7", "] 7")), "[7]");
+    assert_eq!(exec(levels("if #t [", "7", "] [8]")), "[7]");
+    assert_eq!(exec(levels("if #f [8] [", "7", "]")), "[7]");
+    // a quote that is only made: its type is as deep as it is
+    assert_eq!(exec(levels("[", "7", "]")), "[<closure>]");
+    assert_eq!(exec(levels("[x -> ", "x", "]")), "[<closure>]");
+}
+
+/// Closures inside closures: every level has a variable that the next level
+/// uses, so the machine's environments form a chain as long as the nesting.
+#[test]
+fn nested_closures_run() {
+    let uses_the_one_before = (1..LEVELS).map(|i| format!("call [a{} -> + a{} ", i, i - 1));
+    let src = format!(
+        "call [a0 -> {}a{}{}",
+        uses_the_one_before.collect::<String>(),
+        LEVELS - 1,
+        "] 1".repeat(LEVELS)
+    );
+    assert_eq!(exec(src), format!("[{}]", LEVELS));
+    // one variable used through every level, and every variable used at the
+    // bottom
+    assert_eq!(exec(format!("call [x -> {}] 5", levels("call [", "x", "]"))), "[5]");
+    let n = 2_000;
+    let all: String = (0..n).map(|i| format!("call [a{} -> ", i)).collect();
+    let sum: String = (0..n).map(|i| format!("+ a{} ", i)).collect();
+    assert_eq!(exec(format!("{}{}0{}", all, sum, "] 1".repeat(n))), format!("[{}]", n));
+}
+
+#[test]
+fn nested_definitions_run() {
+    // a word defined in a word defined in a word
+    let defs: String = (0..LEVELS).map(|i| format!("\\f{} [", i)).collect();
+    let uses: String = (0..LEVELS).rev().map(|i| format!("]; f{}", i)).collect();
+    assert_eq!(exec(format!("{}7{}", defs, uses)), "[7]");
+    // with a second word beside each, so that every level is a group
+    let defs: String = (0..LEVELS).map(|i| format!("\\g{} [1]; \\f{} [", i, i)).collect();
+    let uses: String = (0..LEVELS).rev().map(|i| format!("]; + f{} g{}", i, i)).collect();
+    assert_eq!(exec(format!("{}7{}", defs, uses)), format!("[{}]", LEVELS + 7));
+    // recursive words inside recursive words: each quote is inferred twice,
+    // and the time would double with each level if the words inside were
+    // inferred again each time
+    let n = LEVELS / 10;
+    let defs: String = (0..n).map(|i| format!("\\f{} [x{} -> ", i, i)).collect();
+    let bodies: String = (0..n)
+        .rev()
+        .map(|i| {
+            let then = if i + 1 < n { format!("f{} 1", i + 1) } else { "0".to_string() };
+            format!("if = x{} 0 [{}] [f{} - x{} 1]]; ", i, then, i, i)
+        })
+        .collect();
+    assert_eq!(exec(format!("{}{}f0 3", defs, bodies)), "[0]");
+    // a binding in the value of a binding (each takes what the one inside
+    // it leaves, which after the innermost is nothing: it only compiles)
+    let binds: String = (0..LEVELS).map(|i| format!("\\v{} ", i)).collect();
+    assert!(on_small_stack(move || compile(&format!("{}7", binds)).is_ok()));
+}
+
+/// Pipes and method calls nest to the left, one level for each.
+#[test]
+fn long_chains_run() {
+    assert_eq!(exec(format!("1{}", " | + 1".repeat(LEVELS))), format!("[{}]", LEVELS + 1));
+    assert_eq!(exec(format!("#t{}", " .not".repeat(LEVELS))), "[1]");
+}
+
+#[test]
+fn nested_types_check() {
+    // f takes a function that takes a function that takes ...
+    let ty = levels("(A ", "(A -> A)", " -> A)");
+    assert_eq!(exec(format!("\\f : {} [drop]; 7", ty)), "[7]");
+    assert_eq!(exec(format!("\\f [g : {} -> 7]; f [drop]", ty)), "[7]");
+    let poly = levels("(forall A . A ", "(A -> A)", " -> A)");
+    assert_eq!(exec(format!("\\f : {} [drop]; 7", poly)), "[7]");
+    // a declaration that the word does not have
+    let message = compile_error(format!("\\f : {} [dup]; 7", ty));
+    assert!(message.starts_with("Type error: (forall R 'a . R 'a -> R 'a 'a) is not as"), "{}", &message[..80]);
+}
+
+/// Errors found at the bottom of the nesting, by each pass that finds
+/// errors, and messages that show a type as deep as the nesting.
+#[test]
+fn errors_at_the_bottom() {
+    assert_eq!(compile_error(levels("call [", "nowhere", "]")), "Type error: Unbound word: nowhere");
+    assert_eq!(compile_error(levels("{", "+ 1 \"x\"", "}")), "Type error: Cannot unify str with num");
+    assert_eq!(
+        compile_error(levels("[", "{x x -> 1}", "]")),
+        "Syntax error: Variable bound twice in one scope: x"
+    );
+    let message = compile_error(format!("+ 1 {}", levels("[", "7", "]")));
+    assert!(message.starts_with("Type error: Cannot unify (forall R . R -> R (forall S . S -> S "));
+    assert!(message.ends_with(" with num"));
+    assert!(message.len() > 10 * LEVELS);
 }

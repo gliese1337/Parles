@@ -1,1 +1,4 @@
 target/
+# the root .gitignore ignores every bin/ directory, which would leave the
+# sources of the two binaries out of the repository
+!src/bin/
