@@ -10,19 +10,34 @@
 //! each other.  Where two words of a group have the same name, a quote sees
 //! its own word under that name, and otherwise the last one.
 //!
+//! The words that type declarations define, constructors and fields, are
+//! not variables and keep their names; a variable of the same name hides
+//! one.  The constructors named in `#struct` and by the arms of a `#match`
+//! are looked for among the declarations only.
+//!
+//! `#struct ctor {field : value ...}` is taken apart here.  The parser
+//! leaves the values on the stack, the first written on top, followed by a
+//! `Build`; that becomes a block which binds the values and calls the
+//! constructor with them in the order of its declaration.
+//!
 //! The names in scope are kept in one table that is changed on entering a
 //! scope and restored on leaving it, so that looking a name up takes the same
 //! time however many scopes are open.
 
-use crate::ast::{flat, islet, letchain, node_id, Node, Scope, ScopeKind, SeqKind, Word};
+use crate::ast::{
+    flat, islet, letchain, node_id, Arm, Build, Match, Node, Scope, ScopeKind, SeqKind, Word,
+};
+use crate::data::Data;
+use crate::types::Type;
 use crate::Error;
 use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, Error>;
 
 /// What is shared by every scope of the program.
-#[derive(Default)]
-struct Names {
+struct Names<'d> {
+    /// the declared types
+    data: &'d Data,
     counts: HashMap<String, usize>,
     /// names chosen in advance for the words of a group of definitions, by
     /// the identity of the binder
@@ -35,7 +50,63 @@ struct Names {
     trail: Vec<String>,
 }
 
-impl Names {
+impl<'d> Names<'d> {
+    fn new(data: &'d Data) -> Names<'d> {
+        Names {
+            data,
+            counts: HashMap::new(),
+            prenamed: HashMap::new(),
+            bound: HashMap::new(),
+            trail: Vec::new(),
+        }
+    }
+
+    /// The code that makes a value of a constructor from the values of its
+    /// fields, which are on the stack in the order they were written in, the
+    /// first on top.
+    fn build(&mut self, build: &Build) -> Result<Node> {
+        let error = |msg: String| Err(Error::Type(msg));
+        let ctor = match self.data.ctor(&build.ctor) {
+            Some(ctor) => ctor,
+            None => return error(format!("#struct: {} is not a constructor", build.ctor)),
+        };
+        let mut declared = Vec::with_capacity(ctor.fields.len());
+        for field in &ctor.fields {
+            match &field.name {
+                Some(name) => declared.push(name),
+                None => {
+                    return error(format!(
+                        "#struct: {} has a field without a name, so its fields can only be \
+                         given in order: {} ...",
+                        build.ctor, build.ctor
+                    ))
+                }
+            }
+        }
+        for (i, name) in build.fields.iter().enumerate() {
+            if !declared.contains(&name) {
+                return error(format!("#struct: {} has no field {}", build.ctor, name));
+            }
+            if build.fields[..i].contains(name) {
+                return error(format!("#struct: the field {} is given twice", name));
+            }
+        }
+        if let Some(missing) = declared.iter().find(|name| !build.fields.contains(name)) {
+            return error(format!("#struct: the field {} of {} is not given", missing, build.ctor));
+        }
+        // {given.. -> ctor declared..}
+        let args: Vec<Word> =
+            build.fields.iter().map(|name| Word { val: self.genvar(name), ty: None }).collect();
+        let mut body = vec![Node::word(&build.ctor)];
+        for name in declared {
+            let given = build.fields.iter().position(|n| n == name).expect("the field is given");
+            body.push(Node::word(&args[given].val));
+        }
+        // (a line runs from its last item to its first)
+        body.reverse();
+        Ok(Node::scope(ScopeKind::Block, args, Some(chain(body))))
+    }
+
     fn genvar(&mut self, index: &str) -> String {
         let count = self.counts.entry(index.to_string()).or_insert(0);
         let name = format!("{}:{}", index, count);
@@ -162,6 +233,11 @@ enum Frame<'a> {
     /// A pipe or a method call; `left` is the left-hand side once it has
     /// been renamed.
     Pair { kind: SeqKind, right: &'a Node, left: Option<Node> },
+    /// A `#match`: the arms that have been renamed, the next being the one
+    /// under way.
+    Match { arms: &'a [Arm], out: Vec<Arm> },
+    /// Code with a declared type, which is being renamed.
+    Typed(&'a Type),
 }
 
 /// Starts on a scope: names its arguments, brings them into scope and goes
@@ -176,6 +252,22 @@ fn enter_scope<'a>(
     names.bind_args(scope, &args);
     frames.push(Frame::Scope { kind: scope.kind, args, before });
     Ok(Step::Enter(scope.body.as_deref()))
+}
+
+/// Starts on the next arm of a `#match`, or ends it.
+fn next_arm<'a>(
+    arms: &'a [Arm],
+    out: Vec<Arm>,
+    names: &mut Names,
+    frames: &mut Vec<Frame<'a>>,
+) -> Result<Step<'a>> {
+    match arms.get(out.len()) {
+        Some(arm) => {
+            frames.push(Frame::Match { arms, out });
+            enter_scope(&arm.body, names.trail.len(), names, frames)
+        }
+        None => Ok(Step::Return(Some(Node::Match(Match { arms: out })))),
+    }
 }
 
 fn rename(word: &Word, names: &Names) -> Node {
@@ -198,6 +290,12 @@ fn enter<'a>(node: &'a Node, names: &mut Names, frames: &mut Vec<Frame<'a>>) -> 
             Step::Enter(Some(&s.left))
         }
         Node::Scope(s) => enter_scope(s, names.trail.len(), names, frames)?,
+        Node::Match(m) => next_arm(&m.arms, Vec::with_capacity(m.arms.len()), names, frames)?,
+        Node::Build(b) => Step::Return(Some(names.build(b)?)),
+        Node::Typed(t) => {
+            frames.push(Frame::Typed(&t.ty));
+            Step::Enter(Some(&t.node))
+        }
     })
 }
 
@@ -248,7 +346,7 @@ fn resume<'a>(
                         frames.push(Frame::Seq { items, next, out, binder: None });
                         return enter_scope(s, before, names, frames);
                     }
-                    Node::Sequence(_) => {
+                    Node::Sequence(_) | Node::Match(_) | Node::Build(_) | Node::Typed(_) => {
                         frames.push(Frame::Seq { items, next, out, binder: None });
                         return enter(item, names, frames);
                     }
@@ -266,6 +364,17 @@ fn resume<'a>(
         }
         Frame::Pair { kind, left: Some(left), .. } => {
             Ok(Step::Return(Some(Node::sequence(kind, left, value.expect("code stays code")))))
+        }
+        Frame::Typed(ty) => {
+            Ok(Step::Return(Some(Node::typed(value.expect("code stays code"), ty.clone()))))
+        }
+        Frame::Match { arms, mut out } => {
+            let body = match value {
+                Some(Node::Scope(body)) => body,
+                _ => unreachable!("an arm is a scope"),
+            };
+            out.push(Arm { ctor: arms[out.len()].ctor.clone(), body });
+            next_arm(arms, out, names, frames)
         }
     }
 }
@@ -292,7 +401,7 @@ fn vary(node: Option<&Node>, names: &mut Names) -> Result<Option<Node>> {
     }
 }
 
-pub fn alphavary(node: &Node) -> Result<Node> {
-    let renamed = vary(Some(node), &mut Names::default())?;
+pub fn alphavary(node: &Node, data: &Data) -> Result<Node> {
+    let renamed = vary(Some(node), &mut Names::new(data))?;
     Ok(renamed.expect("code stays code"))
 }

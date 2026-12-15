@@ -24,7 +24,8 @@ pub enum Lit {
 #[derive(Clone, Debug)]
 pub struct Literal {
     pub val: Lit,
-    pub ty: Type,
+    /// the type declared for it (`5 : num`), if one was
+    pub ty: Option<Type>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,9 @@ pub enum ScopeKind {
     Paren,
     /// `{args -> body}`: runs in place.
     Block,
+    /// The value of a field in `#struct name {field : value}`: runs in
+    /// place, may not reach below itself and leaves exactly one value.
+    Value,
 }
 
 #[derive(Clone, Debug)]
@@ -59,12 +63,79 @@ pub struct Sequence {
     pub right: Box<Node>,
 }
 
+/// One arm of a `#match`: the constructor it is for, or `None` for `#else`,
+/// and the code, a scope that runs in place.  The scope's arguments are the
+/// fields of the value (or, for `#else`, the value itself).
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub ctor: Option<String>,
+    pub body: Scope,
+}
+
+/// `#match {ctor [code] | ... | #else [code]}`: takes a value of a declared
+/// type off the stack and runs the arm for its constructor.
+#[derive(Clone, Debug)]
+pub struct Match {
+    pub arms: Vec<Arm>,
+}
+
+/// The end of `#struct ctor {field : value ...}`: the values are on the
+/// stack, that of the field written first on top, and are made into a value
+/// of the constructor.  Only the parser's output has this; `alphavary`
+/// replaces it with a scope that calls the constructor.
+#[derive(Clone, Debug)]
+pub struct Build {
+    pub ctor: String,
+    pub fields: Vec<String>,
+}
+
+/// Code with a type declared for it, `code : type`, where the code is not a
+/// single word or literal (those keep the type themselves).
+#[derive(Clone, Debug)]
+pub struct Typed {
+    pub node: Box<Node>,
+    pub ty: Type,
+}
+
 #[derive(Clone, Debug)]
 pub enum Node {
     Word(Word),
     Literal(Literal),
     Scope(Scope),
     Sequence(Sequence),
+    Match(Match),
+    Build(Build),
+    Typed(Typed),
+}
+
+/// A field of a constructor: `name : type`, or just a type.
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: Option<String>,
+    pub ty: Type,
+}
+
+/// A constructor of a declared type.
+#[derive(Clone, Debug)]
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<Field>,
+}
+
+/// `#type name {...}` or `#type (name 'a ...) {...}`.
+#[derive(Clone, Debug)]
+pub struct TypeDecl {
+    pub name: String,
+    /// the type parameters, each with its apostrophe
+    pub params: Vec<String>,
+    pub variants: Vec<Variant>,
+}
+
+/// A parsed program: its type declarations and its code.
+#[derive(Debug)]
+pub struct Program {
+    pub types: Vec<TypeDecl>,
+    pub code: Option<Node>,
 }
 
 impl Node {
@@ -82,6 +153,10 @@ impl Node {
 
     pub fn seq(left: Node, right: Node) -> Node {
         Node::sequence(SeqKind::Seq, left, right)
+    }
+
+    pub fn typed(node: Node, ty: Type) -> Node {
+        Node::Typed(Typed { node: Box::new(node), ty })
     }
 
     /// Code that does nothing: a block with no arguments and no body.  It
@@ -122,7 +197,8 @@ fn deep(node: &Node) -> bool {
     match node {
         Node::Sequence(_) => true,
         Node::Scope(s) => s.body.is_some(),
-        Node::Word(_) | Node::Literal(_) => false,
+        Node::Match(_) | Node::Typed(_) => true,
+        Node::Word(_) | Node::Literal(_) | Node::Build(_) => false,
     }
 }
 
@@ -136,7 +212,13 @@ fn detach(node: &mut Node, work: &mut Vec<Node>) {
     match node {
         Node::Sequence(s) => s.detach(work),
         Node::Scope(s) => s.detach(work),
-        Node::Word(_) | Node::Literal(_) => {}
+        Node::Match(m) => {
+            for arm in &mut m.arms {
+                arm.body.detach(work);
+            }
+        }
+        Node::Typed(t) => t.detach(work),
+        Node::Word(_) | Node::Literal(_) | Node::Build(_) => {}
     }
 }
 
@@ -174,6 +256,27 @@ impl Scope {
     /// The parts of a scope, by value.
     pub fn into_parts(mut self) -> (ScopeKind, Vec<Word>, Option<Node>) {
         (self.kind, std::mem::take(&mut self.args), self.body.take().map(|b| *b))
+    }
+}
+
+impl Typed {
+    fn detach(&mut self, work: &mut Vec<Node>) {
+        if deep(&self.node) {
+            work.push(take(&mut self.node));
+        }
+    }
+
+    /// The parts of typed code, by value.
+    pub fn into_parts(mut self) -> (Node, Type) {
+        (take(&mut self.node), std::mem::replace(&mut self.ty, Type::atom("")))
+    }
+}
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        self.detach(&mut work);
+        dismantle(work);
     }
 }
 
@@ -261,6 +364,19 @@ pub enum Flat {
     Pop(Word),
     /// Push a function.
     Func(Func),
+    /// Take a value of a declared type off the stack and run the arm for
+    /// its constructor.
+    Match(Vec<FlatArm>),
+}
+
+/// An arm of a flattened `#match`.  Its code starts by taking the fields of
+/// the value (for `#else`, the value) off the stack, where they are put
+/// before it runs.
+#[derive(Clone, Debug)]
+pub struct FlatArm {
+    /// the constructor, or `None` for `#else`
+    pub ctor: Option<String>,
+    pub body: Vec<Flat>,
 }
 
 /// What a function does with one of its variables.
@@ -289,18 +405,25 @@ pub struct Func {
     pub body: Vec<Flat>,
 }
 
-/// Functions nest as deep as the quotes of the source, so they are freed
-/// from a work list and not by recursion.  (Because of this the fields of a
-/// `Func` cannot be moved out of it.)
+/// Functions nest as deep as the quotes of the source, and the arms of
+/// `#match` as deep as they are written, so they are freed from a work list
+/// and not by recursion.  (Because of this the fields of a `Func` cannot be
+/// moved out of it.)
 impl Drop for Func {
     fn drop(&mut self) {
-        if !self.body.iter().any(|flat| matches!(flat, Flat::Func(_))) {
+        if !self.body.iter().any(|flat| matches!(flat, Flat::Func(_) | Flat::Match(_))) {
             return;
         }
         let mut work = std::mem::take(&mut self.body);
         while let Some(flat) = work.pop() {
-            if let Flat::Func(mut func) = flat {
-                work.append(&mut func.body);
+            match flat {
+                Flat::Func(mut func) => work.append(&mut func.body),
+                Flat::Match(arms) => {
+                    for mut arm in arms {
+                        work.append(&mut arm.body);
+                    }
+                }
+                _ => {}
             }
         }
     }

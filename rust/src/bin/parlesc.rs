@@ -27,7 +27,7 @@ fn main() {
     };
     match parles::compile(&source) {
         Ok(compiled) => {
-            let text = parles::serialize(&compiled.prog, compiled.entry);
+            let text = compiled.serialize();
             if writeln!(std::io::stdout(), "{}", text).is_err() {
                 exit(1);
             }

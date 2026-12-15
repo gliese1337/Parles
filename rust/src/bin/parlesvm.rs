@@ -2,7 +2,7 @@
 //! from the file named as the only argument), runs it, and prints the stack
 //! it leaves, top first.
 
-use parles::vm::{format_stack, load, run, LoadError};
+use parles::vm::{format_stack, load_program, run_program, LoadError};
 use std::io::{BufWriter, Read, Write};
 use std::process::exit;
 
@@ -26,7 +26,7 @@ fn main() {
             exit(1);
         }
     };
-    let (prog, entry) = match load(&text) {
+    let program = match load_program(&text) {
         Ok(loaded) => loaded,
         Err(LoadError::NoProgram) => {
             println!("VM: No Program");
@@ -39,7 +39,7 @@ fn main() {
     };
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let result = run(&prog, entry, &mut out);
+    let result = run_program(&program, &mut out);
     let finished = match &result {
         Ok(stack) => writeln!(out, "Final Stack: {}", format_stack(stack)),
         Err(_) => Ok(()),

@@ -2,7 +2,7 @@
 //!
 //! Neither recurses along the tree (see "deep trees" in ast.rs).
 
-use crate::ast::{Flat, Func, Node, Scope, ScopeKind, SeqKind, Usage, Word};
+use crate::ast::{Flat, FlatArm, Func, Match, Node, Scope, ScopeKind, SeqKind, Usage, Word};
 use std::collections::{BTreeSet, HashMap};
 
 /// Dissolves the scopes that run first in `node`: a block or paren there is
@@ -22,7 +22,8 @@ fn hoist(node: Option<Node>) -> (Option<Node>, Vec<Word>) {
                 around.push((kind, right));
                 node = Some(left);
             }
-            Some(Node::Scope(s)) if s.kind != ScopeKind::Quote => {
+            // (the value of a field stays a scope: it is checked as one)
+            Some(Node::Scope(s)) if s.kind != ScopeKind::Quote && s.kind != ScopeKind::Value => {
                 let (_, bound, body) = s.into_parts();
                 args.extend(bound);
                 node = body;
@@ -104,13 +105,32 @@ impl<'a> Bound<'a> {
     }
 }
 
+/// Something still to add to a function that is being flattened.
+enum Work<'a> {
+    Node(&'a Node),
+    /// The start of an arm of a `#match`: the code from here on is the
+    /// arm's.
+    Arm(&'a Scope),
+    /// The end of that arm.
+    ArmEnd,
+    /// The end of the `#match`, whose arms are complete.
+    MatchEnd(&'a Match),
+}
+
 /// A function that is being flattened.
 struct Open<'a> {
     vars: Vec<Word>,
     usage: Vec<Usage>,
+    /// the code being added to: the function's, or that of the innermost
+    /// arm of a `#match` under way
     body: Vec<Flat>,
-    /// the code still to add to it, the next node last
-    work: Vec<&'a Node>,
+    /// the code around that arm: of each arm under way around it and, first,
+    /// of the function
+    around: Vec<Vec<Flat>>,
+    /// the code of the arms that are complete, of the `#match`es under way
+    arms: Vec<Vec<Flat>>,
+    /// the code still to add to it, the next thing last
+    work: Vec<Work<'a>>,
     /// the functions around it whose variables it uses
     outer: BTreeSet<usize>,
     /// how long the trail of bound names was before its variables
@@ -140,6 +160,18 @@ impl<'a> Open<'a> {
                     vars.extend(&s.args);
                     work.extend(s.body.as_deref());
                 }
+                Node::Typed(t) => work.push(&t.node),
+                Node::Match(m) => {
+                    // (in the order of the code, like everything else)
+                    for arm in m.arms.iter().rev() {
+                        work.extend(arm.body.body.as_deref());
+                    }
+                    let mut args: Vec<&Word> = Vec::new();
+                    for arm in &m.arms {
+                        args.extend(&arm.body.args);
+                    }
+                    vars.extend(args);
+                }
                 _ => {}
             }
         }
@@ -152,7 +184,9 @@ impl<'a> Open<'a> {
             usage: vec![Usage::Unused; vars.len()],
             vars: vars.into_iter().cloned().collect(),
             body: args.iter().map(|a| Flat::Pop(a.clone())).collect(),
-            work: code.into_iter().collect(),
+            around: Vec::new(),
+            arms: Vec::new(),
+            work: code.into_iter().map(Work::Node).collect(),
             outer: BTreeSet::new(),
             mark,
         }
@@ -171,7 +205,7 @@ pub fn flatten(node: Option<&Node>) -> Func {
     let mut open = Open::new(0, &[], node, &mut bound);
     loop {
         match open.work.pop() {
-            Some(Node::Word(w)) => {
+            Some(Work::Node(Node::Word(w))) => {
                 open.body.push(Flat::Word(w.val.clone()));
                 let var = bound.table.get(w.val.as_str()).and_then(|found| found.last());
                 if let Some(&(depth, i)) = var {
@@ -183,20 +217,47 @@ pub fn flatten(node: Option<&Node>) -> Func {
                     }
                 }
             }
-            Some(Node::Sequence(s)) => {
-                open.work.push(&s.right);
-                open.work.push(&s.left);
+            Some(Work::Node(Node::Sequence(s))) => {
+                open.work.push(Work::Node(&s.right));
+                open.work.push(Work::Node(&s.left));
             }
-            Some(Node::Scope(s)) if s.kind == ScopeKind::Quote => {
+            Some(Work::Node(Node::Scope(s))) if s.kind == ScopeKind::Quote => {
                 let inner = Open::new(outer.len() + 1, &s.args, s.body.as_deref(), &mut bound);
                 outer.push(std::mem::replace(&mut open, inner));
             }
-            Some(Node::Scope(s)) => {
+            Some(Work::Node(Node::Scope(s))) => {
                 // dissolved: its variables are the function's
                 open.body.extend(pops(s));
-                open.work.extend(s.body.as_deref());
+                open.work.extend(s.body.as_deref().map(Work::Node));
             }
-            Some(Node::Literal(l)) => open.body.push(Flat::Literal(l.val.clone())),
+            Some(Work::Node(Node::Literal(l))) => open.body.push(Flat::Literal(l.val.clone())),
+            Some(Work::Node(Node::Match(m))) => {
+                // the arms run in place: their variables are the function's
+                open.work.push(Work::MatchEnd(m));
+                for arm in m.arms.iter().rev() {
+                    open.work.push(Work::ArmEnd);
+                    open.work.push(Work::Arm(&arm.body));
+                }
+            }
+            Some(Work::Arm(scope)) => {
+                let outside = std::mem::replace(&mut open.body, pops(scope).collect());
+                open.around.push(outside);
+                open.work.extend(scope.body.as_deref().map(Work::Node));
+            }
+            Some(Work::ArmEnd) => {
+                let outside = open.around.pop().expect("an arm is under way");
+                open.arms.push(std::mem::replace(&mut open.body, outside));
+            }
+            Some(Work::MatchEnd(m)) => {
+                let bodies = open.arms.split_off(open.arms.len() - m.arms.len());
+                let arms = m.arms.iter().zip(bodies);
+                let arms = arms.map(|(arm, body)| FlatArm { ctor: arm.ctor.clone(), body });
+                open.body.push(Flat::Match(arms.collect()));
+            }
+            Some(Work::Node(Node::Typed(t))) => open.work.push(Work::Node(&t.node)),
+            Some(Work::Node(Node::Build(_))) => {
+                unreachable!("alphavary replaces #struct with a call of the constructor")
+            }
             None => {
                 // the function is complete
                 bound.leave(open.mark);

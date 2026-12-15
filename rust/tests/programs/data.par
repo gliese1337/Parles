@@ -1,0 +1,49 @@
+#; "Declared types: an expression tree, built, shown and evaluated."
+
+#type expr {
+    lit value : num
+  | add left : expr right : expr
+  | mul left : expr right : expr
+  | neg expr
+};
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type point {x : num  y : num};
+#type size  {x : num  y : num};
+
+\eval [#match {
+    lit [n -> n]
+  | add [l r -> + eval l eval r]
+  | mul [l r -> * eval l eval r]
+  | neg [e -> - 0 eval e]
+}];
+
+\show [#match {
+    lit ["%d"]
+  | add [l r -> "(%s + %s)" show l show r]
+  | mul [l r -> "%s * %s" show l show r]
+  | neg [e -> "-%s" show e]
+}];
+
+\e add (lit 1) (mul (lit 2) (neg lit 3));
+print "%s = %d" show e eval e;
+
+#; "#else takes whatever the other arms do not, as the value itself"
+\literal [#match {lit [n -> #t] | #else [e -> #f]}];
+print if literal e ["e is a literal"] ["e is not a literal"];
+
+#; "lists: map, fold, and a loop that runs in constant space"
+\map [f -> #match {nil [nil] | cons [h t -> cons call f h map f t]}];
+\fold [f acc -> #match {nil [acc] | cons [h t -> fold f call f acc h t]}];
+\upto [acc n -> if > n 0 [upto cons n acc - n 1] [acc]];
+print "sum of squares to 10: %d" fold [+] 0 map [n -> * n n] upto nil 10;
+print "sum to 100000: %d" fold [+] 0 upto nil 100000;
+
+#; "x and y are fields of two types; which is meant follows from the value"
+\p #struct point {y : 4  x : 3};
+\s size 10 20;
+print "%d %d %d" p.x p.y + s.x s.y;
+\area [r : size -> * x r y r];
+print "area %d" area s;
+
+map [e -> eval e] cons e cons (lit 5) nil;
+p

@@ -36,6 +36,8 @@ cargo test
 * `tests/syntax.rs`: the syntax that only this implementation has (see
   "Beyond the Python implementation"): type, final stack and output of each
   program, or the compiler's message.
+* `tests/data.rs`: declared types (`#type`, constructors, fields, `#struct`,
+  `#match`), in the same form, and the compiled form of a `#match`.
 * `tests/deep.rs`: programs of 10,000 statements, compiled and run on a
   thread with a 512 KiB stack.
 * `tests/programs.rs`: every program in `../tests` and in `tests/programs`,
@@ -54,6 +56,7 @@ cargo test
 | `src/alphavary.rs`   | `ParlesAlphavary.py`            | unique names; scope of words                |
 | `src/simplify.rs`    | `ParlesSimplify.py`             | merging scopes; flattening                  |
 | `src/typechecker.rs` | `ParlesTypeChecker.py`          | type inference                              |
+| `src/data.rs`        |                                 | declared types: constructors, fields, their numbers |
 | `src/builtins.rs`    | `ParlesBuiltins.py`             | code and types of the built-in words        |
 | `src/codegen.rs`     | `ParlesCodegen.py`              | code generation                             |
 | `src/program.rs`     | `ParlesStructs.py`              | instructions, quotations, the text format   |
@@ -76,6 +79,14 @@ them.
   `#;`, or the operator after it, alone.
 * `#t`, `#f`, `and`, `or`. The first two are `s = mov #1` and `s = mov #0`;
   the others are the new instructions `and` and `or`.
+* Declared types: `#type`, `#struct`, `#match`. See "Declared types" below.
+* Tail calls from every branch. A call is a tail call if nothing but jumps
+  to the end of the quotation follows it, which is the case for a call that
+  ends either branch of an `if`, or an arm of a `#match`, that ends a
+  function. (Only a call that was the very last instruction used to be one,
+  and in the code of `if` that is the one in the else branch: a loop that
+  recursed in its then branch kept a frame for every round. Three million
+  rounds: 658 MB before, 2 MB now.)
 * Programs of any length. A program of n statements is a tree n levels deep,
   because each `;` and each `\name` nests the code after it. No pass recurses
   along that depth, and none takes more than linear time in it: names and
@@ -163,13 +174,81 @@ them.
     it matches: `1 1 1 ...` takes time quadratic in its length. This too is
     as it was, and has to do with the height of the stack, not with nesting.
 
+## Declared types
+
+The language is described in the top-level README. This is how it is
+compiled.
+
+* **The parser** reads a declaration into a list of its own (`ast::TypeDecl`);
+  it is not part of the code. An arm of a `#match` and the value of a field
+  of a `#struct` are lines like the contents of a bracket, read by the same
+  loop. `#struct c {f : v ...}` becomes the values, each in a scope of its
+  own (`ScopeKind::Value`: takes nothing from outside, leaves one value),
+  followed by `ast::Build`, which `alphavary` replaces with a block that
+  binds the values and calls the constructor: `{f.. -> c f..}`.
+* **`data.rs`** checks the declarations against each other and numbers the
+  constructors and the field names.
+* **The type checker** gives a declared type the form `Type::App`: a name
+  and a type for each parameter, equal to another if both are. Constructors
+  and the fields that one type has are words in the outermost environment,
+  beside the built-in ones. A field name that several types have has no type
+  of its own: a reference to it takes a value of an unknown type and leaves
+  another, and the two are put on a list. Wherever types are generalised the
+  list is gone through; if the first type is known by then, the second is
+  that type's field, and otherwise both stay ungeneralised (one type for
+  every use) until something settles them. What is still unsettled at the
+  end of the program is an error. The arms of a `#match` are inferred like
+  scopes that run in place, each given the fields of its constructor, and
+  all made to leave the same stack.
+* **The code generator** puts the arms in the function they are written in:
+
+  ```text
+  r0 = pop              the value
+  n = jtag r0           skip as many instructions as its constructor's place
+  n = jmp #2            to the arm for the first constructor of the type
+  n = jmp #7            to the arm for the second, and so on
+  r2 = fld r0 #0        an arm: the fields that it binds go to its variables,
+  s = fld r0 #1         the others on the stack
+  ...
+  n = jmp #7            to the end (not after the last arm)
+  ```
+
+  With one arm there is no table. A constructor is `s = new #C`, which pops
+  the fields, and a field word is `r0 = pop`, `s = get r0 #F`, where `F` is
+  the number of the field's name: where the field is kept is looked up in
+  the constructor of the value, which is what lets one word serve several
+  types.
+* **The compiled program** lists the constructors after its first line, one
+  `d name place fields...` for each, a field being the number of its name or
+  `-`. A program that declares no types has no such lines and is the text it
+  always was. `Compiled::serialize`, `vm::load_program` and
+  `vm::run_program` handle both kinds; `serialize`, `vm::load` and `vm::run`
+  are for programs without declared types.
+* **The VM** keeps a value as its constructor and its fields
+  (`Value::Data`), reference counted. Values cannot be changed and so never
+  form cycles. They are freed, with the environments, from one work list: a
+  list is as deep as it is long. The final stack shows a value as
+  `(cons 1 (cons 2 nil))`.
+
+Measured with a 1 MiB stack: `#match` in an arm of `#match`, `#struct` in a
+field of `#struct`, and a type in a type (`(opt (opt ...))`, in a declaration
+and as the type of `some some ... none`), each 100,000 deep, compile in 0.2
+to 11 s and run; a list of a million items is built, counted, printed and
+freed in 2 to 3 s.
+
+`tools/fuzz/sound.py` checks the type checker from the outside: it compiles a
+file of programs with a debug build, in which the checker's own assertions are
+on, runs every program that was accepted, and reports any that the VM stops
+for a reason that types should rule out. `tools/fuzz/gen_data.py` writes such
+files. See `tools/fuzz/README.md`.
+
 ## Compatibility with the Python implementation
 
 For a program that uses none of the above, the compiled program is the same
 text, byte for byte, and type errors have the same messages, so the halves
 can be mixed: `python3 ParlesCompiler.py | parlesvm` and `parlesc | python3
 ParlesVM.py` both work. The Python VM does not have the instructions `fmt`,
-`and` and `or`.
+`and`, `or`, `new`, `get`, `fld` and `jtag`.
 
 `tools/compare.py` checks this. It runs both implementations on the type test
 cases, the programs in `../tests` and any files of extra programs (one per
@@ -196,6 +275,21 @@ what three kinds of old program mean: a backslash or a `%` in a string is now
 an escape or a directive, and `#;` is now a comment (it used to be the word
 `#` followed by `;`).
 
+* The receiver of a method call is the one thing before the dot, so that
+  `+ p.x p.y` is `+ (x p) (y p)`. In Python it is everything to the left,
+  back to the last `;`, `|` or opening bracket, and so it was here.
+* A type declared for code where it is used (`5 : str`, `x : num`,
+  `(f 1) : num`) is checked against the code. Python takes the declared type
+  of a literal on trust, whatever it is, and ignores the others; so did this
+  implementation.
+* A name written as a type must be `num`, `str`, `bool` or a declared type.
+  Python takes any word for a type (`[x : foo -> x]`), and so did this
+  implementation before it had declared types.
+* Brackets without an arrow in a type, `(A num)`, are a declared type and
+  its arguments. They used to be the syntax error `expected '->'`; now what
+  is wrong, if anything, is found later (`Unknown type: A`).
+* `#type`, `#struct`, `#match` and `#else` are syntax. They used to be
+  ordinary words.
 * Numbers are 64-bit signed integers. Python's are unbounded; here arithmetic
   that overflows stops the program with `VM: integer overflow`, and a literal
   that does not fit is a syntax error.

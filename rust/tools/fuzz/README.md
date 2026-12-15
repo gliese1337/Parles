@@ -35,10 +35,11 @@ Each writes one program per line and is repeatable from its seed.
 |---|---|---|
 | `gen_typed.py COUNT SEED [RECURSIVE]` | well-typed programs in which every expression is a number: closures capturing variables from several levels out, words with arguments, curried functions, blocks, polymorphic words used at two types, recursive words with further words defined inside | 60% |
 | `gen_loose.py COUNT SEED` | the same kinds of thing put together without regard to types, with type declarations | 9% |
-| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion` and `nested` are built in) | 10% |
+| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested` and `declared` are built in) | 10% |
 | `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the type test cases and the programs in `../tests`; reads them from the Python implementation's directory | 8% |
 | `gen_comments.py PROGRAMS SEED` | the programs of a file with `#;`, operators and brackets put in at random | 6% |
 | `gen_soup.py COUNT SEED` | random token sequences, for parsers | 20% parse |
+| `gen_data.py COUNT SEED [typed\|fields]` | programs with declared types: built by type over a fixed set of declarations (`typed`), or mutations and splices of seed programs about fields that several types have (`fields`) | 50%, 16% |
 
 The first is the test of the code generator and the machine, since its programs compile and
 run. The second and fourth are for error messages. The third is the one that has found what
@@ -59,10 +60,32 @@ nothing.
 | `vmdiff.py PARLESC OLD_VM NEW_VM FILE...` | compiled programs on which two builds of `parlesvm` differ |
 | `comment_model.py REFERENCE PARLESC FILE` | `#;` comments against a model of them written independently, in Python |
 | `reduce.py crash PARLESC FILE`, `reduce.py differ OLD NEW FILE` | the first failing program of a file, cut down to a small one that still fails |
+| `sound.py TYPEOF PARLESVM FILE` | the accepted programs that go wrong when run: stopped by the VM for a reason that types should rule out (a number where a function was expected, a missing field, and so on) |
+| `typeof.rs` | an example program that prints the type and the compiled form of each program, for `sound.py` (instructions inside) |
 | `dump.rs` | an example program that prints syntax trees, for comparing two parsers on `gen_soup.py`'s output (instructions inside) |
 | `../compare.py` | the Rust implementation against the Python one |
 
 All of them exit with status 1 if they found something.
+
+## Changing what the type checker accepts
+
+The method above shows that a change kept what the compiler does. A change that is meant to
+accept new programs (declared types were one) needs a different check: that what is accepted
+is right. `sound.py` runs the accepted programs and reports any that the VM has to stop for
+a reason the types should have ruled out, and, since it compiles them with a debug build, any
+on which the checker's own assertions fail:
+
+```
+mkdir -p examples && cp tools/fuzz/typeof.rs examples/ && cargo build --example typeof
+cargo build --release
+python3 tools/fuzz/gen_data.py 6000 1 typed  > typed.txt
+python3 tools/fuzz/gen_data.py 8000 2 fields > fields.txt
+python3 tools/fuzz/sound.py target/debug/examples/typeof target/release/parlesvm typed.txt
+python3 tools/fuzz/sound.py target/debug/examples/typeof target/release/parlesvm fields.txt
+```
+
+The programs have to run to be of use, so the generator matters more here than for `diff.py`:
+of 14,000 programs from the two modes of `gen_data.py`, about 4,500 compile and run.
 
 ## Depth and time
 

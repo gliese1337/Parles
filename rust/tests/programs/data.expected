@@ -1,0 +1,7 @@
+(1 + 2 * -3) = -5
+e is not a literal
+sum of squares to 10: 385
+sum to 100000: 5000050000
+3 4 30
+area 200
+Final Stack: [(point 3 4), (cons -5 (cons 5 nil))]

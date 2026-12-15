@@ -45,6 +45,16 @@ pub enum Type {
     Func(Rc<FuncType>),
     /// A polymorphic function type.
     Forall(Rc<Poly>),
+    /// A declared type, with a type for each of its parameters: `point`,
+    /// `(list num)`.
+    App(Rc<TypeApp>),
+}
+
+/// A declared type applied to its arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeApp {
+    pub name: Name,
+    pub args: Vec<Type>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +136,7 @@ impl Poly {
                     top.set.insert((Kind::Rigid, name.clone()));
                 }
                 Some(Type::Atom(_)) => {}
+                Some(Type::App(a)) => top.todo.extend(&a.args),
                 Some(Type::Func(f)) => spread(f, &mut top.set, &mut top.todo),
                 Some(Type::Forall(p)) => match p.written.get() {
                     Some(set) => top.set.extend(set.iter().cloned()),
@@ -162,6 +173,10 @@ impl Type {
         Type::Forall(Rc::new(Poly::new(vars, body)))
     }
 
+    pub fn app(name: &str, args: Vec<Type>) -> Type {
+        Type::App(Rc::new(TypeApp { name: name.into(), args }))
+    }
+
     /// Does `test` hold of every variable written in the type that is not
     /// quantified where it is written (see `Poly::written`)?
     pub fn all_written(&self, mut test: impl FnMut(Kind, &Name) -> bool) -> bool {
@@ -171,6 +186,10 @@ impl Type {
                 Type::Var(name) => test(Kind::Value, name),
                 Type::Skolem(name) => test(Kind::Rigid, name),
                 Type::Atom(_) => true,
+                Type::App(a) => {
+                    todo.extend(&a.args);
+                    true
+                }
                 Type::Func(f) => {
                     todo.extend(f.input.top.iter().chain(&f.output.top));
                     test(Kind::Row, &f.input.row) && test(Kind::Row, &f.output.row)
@@ -196,53 +215,81 @@ impl StackType {
 // recursion for each level of the type.  This lets it, down to a fixed
 // depth, which is the fast way and covers the types of ordinary programs;
 // below that the types are freed from a work list, so that no depth of
-// nesting can overflow the stack here.
+// nesting can overflow the stack here.  The same goes for a declared type
+// with types for its parameters, `(list (list ...))`.
 //
-// (Because of this the fields of a `FuncType` cannot be moved out of it.)
+// (Because of this the fields of a `FuncType` or a `TypeApp` cannot be moved
+// out of it.)
 
-/// How many function types may be freed inside each other by recursion.
+/// How many types may be freed inside each other by recursion.
 const DROP_DEPTH: usize = 64;
 
 thread_local! {
-    /// How many function types are being freed inside each other.
+    /// How many types are being freed inside each other.
     static DROPPING: Cell<usize> = const { Cell::new(0) };
 }
 
-impl Drop for FuncType {
-    fn drop(&mut self) {
-        fn nests(s: &StackType) -> bool {
-            s.top.iter().any(|t| matches!(t, Type::Func(_) | Type::Forall(_)))
-        }
-        if !nests(&self.input) && !nests(&self.output) {
-            return;
-        }
-        let depth = DROPPING.with(|d| d.get());
-        if depth < DROP_DEPTH {
-            DROPPING.with(|d| d.set(depth + 1));
-            drop(std::mem::take(&mut self.input.top));
-            drop(std::mem::take(&mut self.output.top));
-            DROPPING.with(|d| d.set(depth));
-            return;
-        }
-        let mut work: Vec<Type> = Vec::new();
-        work.append(&mut self.input.top);
-        work.append(&mut self.output.top);
-        while let Some(t) = work.pop() {
-            // a function type that something else still holds stays; one
-            // that only `t` holds is freed here with nothing left inside it
-            let f = match t {
-                Type::Func(mut f) => Rc::get_mut(&mut f).map(take_tops),
-                Type::Forall(mut p) => Rc::get_mut(&mut p).map(|p| take_tops(&mut p.body)),
-                _ => None,
-            };
-            if let Some((mut input, mut output)) = f {
-                work.append(&mut input);
-                work.append(&mut output);
+/// Does freeing these types free types inside them in turn?
+fn nests(types: &[Type]) -> bool {
+    types.iter().any(|t| matches!(t, Type::Func(_) | Type::Forall(_) | Type::App(_)))
+}
+
+/// Frees the types in `work`, which were inside a type that is being freed.
+fn free(mut work: Vec<Type>) {
+    if !nests(&work) {
+        return;
+    }
+    let depth = DROPPING.with(|d| d.get());
+    if depth < DROP_DEPTH {
+        DROPPING.with(|d| d.set(depth + 1));
+        drop(work);
+        DROPPING.with(|d| d.set(depth));
+        return;
+    }
+    while let Some(t) = work.pop() {
+        // a type that something else still holds stays; one that only `t`
+        // holds is freed here with nothing left inside it
+        match t {
+            Type::Func(mut f) => {
+                if let Some(f) = Rc::get_mut(&mut f) {
+                    take_tops(f, &mut work);
+                }
             }
+            Type::Forall(mut p) => {
+                if let Some(p) = Rc::get_mut(&mut p) {
+                    take_tops(&mut p.body, &mut work);
+                }
+            }
+            Type::App(mut a) => {
+                if let Some(a) = Rc::get_mut(&mut a) {
+                    work.append(&mut a.args);
+                }
+            }
+            _ => {}
         }
     }
 }
 
-fn take_tops(f: &mut FuncType) -> (Vec<Type>, Vec<Type>) {
-    (std::mem::take(&mut f.input.top), std::mem::take(&mut f.output.top))
+fn take_tops(f: &mut FuncType, work: &mut Vec<Type>) {
+    work.append(&mut f.input.top);
+    work.append(&mut f.output.top);
+}
+
+impl Drop for FuncType {
+    fn drop(&mut self) {
+        if !nests(&self.input.top) && !nests(&self.output.top) {
+            return;
+        }
+        let mut work = Vec::new();
+        take_tops(self, &mut work);
+        free(work);
+    }
+}
+
+impl Drop for TypeApp {
+    fn drop(&mut self) {
+        if nests(&self.args) {
+            free(std::mem::take(&mut self.args));
+        }
+    }
 }

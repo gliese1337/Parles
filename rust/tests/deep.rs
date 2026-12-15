@@ -12,7 +12,7 @@
 
 use parles::ast::{Lit, Node};
 use parles::parser::parse;
-use parles::vm::{format_stack, run};
+use parles::vm::{format_stack, load_program, run, run_program};
 use parles::{compile, Error};
 
 const N: usize = 10_000;
@@ -197,9 +197,11 @@ fn errors_in_nested_brackets() {
     );
     assert_eq!(message(format!("x : {} )", ty)), "Syntax error: Unmatched ')'");
     assert_eq!(
-        message(format!("x : {}", nested("(A ", "", ")"))),
+        message(format!("x : {}", nested("(forall A . A ", "", ")"))),
         "Syntax error: Invalid type declaration: expected '->'"
     );
+    // (brackets with no arrow are a declared type and its arguments)
+    assert_eq!(parse_error(format!("x : {}", nested("(A ", "", ")"))), None);
 }
 
 #[test]
@@ -330,4 +332,84 @@ fn errors_at_the_bottom() {
     assert!(message.starts_with("Type error: Cannot unify (forall R . R -> R (forall S . S -> S "));
     assert!(message.ends_with(" with num"));
     assert!(message.len() > 10 * LEVELS);
+}
+
+// ---------------------------------------------------------------- declared types
+
+const TYPES: &str = "#type (opt 'a) {none | some 'a}; #type point {x : num y : num}; \
+                     #type (list 'a) {nil | cons 'a (list 'a)};\n";
+
+/// Compiles and runs a program that declares types, on a small stack, and
+/// frees everything there; returns the final stack, or how long it is as
+/// text if `count` is set.
+fn exec_types(src: String, count: bool) -> String {
+    on_small_stack(move || {
+        let compiled = compile(&src).unwrap();
+        let program = load_program(&compiled.serialize()).unwrap();
+        let stack = format_stack(&run_program(&program, &mut Vec::new()).unwrap());
+        if count {
+            stack.len().to_string()
+        } else {
+            stack
+        }
+    })
+}
+
+/// `#match` inside an arm of `#match`, and `#struct` inside a field of
+/// `#struct`, as deep as it goes.
+#[test]
+fn nested_matches_and_structs_run() {
+    let open = "#match {none [";
+    let close = "] | some [v -> 0]} none";
+    assert_eq!(exec_types(format!("{}{}", TYPES, levels(open, "1", close)), false), "[1]");
+    let open = "#match {some [v -> 0] | #else [v -> ";
+    let close = "]} none";
+    assert_eq!(exec_types(format!("{}{}", TYPES, levels(open, "1", close)), false), "[1]");
+    let open = "#struct point {x : 1 y : (x ";
+    let close = ")}";
+    let src = format!("{}{}", TYPES, levels(open, "point 1 2", close));
+    assert_eq!(exec_types(src, false), "[(point 1 1)]");
+}
+
+/// A type inside a type, in a value and in a declaration.
+#[test]
+fn nested_declared_types_check() {
+    let value = format!("{}none", "some ".repeat(LEVELS));
+    let shown = exec_types(format!("{}{}", TYPES, value), true);
+    assert_eq!(shown, ("(some ".len() * LEVELS + "none".len() + LEVELS + 2).to_string());
+    let ty = levels("(opt ", "num", ")");
+    assert_eq!(exec_types(format!("{}\\v : {} none; 1", TYPES, ty), false), "[1]");
+    let src = format!("{}\\v : {} {}\"s\"; 1", TYPES, ty, "some ".repeat(LEVELS));
+    assert_eq!(compile_error(src), "Type error: Cannot unify str with num");
+    assert_eq!(exec_types(format!("#type deep {{mk {}}};\n{}1", ty, TYPES), false), "[1]");
+}
+
+/// A list of a million items is built, gone through, shown and freed, none
+/// of it by recursion.
+#[test]
+fn long_lists_run() {
+    let build = "\\build [n acc -> if = n 0 [acc] [build - n 1 cons n acc]];\n";
+    let len = "\\len [acc -> #match {nil [acc] | cons [h t -> len + acc 1 t]}];\n";
+    let src = format!("{}{}{}len 0 build 1000000 nil", TYPES, build, len);
+    assert_eq!(exec_types(src, false), "[1000000]");
+    let shown = exec_types(format!("{}{}build 1000000 nil", TYPES, build), true);
+    assert_eq!(shown, "13888901");
+}
+
+/// A type declared for code that has a type declared for it, and so on,
+/// and a call of a method of a method call's result.
+#[test]
+fn nested_declared_code_runs() {
+    assert_eq!(exec(format!("(1){}", " : num".repeat(LEVELS))), "[1]");
+    let message = compile_error(format!("(1){} : str", " : num".repeat(LEVELS)));
+    assert_eq!(message, "Type error: Cannot unify num with str");
+    let src = format!("\\inc [+ 1]; + 1{} 1", ".inc".repeat(LEVELS));
+    assert_eq!(exec(src), format!("[{}]", LEVELS + 2));
+}
+
+/// Many declarations, every one with a field of the same name.
+#[test]
+fn many_types() {
+    let decls = lines(N, |i| format!("#type t{} {{c{} f{} : num g : num}}", i, i, i));
+    assert_eq!(exec_types(format!("{};\ng c0 1 2; g c{} 3 4", decls, N - 1), false), "[4, 2]");
 }

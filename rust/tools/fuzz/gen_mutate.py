@@ -11,6 +11,26 @@ pipe through `sort -u` to drop repeats."""
 import random, re, sys
 
 SEEDS = {
+    # types declared for code where it is used (`code : type`), and method calls
+    'declared': r'''
+5 : num ; "s" : str ; + 1 5 : num
+\x 1 ; + x : num 2 ; x : any
+\f [+ 1] ; f : (A num -> A num) 2
+\five [5] ; + five : num 1
+dup : (A num -> A num num) 1 ; dup : (A 'x -> A 'x 'x) "s"
+[+ 1] : (A num -> A num) ; \h ; call h 2
+[x -> x] : (forall A 'x . A 'x -> A 'x) ; \h ; call h 2
+(+ 1 2) : num ; {* 2 3} : num
+{+ 1} : (A num -> A num) 2
+\inc [+ 1] ; + 5.inc 10.inc ; 5.inc.inc : num
+\x 4 ; * x.dup ; #t.not.not : bool
+"%d" : (A num -> A str) 5 ; "s".print
+print "%s is %d" : (A str num -> A str) "x" 1 ; "100%%" : str ; "%d" : str
+\twice [f : (A -> A) -> f f] ; twice [+ 1] : (A num -> A num) 5
+[x : num -> x : num] 3 ; \g ; call g 1
+\k [x -> [x] : (A -> A num)] ; call k 5
+if < 1 2 [1] : (A -> A num) [2] ; (if #t ["a"] ["b"]) : str
+''',
     # recursion, captured variables, values taken from the stack, groups of words, declared
     # types with `any`, polymorphic arguments
     'recursion': r'''

@@ -16,6 +16,22 @@
 //! Most operations take their operands from their arguments.  `pop` takes
 //! the top of the stack, `dmod` pushes two results itself, and `fmt` pops one
 //! value for each directive of the format string that is its argument.
+//!
+//! A program that declares types lists their constructors after the first
+//! line, in the order of their numbers:
+//!
+//! ```text
+//! d cons 1 - -         a constructor: name, place in its type, fields
+//! d point 0 0 1
+//! ```
+//!
+//! Each field is the number of its name, or `-` if it has none.  `new #C`
+//! makes a value of constructor number C from as many values as it has
+//! fields, popped from the stack, the first field first.  `get rN #F` is the
+//! field whose name has the number F, wherever the constructor of the value
+//! in the register keeps it, and `fld rN #I` is field I by position.  `jtag
+//! rN` skips as many instructions as the place of the value's constructor in
+//! its type: it is followed by a jump for each constructor of the type.
 
 use crate::ast::Lit;
 use crate::base64;
@@ -63,9 +79,22 @@ pub enum Op {
     /// of its directives is popped from the stack, the first directive's
     /// first.
     Fmt,
+    /// Make a value of a declared type: the first argument is the number of
+    /// the constructor; its fields are popped from the stack, the first
+    /// field first.
+    New,
+    /// The field of the value in the first argument whose name has the
+    /// number in the second.
+    Get,
+    /// The field of the value in the first argument at the position in the
+    /// second.
+    Fld,
+    /// Skip as many instructions as the place of the constructor of the
+    /// value in the first argument among the constructors of its type.
+    Jtag,
 }
 
-const OPS: [(Op, &str); 20] = [
+const OPS: [(Op, &str); 24] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -86,6 +115,10 @@ const OPS: [(Op, &str); 20] = [
     (Op::And, "and"),
     (Op::Or, "or"),
     (Op::Fmt, "fmt"),
+    (Op::New, "new"),
+    (Op::Get, "get"),
+    (Op::Fld, "fld"),
+    (Op::Jtag, "jtag"),
 ];
 
 impl Op {
@@ -166,6 +199,29 @@ impl Quotation {
         let mut out = format!("q {} {} {}\n", self.rsize, self.vsize, self.dskip);
         let lines: Vec<String> = self.instrs.iter().map(|i| i.to_string()).collect();
         out.push_str(&lines.join("\n"));
+        out
+    }
+}
+
+/// A constructor of a declared type, as the program lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtorDef {
+    pub name: String,
+    /// its place among the constructors of its type
+    pub tag: usize,
+    /// for each field, the number of its name, if it has one
+    pub fields: Vec<Option<usize>>,
+}
+
+impl CtorDef {
+    pub fn serialize(&self) -> String {
+        let mut out = format!("d {} {}", self.name, self.tag);
+        for field in &self.fields {
+            match field {
+                Some(id) => out.push_str(&format!(" {}", id)),
+                None => out.push_str(" -"),
+            }
+        }
         out
     }
 }

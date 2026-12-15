@@ -11,8 +11,16 @@
 //!     `|` nest lines inside lines.  The lines that are waiting for an inner
 //!     one to end are kept in a list (`Suspended`), and so are the function
 //!     types that are waiting for one written inside them (`FuncFrame`).
+//!
+//! The words that begin with `#` and are syntax (`#type`, `#struct`,
+//! `#match`, `#else`) are read here too, by the same means: an arm of a
+//! `#match` and the value of a field of a `#struct` are lines like any other.
 
-use crate::ast::{Lit, Literal, Node, ScopeKind, SeqKind, Word};
+use crate::ast::{
+    Arm, Build, Field, Lit, Literal, Match, Node, Program, Scope, ScopeKind, SeqKind, TypeDecl,
+    Variant, Word,
+};
+use crate::data::RESERVED;
 use crate::format::{self, Piece};
 use crate::types::{FuncType, Kind, StackType, Type, VarSet};
 use crate::Error;
@@ -210,7 +218,8 @@ fn tokenize(chars: &str) -> Vec<Tok> {
 //
 // `#;` comments out what follows it: a word, a number, a string, or a
 // bracketed scope with everything in it, together with the type declared for
-// it if there is one (`#; x : num`); or an operator (`;`, `|`, `.`, `\`, `!`,
+// it if there is one (`#; x : num`); a whole `#type name {...}`, `#struct
+// name {...}` or `#match {...}`; or an operator (`;`, `|`, `.`, `\`, `!`,
 // `:`, `->`), alone.  What follows `#; #;` is whatever follows the comment
 // made by the second `#;`, so that comments out two things.
 //
@@ -258,6 +267,21 @@ fn skip_group(toks: &[Tok], open: usize) -> std::result::Result<usize, String> {
 /// and its type declaration, or the operator there.
 fn skip_node(toks: &[Tok], i: usize) -> std::result::Result<usize, String> {
     let mut next = match toks.get(i) {
+        // a declaration, a `#struct` or a `#match` goes as a whole
+        Some(Tok::Word(w)) if w == "#type" || w == "#struct" => {
+            let named = match toks.get(i + 1) {
+                Some(Tok::Word(_)) => Some(i + 2),
+                Some(Tok::OpenParen) if w == "#type" => Some(skip_group(toks, i + 1)?),
+                _ => None,
+            };
+            match named {
+                Some(j) if toks.get(j) == Some(&Tok::OpenBlock) => skip_group(toks, j)?,
+                _ => i + 1,
+            }
+        }
+        Some(Tok::Word(w)) if w == "#match" && toks.get(i + 1) == Some(&Tok::OpenBlock) => {
+            skip_group(toks, i + 1)?
+        }
         Some(Tok::Word(_) | Tok::Number(_) | Tok::Str(_) | Tok::Bad(_)) => i + 1,
         // an operator goes alone: what it applied to stays
         Some(
@@ -325,7 +349,7 @@ fn string(text: &str) -> Result<Node> {
         [Piece::Text(plain)] => Lit::Str(plain.clone()),
         _ => Lit::Fmt(text.to_string()),
     };
-    Ok(Node::Literal(Literal { val, ty: Type::atom("str") }))
+    Ok(Node::Literal(Literal { val, ty: None }))
 }
 
 /// What a line turned out to be.
@@ -385,11 +409,25 @@ struct LineState {
     stops: Stops,
     /// the items of the statement being read
     items: Vec<Node>,
+    /// Is the line the value of a field of a `#struct`, or the value of a
+    /// binding or the right-hand side of a `|` directly in one?  Such a line
+    /// also ends at the name of the next field (a word followed by `:`).
+    field: bool,
 }
 
 impl LineState {
     fn new(stops: Stops) -> LineState {
-        LineState { pending: Vec::new(), stops, items: Vec::new() }
+        LineState { pending: Vec::new(), stops, items: Vec::new(), field: false }
+    }
+
+    /// A line inside `self` that is not in brackets of its own.
+    fn inner(&self, stops: Stops) -> LineState {
+        LineState { field: self.field, ..LineState::new(stops) }
+    }
+
+    /// The value of a field of a `#struct`.
+    fn value() -> LineState {
+        LineState { field: true, ..LineState::new(Stops::Nothing) }
     }
 
     /// What the line is, now that `tok` has ended it.
@@ -411,6 +449,13 @@ enum Wait {
     Lambda { arg: Word },
     /// The right-hand side of a `|`.
     Pipe,
+    /// The contents of the quote of an arm of a `#match`, like those of a
+    /// bracket.  `arms` are the arms before it and `ctor` is the constructor
+    /// it is for (none for `#else`).
+    Arm { arms: Vec<Arm>, ctor: Option<String>, args: Option<Vec<Node>> },
+    /// The value of the field `field` of a `#struct` of `ctor`; `done` are
+    /// the fields before it with their values.
+    Field { ctor: String, done: Vec<(String, Node)>, field: String },
 }
 
 /// A line that is waiting for a line inside it to end.
@@ -446,7 +491,7 @@ fn scope(kind: ScopeKind, args: Vec<Node>, body: Line, tok: &Tok) -> Result<Node
     let (close, shown) = match kind {
         ScopeKind::Quote => (Tok::CloseQuote, ']'),
         ScopeKind::Paren => (Tok::CloseParen, ')'),
-        ScopeKind::Block => (Tok::CloseBlock, '}'),
+        ScopeKind::Block | ScopeKind::Value => (Tok::CloseBlock, '}'),
     };
     if *tok != close {
         return syntax(format!("Expected '{}', saw '{}'", shown, tok));
@@ -462,9 +507,35 @@ fn scope(kind: ScopeKind, args: Vec<Node>, body: Line, tok: &Tok) -> Result<Node
     Ok(Node::scope(kind, words, body))
 }
 
+/// `#struct ctor {field : value ...}` as code: the values, each in a scope
+/// of its own, run from the last one written to the first, like the
+/// arguments of a call, and are then made into a value of the constructor.
+fn build(ctor: String, fields: Vec<(String, Node)>) -> Node {
+    let (names, values): (Vec<String>, Vec<Node>) = fields.into_iter().unzip();
+    let mut items = vec![Node::Build(Build { ctor, fields: names })];
+    items.extend(values);
+    nodeify(items).expect("there is at least the constructor")
+}
+
+/// A name that a declaration or a `#struct` gives to something.
+fn plain_name(tok: Tok, what: &str) -> Result<String> {
+    match tok {
+        Tok::Word(w) if RESERVED.contains(&w.as_str()) => {
+            syntax(format!("{} is a reserved word and cannot be {}", w, what))
+        }
+        Tok::Word(w) if is_value_var(&w) => {
+            syntax(format!("{} is a type variable and cannot be {}", w, what))
+        }
+        Tok::Word(w) => Ok(w),
+        tok => syntax(format!("Expected {}, saw '{}'", what, tok)),
+    }
+}
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// the type declarations read so far
+    decls: Vec<TypeDecl>,
 }
 
 impl Parser {
@@ -483,9 +554,14 @@ impl Parser {
 
     // Type declarations
     //
-    //   type  := name | func
+    //   type  := name | func | app
     //   func  := '(' ['forall' var+ '.'] stack '->' stack ')'
-    //   stack := rowvar (name | func)*
+    //   stack := rowvar type*
+    //   app   := '(' name type* ')'
+    //
+    // `app` is a declared type with a type for each of its parameters.  It
+    // starts like a function type, and is told from one when the bracket
+    // closes with no `->` before it.
     //
     // A stack is written top first, like the arguments of a call, and stored
     // bottom first (see types.rs).  A name beginning with ' is a value type
@@ -540,30 +616,37 @@ impl Parser {
                     func = self.open_func()?;
                 }
                 // anything else ends the stack
-                tok => match func.input.take() {
-                    None => {
-                        if tok != Tok::ArgArrow {
-                            return syntax("Invalid type declaration: expected '->'");
+                tok => {
+                    let ty = match func.input.take() {
+                        None if tok == Tok::CloseParen && func.quantified.is_none() => {
+                            // no `->`: a declared type and its arguments
+                            Type::app(&func.row, std::mem::take(&mut func.items))
                         }
-                        func.input = Some(func.stack());
-                        func.row = self.parse_row(None)?;
-                    }
-                    Some(input) => {
-                        if tok != Tok::CloseParen {
-                            return syntax("Invalid type declaration: expected ')'");
+                        None => {
+                            if tok != Tok::ArgArrow {
+                                return syntax("Invalid type declaration: expected '->'");
+                            }
+                            func.input = Some(func.stack());
+                            func.row = self.parse_row(None)?;
+                            continue;
                         }
-                        let ftype = FuncType { input, output: func.stack() };
-                        let ty = match func.quantified.take() {
-                            Some(vars) => Type::forall(vars, ftype),
-                            None => Type::func(ftype),
-                        };
-                        func = match outer.pop() {
-                            Some(func) => func,
-                            None => return Ok(ty),
-                        };
-                        func.items.push(ty);
-                    }
-                },
+                        Some(input) => {
+                            if tok != Tok::CloseParen {
+                                return syntax("Invalid type declaration: expected ')'");
+                            }
+                            let ftype = FuncType { input, output: func.stack() };
+                            match func.quantified.take() {
+                                Some(vars) => Type::forall(vars, ftype),
+                                None => Type::func(ftype),
+                            }
+                        }
+                    };
+                    func = match outer.pop() {
+                        Some(func) => func,
+                        None => return Ok(ty),
+                    };
+                    func.items.push(ty);
+                }
             }
         }
     }
@@ -580,6 +663,9 @@ impl Parser {
     /// of its value.
     fn parse_binder(&mut self) -> Result<(Word, Tok)> {
         let mut arg = match self.next()? {
+            Tok::Word(w) if RESERVED.contains(&w.as_str()) => {
+                return syntax(format!("{} is a reserved word and cannot be bound", w))
+            }
             Tok::Word(w) => Word { val: w, ty: None },
             tok => return syntax(format!("Missing lambda argument: {}", tok)),
         };
@@ -589,6 +675,129 @@ impl Parser {
             tok = self.next()?;
         }
         Ok((arg, tok))
+    }
+
+    /// Is the next token a `:`?
+    fn colon_next(&self) -> bool {
+        self.toks.get(self.pos) == Some(&Tok::Type)
+    }
+
+    // Type declarations
+    //
+    //   decl    := '#type' head '{' variant ('|' variant)* '}'
+    //   head    := name | '(' name var* ')'
+    //   variant := [name] field*
+    //   field   := name ':' type | type
+    //
+    // The first word of a variant is the name of its constructor, unless a
+    // `:` follows it: then it is the name of a field, and the constructor,
+    // which must be the only one, has the name of the type.
+
+    /// A type declaration, after `#type`.
+    fn parse_decl(&mut self) -> Result<TypeDecl> {
+        let mut params = Vec::new();
+        let name = match self.next()? {
+            Tok::OpenParen => {
+                let name = plain_name(self.next()?, "the name of a type")?;
+                loop {
+                    match self.next()? {
+                        Tok::Word(w) if is_value_var(&w) => params.push(w),
+                        Tok::CloseParen => break,
+                        tok => {
+                            return syntax(format!(
+                                "Invalid #type declaration: expected a type parameter \
+                                 (written 'name) or ')', saw '{}'",
+                                tok
+                            ))
+                        }
+                    }
+                }
+                name
+            }
+            tok => plain_name(tok, "the name of a type")?,
+        };
+        match self.next()? {
+            Tok::OpenBlock => {}
+            tok => {
+                return syntax(format!(
+                    "Invalid #type declaration: expected '{{' after {}, saw '{}'",
+                    name, tok
+                ))
+            }
+        }
+        let mut variants: Vec<Variant> = Vec::new();
+        loop {
+            let mut ctor: Option<String> = None;
+            let mut fields: Vec<Field> = Vec::new();
+            let mut empty = true;
+            let end = loop {
+                match self.next()? {
+                    Tok::Word(w) if self.colon_next() => {
+                        let field = plain_name(Tok::Word(w), "the name of a field")?;
+                        self.pos += 1;
+                        fields.push(Field { name: Some(field), ty: self.parse_type()? });
+                    }
+                    Tok::Word(w) if empty => {
+                        ctor = Some(plain_name(Tok::Word(w), "the name of a constructor")?);
+                    }
+                    Tok::Word(w) => fields.push(Field { name: None, ty: Type::atom(&w) }),
+                    Tok::OpenParen => fields.push(Field { name: None, ty: self.parse_func()? }),
+                    tok @ (Tok::Pipe | Tok::CloseBlock) => break tok,
+                    tok => return syntax(format!("Invalid #type declaration: '{}'", tok)),
+                }
+                empty = false;
+            };
+            let last = end == Tok::CloseBlock;
+            let ctor = match ctor {
+                Some(ctor) => ctor,
+                None if empty => {
+                    return syntax(format!(
+                        "Invalid #type declaration: a constructor of {} is missing",
+                        name
+                    ))
+                }
+                // fields alone: a struct, whose constructor is called as the
+                // type is
+                None if last && variants.is_empty() => name.clone(),
+                None => {
+                    return syntax(format!(
+                        "Invalid #type declaration: each constructor of {} needs a name",
+                        name
+                    ))
+                }
+            };
+            variants.push(Variant { name: ctor, fields });
+            if last {
+                return Ok(TypeDecl { name, params, variants });
+            }
+        }
+    }
+
+    /// The start of an arm of a `#match`: the constructor (nothing for
+    /// `#else`) and the opening bracket of the code.
+    fn arm_header(&mut self, arms: &[Arm]) -> Result<Option<String>> {
+        if arms.last().map_or(false, |arm| arm.ctor.is_none()) {
+            return syntax("#else must be the last arm of a #match");
+        }
+        let ctor = match self.next()? {
+            Tok::Word(w) if w == "#else" => None,
+            Tok::CloseBlock if arms.is_empty() => return syntax("A #match needs at least one arm"),
+            tok => Some(plain_name(tok, "the name of a constructor")?),
+        };
+        match self.next()? {
+            Tok::OpenQuote => Ok(ctor),
+            tok => syntax(format!("Expected '[' after {} in a #match, saw '{}'", shown(&ctor), tok)),
+        }
+    }
+
+    /// The start of a field of a `#struct`, whose name is `tok`: the name,
+    /// with the `:` after it passed.
+    fn field_header(&mut self, tok: Tok) -> Result<String> {
+        let field = plain_name(tok, "the name of a field")?;
+        match self.next()? {
+            Tok::Type => Ok(field),
+            tok => syntax(format!("Expected ':' after the field {}, saw '{}'", field, tok)),
+        }
     }
 
     /// Parses the whole source.
@@ -605,7 +814,9 @@ impl Parser {
             // does the token end the line?
             let closes =
                 matches!(tok, Tok::CloseQuote | Tok::CloseBlock | Tok::CloseParen | Tok::Eof);
-            if closes || line.stops.has(&tok) || tok == Tok::ArgArrow {
+            // (in the value of a field, the name of the next field ends it)
+            let field = line.field && matches!(tok, Tok::Word(_)) && self.colon_next();
+            if closes || field || line.stops.has(&tok) || tok == Tok::ArgArrow {
                 // an argument list is the first thing in its scope
                 if tok == Tok::ArgArrow && !line.pending.is_empty() {
                     return syntax("Unexpected '->'");
@@ -656,15 +867,108 @@ impl Parser {
                             join(SeqKind::Pipe, std::mem::take(&mut line.items), right.code()?);
                         continue;
                     }
+                    (Wait::Arm { arms, ctor, args: None }, Line::Args(args)) => {
+                        let wait = Wait::Arm { arms, ctor, args: Some(args) };
+                        outer.push(Suspended { line, wait });
+                        line = LineState::new(Stops::Nothing);
+                    }
+                    (Wait::Arm { mut arms, ctor, args }, body) => {
+                        // the arm is written as a quote and runs in place
+                        let (args, body) =
+                            match scope(ScopeKind::Quote, args.unwrap_or_default(), body, &tok)? {
+                                Node::Scope(s) => {
+                                    let (_, args, body) = s.into_parts();
+                                    (args, body)
+                                }
+                                _ => unreachable!("a scope was built"),
+                            };
+                        let body = Scope { kind: ScopeKind::Block, args, body: body.map(Box::new) };
+                        arms.push(Arm { ctor, body });
+                        match self.next()? {
+                            Tok::Pipe => {
+                                let ctor = self.arm_header(&arms)?;
+                                let wait = Wait::Arm { arms, ctor, args: None };
+                                outer.push(Suspended { line, wait });
+                                line = LineState::new(Stops::Nothing);
+                            }
+                            Tok::CloseBlock => line.items.push(Node::Match(Match { arms })),
+                            tok => {
+                                return syntax(format!(
+                                    "Expected '|' or '}}' after an arm of a #match, saw '{}'",
+                                    tok
+                                ))
+                            }
+                        }
+                    }
+                    (Wait::Field { ctor, mut done, field }, value) => {
+                        let value = match value.code()? {
+                            Some(value) => value,
+                            None => return syntax(format!("Missing value for the field {}", field)),
+                        };
+                        done.push((field, Node::scope(ScopeKind::Value, Vec::new(), Some(value))));
+                        match tok {
+                            Tok::CloseBlock => line.items.push(build(ctor, done)),
+                            Tok::Word(_) => {
+                                let field = self.field_header(tok)?;
+                                outer.push(Suspended { line, wait: Wait::Field { ctor, done, field } });
+                                line = LineState::value();
+                            }
+                            tok => return syntax(format!("Expected '}}', saw '{}'", tok)),
+                        }
+                    }
                 }
                 tok = self.next()?;
                 continue;
             }
             match tok {
+                Tok::Word(w) if w == "#type" => {
+                    if !outer.is_empty() || !line.items.is_empty() {
+                        return syntax(
+                            "A #type declaration must be a statement of its own, outside all \
+                             brackets",
+                        );
+                    }
+                    let decl = self.parse_decl()?;
+                    self.decls.push(decl);
+                }
+                Tok::Word(w) if w == "#match" => {
+                    match self.next()? {
+                        Tok::OpenBlock => {}
+                        tok => return syntax(format!("Expected '{{' after #match, saw '{}'", tok)),
+                    }
+                    let ctor = self.arm_header(&[])?;
+                    let wait = Wait::Arm { arms: Vec::new(), ctor, args: None };
+                    outer.push(Suspended { line, wait });
+                    line = LineState::new(Stops::Nothing);
+                }
+                Tok::Word(w) if w == "#struct" => {
+                    let ctor = plain_name(self.next()?, "the name of a constructor")?;
+                    match self.next()? {
+                        Tok::OpenBlock => {}
+                        tok => {
+                            return syntax(format!(
+                                "Expected '{{' after #struct {}, saw '{}'",
+                                ctor, tok
+                            ))
+                        }
+                    }
+                    match self.next()? {
+                        Tok::CloseBlock => line.items.push(build(ctor, Vec::new())),
+                        first => {
+                            let field = self.field_header(first)?;
+                            let wait = Wait::Field { ctor, done: Vec::new(), field };
+                            outer.push(Suspended { line, wait });
+                            line = LineState::value();
+                        }
+                    }
+                }
+                Tok::Word(w) if w == "#else" => {
+                    return syntax("#else can only begin the last arm of a #match")
+                }
                 Tok::Word(w) => line.items.push(Node::Word(Word { val: w, ty: None })),
                 Tok::Number(n) => line
                     .items
-                    .push(Node::Literal(Literal { val: Lit::Num(n), ty: Type::atom("num") })),
+                    .push(Node::Literal(Literal { val: Lit::Num(n), ty: None })),
                 Tok::Str(s) => line.items.push(string(&s)?),
                 Tok::OpenQuote | Tok::OpenParen | Tok::OpenBlock => {
                     let kind = match tok {
@@ -681,18 +985,25 @@ impl Parser {
                         return syntax("Nothing to type");
                     }
                     let ty = self.parse_type()?;
-                    match line.items.last_mut() {
-                        Some(Node::Word(w)) => w.ty = Some(ty),
-                        Some(Node::Literal(l)) => l.ty = ty,
-                        // nothing reads the declared type of other code
-                        _ => {}
+                    match line.items.pop() {
+                        Some(Node::Word(mut w)) => {
+                            w.ty = Some(ty);
+                            line.items.push(Node::Word(w));
+                        }
+                        Some(Node::Literal(mut l)) => {
+                            l.ty = Some(ty);
+                            line.items.push(Node::Literal(l));
+                        }
+                        Some(code) => line.items.push(Node::typed(code, ty)),
+                        None => unreachable!("there is something to type"),
                     }
                 }
                 Tok::Lambda | Tok::Bind => {
                     // the bound value is the rest of this line
                     let (arg, first) = self.parse_binder()?;
+                    let value = line.inner(Stops::Seq);
                     outer.push(Suspended { line, wait: Wait::Lambda { arg } });
-                    line = LineState::new(Stops::Seq);
+                    line = value;
                     tok = first;
                     continue;
                 }
@@ -702,19 +1013,24 @@ impl Parser {
                     line.stops = Stops::Nothing;
                 }
                 Tok::Pipe => {
+                    let right = line.inner(Stops::SeqOrPipe);
                     outer.push(Suspended { line, wait: Wait::Pipe });
-                    line = LineState::new(Stops::SeqOrPipe);
+                    line = right;
                 }
                 Tok::Method => {
-                    let receiver = match nodeify(std::mem::take(&mut line.items)) {
+                    // the receiver is what is written just before the dot
+                    let receiver = match line.items.pop() {
                         Some(node) => node,
                         None => return syntax("Missing method receiver"),
                     };
                     let name = match self.next()? {
+                        Tok::Word(w) if RESERVED.contains(&w.as_str()) => {
+                            return syntax(format!("{} is a reserved word and cannot be called", w))
+                        }
                         Tok::Word(w) => w,
                         _ => return syntax("Missing method name"),
                     };
-                    line.items = vec![Node::sequence(SeqKind::Method, receiver, Node::word(&name))];
+                    line.items.push(Node::sequence(SeqKind::Method, receiver, Node::word(&name)));
                 }
                 // the tokens that end a line were dealt with above; the
                 // others never leave next() or strip_comments()
@@ -775,7 +1091,19 @@ fn is_value_var(name: &str) -> bool {
     name.starts_with('\'')
 }
 
-/// Parses a program.  An empty program is `None`.
+/// The name of an arm of a `#match`.
+fn shown(ctor: &Option<String>) -> &str {
+    ctor.as_deref().unwrap_or("#else")
+}
+
+/// Parses a program: its type declarations and its code.
+pub fn parse_program(input: &str) -> Result<Program> {
+    let mut parser = Parser { toks: strip_comments(tokenize(input)), pos: 0, decls: Vec::new() };
+    let code = parser.parse_program()?;
+    Ok(Program { types: parser.decls, code })
+}
+
+/// Parses the code of a program.  An empty program is `None`.
 pub fn parse(input: &str) -> Result<Option<Node>> {
-    Parser { toks: strip_comments(tokenize(input)), pos: 0 }.parse_program()
+    Ok(parse_program(input)?.code)
 }

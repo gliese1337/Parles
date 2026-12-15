@@ -13,11 +13,14 @@
 //! closure stored in the environment it closes over, a cycle that reference
 //! counting never frees: the environment of each scope that defines a
 //! recursive word lives until the machine exits.
+//!
+//! A value of a declared type is its constructor and its fields.  Such
+//! values cannot be changed, so they never form a cycle.
 
 use crate::ast::Lit;
 use crate::base64;
 use crate::format::{self, ArgType, Piece};
-use crate::program::{Arg, Dest, Instr, Op, Quotation};
+use crate::program::{Arg, CtorDef, Dest, Instr, Op, Quotation};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -35,33 +38,83 @@ pub struct Env {
     vars: RefCell<Vec<Value>>,
 }
 
-/// Environments form chains as long as closures are nested (and values in
-/// them can hold further chains), so an environment that is no longer
-/// reachable is taken apart from a work list and not by recursion.
-impl Drop for Env {
-    fn drop(&mut self) {
-        /// Moves what an environment holds to the work list, if freeing it
-        /// here would free more environments in turn.
-        fn detach(env: &mut Env, work: &mut Vec<Rc<Env>>) {
-            let last = |e: &Rc<Env>| Rc::strong_count(e) == 1;
-            if env.parent.as_ref().map_or(false, last) {
-                work.extend(env.parent.take());
+/// A value of a declared type.
+pub struct Data {
+    ctor: Rc<CtorDef>,
+    fields: Vec<Value>,
+}
+
+// Environments form chains as long as closures are nested, values of
+// declared types hold each other as deep as the program builds them (a list
+// is as deep as it is long), and each can hold the other.  So what is no
+// longer reachable is taken apart from a work list and not by recursion.
+
+/// Something that nothing may refer to any more.
+enum Garbage {
+    Env(Rc<Env>),
+    Data(Rc<Data>),
+}
+
+/// Moves what `value` holds to the work list, if freeing it here would free
+/// more in turn.
+fn detach(value: &mut Value, work: &mut Vec<Garbage>) {
+    let last = match value {
+        Value::Clos(_, env) => Rc::strong_count(env) == 1,
+        Value::Data(data) => Rc::strong_count(data) == 1 && !data.fields.is_empty(),
+        _ => false,
+    };
+    if last {
+        match std::mem::replace(value, Value::None) {
+            Value::Clos(_, env) => work.push(Garbage::Env(env)),
+            Value::Data(data) => work.push(Garbage::Data(data)),
+            _ => {}
+        }
+    }
+}
+
+fn detach_env(env: &mut Env, work: &mut Vec<Garbage>) {
+    if env.parent.as_ref().map_or(false, |e| Rc::strong_count(e) == 1) {
+        work.extend(env.parent.take().map(Garbage::Env));
+    }
+    for value in env.vars.get_mut().iter_mut() {
+        detach(value, work);
+    }
+}
+
+fn dismantle(mut work: Vec<Garbage>) {
+    while let Some(garbage) = work.pop() {
+        match garbage {
+            Garbage::Env(env) => {
+                if let Ok(mut env) = Rc::try_unwrap(env) {
+                    detach_env(&mut env, &mut work);
+                }
             }
-            for value in env.vars.get_mut().iter_mut() {
-                if matches!(value, Value::Clos(_, e) if last(e)) {
-                    if let Value::Clos(_, e) = std::mem::replace(value, Value::None) {
-                        work.push(e);
+            Garbage::Data(data) => {
+                if let Ok(mut data) = Rc::try_unwrap(data) {
+                    for value in &mut data.fields {
+                        detach(value, &mut work);
                     }
                 }
             }
         }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
         let mut work = Vec::new();
-        detach(self, &mut work);
-        while let Some(env) = work.pop() {
-            if let Ok(mut env) = Rc::try_unwrap(env) {
-                detach(&mut env, &mut work);
-            }
+        detach_env(self, &mut work);
+        dismantle(work);
+    }
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        for value in &mut self.fields {
+            detach(value, &mut work);
         }
+        dismantle(work);
     }
 }
 
@@ -75,6 +128,8 @@ pub enum Value {
     Quot(usize),
     /// a quotation and its access link
     Clos(usize, Rc<Env>),
+    /// a value of a declared type
+    Data(Rc<Data>),
 }
 
 /// Values print as Python prints them, which is the format of the tests'
@@ -87,8 +142,42 @@ impl fmt::Display for Value {
             Value::Str(s) => write!(f, "{}", s),
             Value::Quot(_) => write!(f, "<quotation>"),
             Value::Clos(..) => write!(f, "<closure>"),
+            Value::Data(_) => write!(f, "{}", shown(self)),
         }
     }
+}
+
+/// A value as the final stack shows it: a string quoted, and a value of a
+/// declared type as its constructor followed by its fields, in brackets if
+/// it has any: `(cons 1 (cons 2 nil))`.  (Without recursion: a value can be
+/// as deep as the program made it.)
+fn shown(value: &Value) -> String {
+    enum Piece<'a> {
+        Value(&'a Value),
+        Text(&'static str),
+    }
+    let mut out = String::new();
+    let mut work = vec![Piece::Value(value)];
+    while let Some(piece) = work.pop() {
+        match piece {
+            Piece::Text(text) => out.push_str(text),
+            Piece::Value(Value::Str(s)) => out.push_str(&quoted(s)),
+            Piece::Value(Value::Data(data)) if data.fields.is_empty() => {
+                out.push_str(&data.ctor.name)
+            }
+            Piece::Value(Value::Data(data)) => {
+                out.push('(');
+                out.push_str(&data.ctor.name);
+                work.push(Piece::Text(")"));
+                for field in data.fields.iter().rev() {
+                    work.push(Piece::Value(field));
+                    work.push(Piece::Text(" "));
+                }
+            }
+            Piece::Value(value) => out.push_str(&value.to_string()),
+        }
+    }
+    out
 }
 
 /// A string as a Python literal.
@@ -118,13 +207,7 @@ fn quoted(s: &str) -> String {
 
 /// A stack as a Python list, strings quoted.
 pub fn format_stack(stack: &[Value]) -> String {
-    let items: Vec<String> = stack
-        .iter()
-        .map(|v| match v {
-            Value::Str(s) => quoted(s),
-            v => v.to_string(),
-        })
-        .collect();
+    let items: Vec<String> = stack.iter().map(shown).collect();
     format!("[{}]", items.join(", "))
 }
 
@@ -190,6 +273,13 @@ fn int(v: &Value) -> Result<i64, String> {
     }
 }
 
+fn data(v: &Value) -> Result<&Data, String> {
+    match v {
+        Value::Data(data) => Ok(data),
+        v => Err(format!("expected a value of a declared type, found {}", v)),
+    }
+}
+
 fn truth(b: bool) -> Value {
     Value::Int(b as i64)
 }
@@ -204,9 +294,54 @@ fn divmod(a: i64, b: i64) -> Result<(i64, i64), String> {
     Ok(if r != 0 && (r < 0) != (b < 0) { (q - 1, r + b) } else { (q, r) })
 }
 
+/// A compiled program, as loaded.
+pub struct Program {
+    pub quots: Vec<Quotation>,
+    /// the index of the quotation to start in
+    pub entry: usize,
+    /// the constructors of the declared types, by number
+    pub ctors: Vec<CtorDef>,
+}
+
+/// For each instruction of a quotation, and for the place after the last:
+/// does going on from there end the quotation with nothing else done?  It
+/// does at the end, and at a jump to somewhere it does.  A call made just
+/// before such a place needs nothing of its frame afterwards.
+fn endings(instrs: &[Instr]) -> Vec<bool> {
+    let n = instrs.len();
+    let mut ends = vec![false; n + 1];
+    ends[n] = true;
+    for i in (0..n).rev() {
+        if let (Op::Jmp, Arg::Const(Lit::Num(offset))) = (instrs[i].op, &instrs[i].arg1) {
+            // (a jump backwards is left alone: where it leads is not known
+            // yet, and the compiler makes none)
+            let to = usize::try_from(i as i64 + 1 + offset).ok().filter(|to| *to > i && *to <= n);
+            ends[i] = to.map_or(false, |to| ends[to]);
+        }
+    }
+    ends
+}
+
+/// Runs a program that declares no types.  What it prints goes to `out`.
+/// Returns the final stack, top first.
+pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Vec<Value>, String> {
+    execute(prog, entry, &[], out)
+}
+
 /// Runs a program.  What it prints goes to `out`.  Returns the final stack,
 /// top first.
-pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Vec<Value>, String> {
+pub fn run_program<W: Write>(program: &Program, out: &mut W) -> Result<Vec<Value>, String> {
+    execute(&program.quots, program.entry, &program.ctors, out)
+}
+
+fn execute<W: Write>(
+    prog: &[Quotation],
+    entry: usize,
+    ctors: &[CtorDef],
+    out: &mut W,
+) -> Result<Vec<Value>, String> {
+    let ctors: Vec<Rc<CtorDef>> = ctors.iter().cloned().map(Rc::new).collect();
+    let ends: Vec<Vec<bool>> = prog.iter().map(|q| endings(&q.instrs)).collect();
     // set up the global environment
     let genv = Rc::new(Env {
         parent: None,
@@ -315,7 +450,7 @@ pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Ve
                     Value::Clos(quot, penv) => (quot, penv),
                     v => return Err(format!("expected a closure, found {}", v)),
                 };
-                if ip >= instrs.len() {
+                if ends[frame.quot][ip] {
                     // tail call- don't save the current frame
                     *frame = Frame::new(prog, quot, penv, frame.r_ip)?;
                 } else {
@@ -326,6 +461,36 @@ pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Ve
                 continue;
             }
             Op::Pop => stack.pop().ok_or("stack underflow")?,
+            Op::New => {
+                let ctor = usize::try_from(int(&v1)?).ok().and_then(|id| ctors.get(id));
+                let ctor = ctor.ok_or_else(|| format!("no constructor {}", v1))?;
+                let mut fields = Vec::with_capacity(ctor.fields.len());
+                for _ in 0..ctor.fields.len() {
+                    fields.push(stack.pop().ok_or("stack underflow")?);
+                }
+                Value::Data(Rc::new(Data { ctor: ctor.clone(), fields }))
+            }
+            Op::Get => {
+                let value = data(&v1)?;
+                let name = usize::try_from(int(&v2)?).ok();
+                let at = value.ctor.fields.iter().position(|field| name.is_some() && *field == name);
+                match at.and_then(|at| value.fields.get(at)) {
+                    Some(field) => field.clone(),
+                    None => return Err(format!("{} has no field number {}", value.ctor.name, v2)),
+                }
+            }
+            Op::Fld => {
+                let value = data(&v1)?;
+                let at = usize::try_from(int(&v2)?).ok();
+                match at.and_then(|at| value.fields.get(at)) {
+                    Some(field) => field.clone(),
+                    None => return Err(format!("{} has no field at {}", value.ctor.name, v2)),
+                }
+            }
+            Op::Jtag => {
+                ip = jump(ip, data(&v1)?.ctor.tag as i64)?;
+                Value::None
+            }
         };
 
         // store
@@ -409,19 +574,40 @@ fn parse_instr(line: &str) -> Result<Instr, String> {
     Ok(Instr { dest, op, arg1, arg2 })
 }
 
-/// Reads a serialized program: its quotations and its entry point.
+/// A line that lists a constructor: `d name place field...`.
+fn parse_ctor(line: &str) -> Result<CtorDef, String> {
+    let mut parts = line.split(' ').skip(1);
+    let name = parts.next().filter(|name| !name.is_empty());
+    let name = name.ok_or_else(|| format!("invalid constructor: {}", line))?.to_string();
+    let tag = number(parts.next().ok_or_else(|| format!("invalid constructor: {}", line))?)?;
+    let fields: Result<Vec<Option<usize>>, String> =
+        parts.map(|field| if field == "-" { Ok(None) } else { number(field).map(Some) }).collect();
+    Ok(CtorDef { name, tag, fields: fields? })
+}
+
+/// Reads a serialized program that declares no types: its quotations and its
+/// entry point.
 pub fn load(text: &str) -> Result<(Vec<Quotation>, usize), LoadError> {
+    let program = load_program(text)?;
+    Ok((program.quots, program.entry))
+}
+
+/// Reads a serialized program.
+pub fn load_program(text: &str) -> Result<Program, LoadError> {
     let mut lines = text.lines();
     let first = lines.next().ok_or(LoadError::NoProgram)?;
     let invalid = |n: usize, m: String| LoadError::Invalid(format!("line {}: {}", n, m));
     let entry: usize = number(first.trim()).map_err(|m| invalid(1, m))?;
     let mut quots: Vec<Quotation> = Vec::new();
+    let mut ctors: Vec<CtorDef> = Vec::new();
     for (i, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('q') {
+        if line.starts_with("d ") {
+            ctors.push(parse_ctor(line).map_err(|m| invalid(i + 2, m))?);
+        } else if line.starts_with('q') {
             let sizes: Result<Vec<usize>, String> = line.split(' ').skip(1).map(number).collect();
             match sizes.map_err(|m| invalid(i + 2, m))?[..] {
                 [rsize, vsize, dskip] => quots.push(Quotation {
@@ -444,5 +630,5 @@ pub fn load(text: &str) -> Result<(Vec<Quotation>, usize), LoadError> {
     if entry >= quots.len() {
         return Err(LoadError::Invalid(format!("no quotation {} to start in", entry)));
     }
-    Ok((quots, entry))
+    Ok(Program { quots, entry, ctors })
 }

@@ -48,7 +48,9 @@ Parles has one more bit of more specialized sequencing sugar: the `.`, or method
 
 Also like the `|` operator, the `.` operator imposes some type restrictions: the receiver (whatever comes before the dot- the thing that you're calling a method on) must take no arguments and produce exactly one output, while the method call must take at last one argument (the receiver, self, or 'this' argument). Unlike the other sequencing operators, though, `.` comes with syntactic restrictions: it cannot occur at the beginning or end of a scope (i.e., there must be a receiver expression before it and a method to call after it, not a block or file boundary), and the method must be a single word, not a block, string, or any other expression. Violating those restrictions is a parse error.
 
-The receiver, however, can be any arbitrary expression of the correct type, thus allowing for method chaining (i.e., `foo.bar(baz).qux(fred)`). The receiver is taken to be everything to the left of the `.` operator up to the last `;`, `|`, or opening block boundary. The re-writing action of the `.` operator can thus be simply described as moving a single word to its right leftwards to the last other sequencing operator or opening block boundary.
+The receiver is the one thing written just before the dot: a word, a number, a string, a bracketed scope, or another method call. The dot binds tighter than anything else, so in `+ p.x p.y` the two receivers are `p` and `p`, and the sum is of `x p` and `y p`. Calls chain to the left, `foo.bar.qux` being `qux (bar foo)`, and a receiver that is more than one thing goes in brackets: `(foo.bar baz).qux fred` is `qux (bar foo baz) fred`. The re-writing action of the `.` operator can thus be simply described as swapping the word to its right with the one thing to its left.
+
+(In the original implementation the receiver is everything to the left of the dot, back to the last `;`, `|` or opening bracket.)
 
 Non-Argument Variables
 =====
@@ -139,6 +141,15 @@ Inside a type declaration, a row variable is any ordinary name in the first posi
 
 A declaration on a word is a signature. The quote must really be as general as the signature claims, so declaring `[a b -> b a]` as `(A 'x 'y -> A 'x 'y)` is an error, and so is declaring `[+ 1]` as `(A 'x -> A 'x)`.
 
+A type can also be declared for a piece of code where it is used, by writing `: type` after it. The code is the one thing before the colon: a word, a number, a string, a bracketed scope or a method call. Such a declaration is checked, and an error if the code does not have the type:
+
+    + 1 (* 2 3) : num
+    "five" : num                    _error_
+    dup : (A num -> A num num) 1    dup _, used on a number_
+    [+ 1] : (A num -> A num)
+
+A type that is not a function type says what the code leaves: exactly one value of that type, with nothing taken from the stack. A function type is the type of the function, which for code that runs where it is written (a word like `dup`, a block, a method call) is its stack effect, and for a quote, or a variable that holds a function, is the type of that value. The variables of such a declaration stand for whatever fits, so it can say less than is known (`x : any`) but not something false.
+
 Function Arguments
 =====
 
@@ -212,6 +223,101 @@ A directive is `%[flags][width][.precision]conversion`.
 
 `%%` is a percent sign. The flags are `-` (pad on the right instead of the left), `0` (pad a number with zeros), `+` and space (the sign of a positive `%d`), and `#` (`0x`, `0X` or `0` in front of `%x`, `%X` or `%o`). The width is the least number of characters produced. The precision is the least number of digits of a number, or the greatest number of characters taken from a string. A width or precision of `*` is not supported, and anything else after a `%` is an error, so a literal percent sign must always be doubled.
 
+Declared Types
+=====
+
+A program can declare types of its own. A declaration is a statement that begins with `#type`, and gives the type one or more _constructors_, each with its _fields_:
+
+    #type point {x : num  y : num};
+    #type shape {circle r : num | rect w : num h : num | empty};
+    #type (list 'a) {nil | cons 'a (list 'a)};
+
+The constructors are separated by `|`. The first word of each is its name, and after it come its fields, each a type, or a name and a type as in an argument list. If the braces hold named fields and no constructor name, as in `point`, the type is a struct: it has one constructor, called as the type is.
+
+A type can have parameters, written `'a`, `'b`, and so on; it is then written in brackets wherever it is used, with a type for each parameter: `(list num)`, `(list (list str))`. A declaration may refer to itself, and to types declared before or after it.
+
+Declarations stand outside all brackets. They can be written anywhere in the program, between statements, and count for the whole of it. Declaring a type runs no code, so a declaration between two definitions does not keep them from being mutually recursive.
+
+Every name written as a type must be `num`, `str`, `bool` or a declared type; anything else is an error, in a declaration and in every other place a type can be written.
+
+A constructor is a word, like `+`. It takes its fields as arguments, in the order they were declared, and leaves the value:
+
+    rect 3 4            _a_ shape
+    cons 1 cons 2 nil   _a_ (list num)
+    [cons]              _a function:_ (A 'a (list 'a) -> A (list 'a))
+
+The values of declared types cannot be changed. The stack that a program leaves shows them as they would be written with brackets around each: `(cons 1 (cons 2 nil))`.
+
+Structs
+-----
+
+A constructor whose fields all have names can also be given them by name, in any order, with `#struct`:
+
+    \p #struct point {y : 4  x : + 1 2};
+
+Each field is given once, as `name : value`, mirroring the declaration. The value is any code that takes nothing from the stack outside it and leaves exactly one value; it runs up to the name of the next field or the closing brace. Like the arguments of a call, the values are worked out from the last one written to the first. (Because a name followed by `:` begins the next field, a word that has a type declared for it cannot stand directly in a value: put it in brackets.)
+
+`#struct` works for any constructor with named fields, not only for a struct's: `#struct rect {h : 2 w : 1}`.
+
+Fields
+-----
+
+A named field that every value of a type has, which is to say one that each of the type's constructors declares with the same type, is a word too. It takes a value of the type and leaves the field, so with the `.` operator a field reads as it does in other languages:
+
+    x p                 _is_ 3
+    p.x                 _the same_
+    + p.x p.y
+
+Being a word like any other, a field is hidden by a variable of the same name: inside `[x -> ...]`, `x` is the argument.
+
+A field of only some constructors of its type, like `r` above, is not a word. To get at it, match on the value.
+
+Several types may have a field of the same name. The word is then the field of whichever type the value has:
+
+    #type size {x : num  y : num};
+    + x point 1 2 x size 3 4
+
+Which type that is must follow from the rest of the program. Usually it does. Where it does not, as in a function that is never applied to anything, the compiler says so, and the argument needs a declared type:
+
+    [p -> x p]          _error: which_ x?
+    [p : size -> x p]
+
+A function that uses such a field without a declared type works for the one type it turns out to be used with, not for all of them: after `\getx [p -> x p]`, `getx` can be applied to points or to sizes, but not to both.
+
+Matching
+-----
+
+`#match` takes a value of a declared type off the stack and runs the code for its constructor:
+
+    \area [#match {
+        circle [r -> * 3 * r r]
+      | rect   [*]
+      | empty  [0]
+    }];
+    area rect 3 4       _is_ 12
+
+Each _arm_ is the name of a constructor and a quote. The quote is run with the fields of the value on the stack, the first on top, exactly as if they were its arguments: it can bind them, as the first arm does, or leave them where they are for the code in it, as the second does. Apart from the fields, every arm must take the same things from the stack and leave the same things, as the two branches of `if` must. The arms are code of the function they are written in, so they cost no more than the branches of a `switch` would.
+
+Since `#match {...}` is code that takes one value, it can be written wherever a function of one argument could, and the value can come from anywhere:
+
+    #match {nil [0] | cons [h t -> h]} numbers
+    numbers | #match {nil [0] | cons [h t -> h]}
+    \head [#match {nil [0] | cons [h t -> h]}]
+
+There must be an arm for every constructor of the type, unless the last arm is `#else`. That one is run for all the constructors that have no arm, and what it finds on the stack is the value itself:
+
+    \round [#match {circle [r -> #t] | #else [s -> #f]}]
+
+A recursive type and a recursive word go together:
+
+    \length [#match {nil [0] | cons [h t -> + 1 length t]}];
+    \sum [acc -> #match {nil [acc] | cons [h t -> sum + acc h t]}];
+    \map [f -> #match {nil [nil] | cons [h t -> cons call f h map f t]}]
+
+A call that is the last thing an arm does, in a function that ends with the `#match`, takes no space on the way, so `sum` goes through a list of any length; the same is true of the branches of `if`.
+
+The words `#type`, `#struct`, `#match` and `#else` are reserved: they cannot be bound as variables. `#;` before one of the first three comments out the whole declaration, struct or match.
+
 Comments
 =====
 
@@ -242,7 +348,7 @@ There are two implementations. The one in `rust/` is the one being developed; se
     cd rust && cargo build --release
     target/release/parlesc < ../tests/test8.par | target/release/parlesvm
 
-The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting" and "Comments" above (its strings are plain text with no escapes or directives), and it cannot compile a program of more than a few hundred statements.
+The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting", "Declared Types" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements.
 
     python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py
 
