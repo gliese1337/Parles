@@ -1,0 +1,33 @@
+#; "A tokenizer: reads its input and prints the tokens, one to a line."
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type token {keyword str | word str | number num | punct num};
+
+\src read;
+\n src.length;
+
+#; "and and or run both of their arguments, so the end of the input is tested for here, once"
+\at [i -> if < i n [src.char-at i] [-1]];
+\space [c -> or = c 32 or = c 10 or = c 13 = c 9];
+\digit [c -> and > c 47 < c 58];
+\stop [c -> or = c 91 or = c 93 = c 59];
+\inword [c -> not or < c 0 or space c stop c];
+\named [w -> if or = w "if" = w "call" [keyword w] [word w]];
+
+\scan [i -> scan1 i at i];
+\scan1 [i c ->
+    if < c 0 [nil]
+    [if space c [scan + i 1]
+    [if stop c [cons (punct c) scan + i 1]
+    [if = c 34 [fail "character %d: strings are not supported" i]
+    [if digit c [scannum i 0] [scanword i ""]]]]]];
+\scannum [i v -> if digit at i [scannum + i 1 + * v 10 - at i 48] [cons (number v) scan i]];
+\scanword [i w -> if inword at i [scanword + i 1 "%s%c" w at i] [cons (named w) scan i]];
+
+\show [#match {
+    keyword ["keyword %s"] | word ["word %s"] | number ["number %d"] | punct ["punct %c"]}];
+\each [#match {nil [] | cons [t rest -> print show t; each rest]}];
+\count [k -> #match {nil [k] | cons [t rest -> count + k 1 rest]}];
+
+\tokens scan 0;
+each tokens;
+"%d tokens" count 0 tokens

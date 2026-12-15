@@ -407,6 +407,18 @@ fn long_lists_run() {
     assert_eq!(shown, "13888901");
 }
 
+/// Two lists of a million items are compared, without recursion.
+#[test]
+fn long_lists_are_compared() {
+    let build = "\\build [n acc -> if = n 0 [acc] [build - n 1 cons n acc]];\n";
+    let src = format!(
+        "{}{}\\a build 1000000 nil; \\b build 1000000 nil; \\c build 1000000 cons 0 nil;\n\
+         = a b = a c = a a",
+        TYPES, build
+    );
+    assert_eq!(exec_types(src, false), "[1, 0, 1]");
+}
+
 /// A type declared for code that has a type declared for it, and so on,
 /// and a call of a method of a method call's result.
 #[test]

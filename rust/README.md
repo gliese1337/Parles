@@ -16,10 +16,22 @@ argument, and writes the compiled program to standard output. An error goes
 to standard error as `Type error: ...` or `Syntax error: ...`, with exit
 status 1.
 
-`parlesvm` reads a compiled program the same way, runs it, and prints
-`Final Stack: [...]`, top first. A failure at run time (`VM: division by
-zero`, `VM: integer overflow`, `VM: stack underflow`) goes to standard error
-after whatever the program printed, with exit status 1.
+`parlesvm [program [input]]` reads a compiled program the same way, runs it,
+and prints `Final Stack: [...]`, top first. A failure at run time (`VM:
+division by zero`, `VM: integer overflow`, `VM: stack underflow`) goes to
+standard error after whatever the program printed, with exit status 1. So
+does the message of the program's own `fail`, without the `VM:`.
+
+What the program gets from `read` is the file named as the input, or else
+what is left of standard input. That is nothing when the program itself was
+piped in, so a program that reads is run from a file, or with `-` for the
+program and a file for the input:
+
+```
+target/release/parlesc tests/programs/scan.par > scan.code
+target/release/parlesvm scan.code < tests/programs/scan.input
+target/release/parlesc tests/programs/scan.par | target/release/parlesvm - tests/programs/scan.input
+```
 
 With the environment variable `PARLES_TIME` set, `parlesc` reports the time
 each pass took on standard error.
@@ -38,11 +50,14 @@ cargo test
   program, or the compiler's message.
 * `tests/data.rs`: declared types (`#type`, constructors, fields, `#struct`,
   `#match`), in the same form, and the compiled form of a `#match`.
+* `tests/io.rs`: `read`, `length`, `char-at`, `=` and `fail`: each program
+  with its input, and what it leaves and prints or how it stops.
 * `tests/deep.rs`: programs of 10,000 statements, compiled and run on a
   thread with a 512 KiB stack.
 * `tests/programs.rs`: every program in `../tests` and in `tests/programs`,
-  through the two binaries, against its `.expected` file. `PARLES_UPDATE=1
-  cargo test` rewrites the `.expected` files. Programs that the Python
+  through the two binaries, against its `.expected` file. A program with an
+  `.input` file beside it reads that. `PARLES_UPDATE=1 cargo test` rewrites
+  the `.expected` files. Programs that the Python
   implementation cannot compile belong in `tests/programs`.
 * Unit tests in `src/format.rs`: each directive against what C prints.
 
@@ -74,6 +89,15 @@ them.
   compiles to the instruction `s = fmt "<format>`, which pops one value for
   each directive (the first directive's first) and pushes the result. A
   literal without directives is still `s = mov "<text>`.
+* `read`, `length`, `char-at` and `fail` (instructions `read`, `len`, `char`
+  and `fail`), and `=` on values of any one type, where Python's is for
+  numbers; the instruction is still `eq`. The machine keeps a string as
+  UTF-8. The first time a string that is not all ASCII is measured or
+  indexed, the offset of each of its characters is noted, so `char-at` takes
+  the same time at any position: a loop over every character of a 4,000,000
+  character input takes 4.1 s, ASCII or not, and 1.0 s for 1,000,000.
+  Comparing values of declared types does not recurse (two lists of
+  1,000,000 items compare with a 1 MiB stack).
 * `#;` comments. They are removed from the token list before parsing, so
   they cost the later passes nothing. What is removed is the node after the
   `#;`, or the operator after it, alone.
@@ -250,7 +274,11 @@ For a program that uses none of the above, the compiled program is the same
 text, byte for byte, and type errors have the same messages, so the halves
 can be mixed: `python3 ParlesCompiler.py | parlesvm` and `parlesc | python3
 ParlesVM.py` both work. The Python VM does not have the instructions `fmt`,
-`and`, `or`, `new`, `get`, `fld` and `jtag`.
+`and`, `or`, `new`, `get`, `fld`, `jtag`, `read`, `len`, `char` and `fail`.
+One kind of old program is treated differently: `=` on two values that are
+not numbers is a type error in Python, and here it is accepted if they have
+the same type, or else rejected with a message that may name the two types
+the other way round.
 
 `tools/compare.py` checks this. It runs both implementations on the type test
 cases, the programs in `../tests` and any files of extra programs (one per

@@ -1,0 +1,13 @@
+keyword if
+punct [
+word x
+number 12
+punct ]
+punct ;
+word λx
+number 7
+punct [
+keyword call
+word done
+punct ]
+Final Stack: ['12 tokens']

@@ -198,6 +198,8 @@ Comparisons produce a `bool`, and so do the words `#t` (true) and `#f` (false). 
 
 `and` and `or` are ordinary words of type `(A bool bool -> A bool)`, so both of their arguments are evaluated. To skip a computation, put it in a quote and use `if`.
 
+`<` and `>` compare numbers. `=` compares any two values of the same type, `(A 'x 'x -> A bool)`: numbers, booleans and strings are equal if they are the same; values of a declared type if they were made by the same constructor from equal fields; and functions only if they are one and the same closure, so two quotes written separately are never equal.
+
 Strings and Formatting
 =====
 
@@ -224,6 +226,26 @@ A directive is `%[flags][width][.precision]conversion`.
 | `s`        | `str`    | the string |
 
 `%%` is a percent sign. The flags are `-` (pad on the right instead of the left), `0` (pad a number with zeros), `+` and space (the sign of a positive `%d`), and `#` (`0x`, `0X` or `0` in front of `%x`, `%X` or `%o`). The width is the least number of characters produced. The precision is the least number of digits of a number, or the greatest number of characters taken from a string. A width or precision of `*` is not supported, and anything else after a `%` is an error, so a literal percent sign must always be doubled.
+
+Input, Parts of Strings, and Stopping
+=====
+
+`read` is everything the program has not yet read from its input, as one string, so the first `read` is the whole input and any later one is empty. `length` is the number of characters in a string, and `char-at` is the character at a position, counting from 0, as a number: its code point. A character is a whole one whatever it takes to store it, so `length "λx"` is 2.
+
+    \src read;
+    print "%d characters, the first is %c" src.length src.char-at 0
+
+Their types are `(A -> A str)`, `(A str -> A num)` and `(A str num -> A num)`. A position that is not in the string stops the program. Since `and` and `or` run both of their arguments, the test for the end of a string has to be an `if`:
+
+    \at [i -> if < i src.length [src.char-at i] [-1]];
+
+`"%c"` goes the other way, from a code point to a string, and a format puts strings together, so these are enough to write the rest. This is the part of a string from one position up to another:
+
+    \sub [s from to -> if < from to ["%c%s" s.char-at from sub s + from 1 to] [""]]
+
+`fail` stops the program with a message: `fail "line %d: unexpected %s" n word`. Its type is `(A str -> B)`. Since it never returns, what it leaves on the stack can be whatever the code around it needs, and it can stand wherever a value is wanted:
+
+    \head [#match {cons [h t -> h] | nil [fail "head of an empty list"]}]
 
 Declared Types
 =====
@@ -350,7 +372,14 @@ There are two implementations. The one in `rust/` is the one being developed; se
     cd rust && cargo build --release
     target/release/parlesc < ../tests/test8.par | target/release/parlesvm
 
-The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting", "Declared Types" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements.
+A program that reads its input has to be compiled to a file, so that standard input is free for the input (or the input can be named after the program, and `-` then stands for standard input):
+
+    target/release/parlesc tests/programs/scan.par > scan.code
+    target/release/parlesvm scan.code < tests/programs/scan.input
+
+The message of `fail` goes to standard error, and the exit status is then 1.
+
+The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements.
 
     python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py
 

@@ -21,11 +21,64 @@ use crate::ast::Lit;
 use crate::base64;
 use crate::format::{self, ArgType, Piece};
 use crate::program::{Arg, CtorDef, Dest, Instr, Op, Quotation};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::ops::Deref;
 use std::rc::Rc;
+
+/// A string.
+///
+/// A program counts a string's characters (code points) and asks for them by
+/// position, and the text is UTF-8, where a position is not an offset.  So
+/// the first time either is asked of a string that is not all ASCII, the
+/// offset of each of its characters is noted, and after that both take the
+/// same time whatever the length of the string.
+pub struct Text {
+    text: Box<str>,
+    /// the offset of each character; `None` if every character is one byte
+    starts: OnceCell<Option<Box<[usize]>>>,
+}
+
+impl Text {
+    pub fn new(text: impl Into<Box<str>>) -> Rc<Text> {
+        Rc::new(Text { text: text.into(), starts: OnceCell::new() })
+    }
+
+    fn starts(&self) -> Option<&[usize]> {
+        self.starts
+            .get_or_init(|| {
+                if self.text.is_ascii() {
+                    None
+                } else {
+                    Some(self.text.char_indices().map(|(at, _)| at).collect())
+                }
+            })
+            .as_deref()
+    }
+
+    /// The number of characters.
+    pub fn length(&self) -> usize {
+        self.starts().map_or(self.text.len(), |starts| starts.len())
+    }
+
+    /// The character at a position, counting from 0.
+    pub fn char_at(&self, position: usize) -> Option<char> {
+        match self.starts() {
+            None => self.text.as_bytes().get(position).map(|b| *b as char),
+            Some(starts) => self.text[*starts.get(position)?..].chars().next(),
+        }
+    }
+}
+
+impl Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
 
 /// Variables that live as long as some closure can reach them.
 pub struct Env {
@@ -123,7 +176,7 @@ pub enum Value {
     /// what a register or variable holds before anything is stored in it
     None,
     Int(i64),
-    Str(Rc<str>),
+    Str(Rc<Text>),
     /// a quotation, by its index in the program
     Quot(usize),
     /// a quotation and its access link
@@ -139,7 +192,7 @@ impl fmt::Display for Value {
         match self {
             Value::None => write!(f, "None"),
             Value::Int(n) => write!(f, "{}", n),
-            Value::Str(s) => write!(f, "{}", s),
+            Value::Str(s) => write!(f, "{}", &***s),
             Value::Quot(_) => write!(f, "<quotation>"),
             Value::Clos(..) => write!(f, "<closure>"),
             Value::Data(_) => write!(f, "{}", shown(self)),
@@ -256,7 +309,7 @@ fn getv(arg: &Arg, frame: &Frame) -> Result<Value, String> {
     Ok(match arg {
         Arg::Unused => Value::None,
         Arg::Const(Lit::Num(n)) => Value::Int(*n),
-        Arg::Const(Lit::Str(s)) | Arg::Const(Lit::Fmt(s)) => Value::Str(s.as_str().into()),
+        Arg::Const(Lit::Str(s)) | Arg::Const(Lit::Fmt(s)) => Value::Str(Text::new(s.as_str())),
         Arg::Reg(n) => frame.rfile.get(*n).ok_or_else(|| format!("no register r{}", n))?.clone(),
         Arg::Display(links, n) => {
             let env = ancestor(&frame.env, *links)?;
@@ -278,6 +331,46 @@ fn data(v: &Value) -> Result<&Data, String> {
         Value::Data(data) => Ok(data),
         v => Err(format!("expected a value of a declared type, found {}", v)),
     }
+}
+
+fn text(v: &Value) -> Result<&Text, String> {
+    match v {
+        Value::Str(text) => Ok(text),
+        v => Err(format!("expected a string, found {}", v)),
+    }
+}
+
+/// Are two values of one type equal?  Numbers, booleans and strings are if
+/// they are the same; values of a declared type if they were made by the
+/// same constructor from equal fields; functions only if they are one and
+/// the same closure.  (Without recursion: a value can be as deep as the
+/// program made it.)
+fn equal(a: &Value, b: &Value) -> bool {
+    let mut work = vec![(a, b)];
+    while let Some(pair) = work.pop() {
+        let same = match pair {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a.text == b.text,
+            (Value::Data(a), Value::Data(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    true
+                } else if Rc::ptr_eq(&a.ctor, &b.ctor) {
+                    work.extend(a.fields.iter().zip(&b.fields));
+                    true
+                } else {
+                    false
+                }
+            }
+            (Value::Clos(a, aenv), Value::Clos(b, benv)) => a == b && Rc::ptr_eq(aenv, benv),
+            (Value::Quot(a), Value::Quot(b)) => a == b,
+            (Value::None, Value::None) => true,
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
 }
 
 fn truth(b: bool) -> Value {
@@ -322,23 +415,48 @@ fn endings(instrs: &[Instr]) -> Vec<bool> {
     ends
 }
 
-/// Runs a program that declares no types.  What it prints goes to `out`.
-/// Returns the final stack, top first.
+/// Runs a program that declares no types, with no input.  What it prints
+/// goes to `out`.  Returns the final stack, top first.
 pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Vec<Value>, String> {
-    execute(prog, entry, &[], out)
+    execute(prog, entry, &[], &mut std::io::empty(), out, &mut false)
 }
 
-/// Runs a program.  What it prints goes to `out`.  Returns the final stack,
-/// top first.
+/// Runs a program with no input.  What it prints goes to `out`.  Returns the
+/// final stack, top first.
 pub fn run_program<W: Write>(program: &Program, out: &mut W) -> Result<Vec<Value>, String> {
-    execute(&program.quots, program.entry, &program.ctors, out)
+    execute(&program.quots, program.entry, &program.ctors, &mut std::io::empty(), out, &mut false)
 }
 
+/// Why a run ended without a final stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// The program ran `fail`; this is its message.
+    Failed(String),
+    /// The machine could not go on.
+    Fault(String),
+}
+
+/// Runs a program.  What it reads comes from `input` and what it prints goes
+/// to `out`.  Returns the final stack, top first.
+pub fn run_with<R: Read, W: Write>(
+    program: &Program,
+    input: &mut R,
+    out: &mut W,
+) -> Result<Vec<Value>, Stop> {
+    let mut failed = false;
+    execute(&program.quots, program.entry, &program.ctors, input, out, &mut failed)
+        .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
+}
+
+/// `failed` is set if the error returned is the message of the program's
+/// own `fail`.
 fn execute<W: Write>(
     prog: &[Quotation],
     entry: usize,
     ctors: &[CtorDef],
+    input: &mut dyn Read,
     out: &mut W,
+    failed: &mut bool,
 ) -> Result<Vec<Value>, String> {
     let ctors: Vec<Rc<CtorDef>> = ctors.iter().cloned().map(Rc::new).collect();
     let ends: Vec<Vec<bool>> = prog.iter().map(|q| endings(&q.instrs)).collect();
@@ -381,11 +499,30 @@ fn execute<W: Write>(
             Op::Mod => Value::Int(divmod(int(&v1)?, int(&v2)?)?.1),
             Op::Lt => truth(int(&v1)? < int(&v2)?),
             Op::Gt => truth(int(&v1)? > int(&v2)?),
-            Op::Eq => truth(match (&v1, &v2) {
-                (Value::Int(a), Value::Int(b)) => a == b,
-                (Value::Str(a), Value::Str(b)) => a == b,
-                _ => false,
-            }),
+            Op::Eq => truth(equal(&v1, &v2)),
+            Op::Read => {
+                let mut bytes = Vec::new();
+                input.read_to_end(&mut bytes).map_err(|e| format!("cannot read the input: {}", e))?;
+                Value::Str(Text::new(String::from_utf8(bytes).map_err(|_| "the input is not UTF-8")?))
+            }
+            Op::Len => Value::Int(text(&v1)?.length() as i64),
+            Op::Char => {
+                let (text, position) = (text(&v1)?, int(&v2)?);
+                match usize::try_from(position).ok().and_then(|at| text.char_at(at)) {
+                    Some(c) => Value::Int(c as i64),
+                    None => {
+                        return Err(format!(
+                            "char-at: no position {} in a string of {} characters",
+                            position,
+                            text.length()
+                        ))
+                    }
+                }
+            }
+            Op::Fail => {
+                *failed = true;
+                return Err(text(&v1)?.to_string());
+            }
             Op::Not => truth(matches!(v1, Value::Int(0))),
             Op::And => truth(int(&v1)? != 0 && int(&v2)? != 0),
             Op::Or => truth(int(&v1)? != 0 || int(&v2)? != 0),
@@ -414,7 +551,7 @@ fn execute<W: Write>(
                         },
                     }
                 }
-                Value::Str(text.into())
+                Value::Str(Text::new(text))
             }
             Op::Dmod => {
                 let (q, r) = divmod(int(&v1)?, int(&v2)?)?;

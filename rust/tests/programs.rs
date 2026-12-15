@@ -2,7 +2,8 @@
 //! Python implementation) and in tests/programs (those that use syntax only
 //! this implementation has), through the same two-process pipeline as the
 //! command line (parlesc | parlesvm), and compares what it prints with the
-//! .expected file beside it.
+//! .expected file beside it.  A program that reads gets the .input file
+//! beside it.
 //!
 //! Set PARLES_UPDATE=1 to rewrite the .expected files instead.
 
@@ -11,8 +12,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn pipe(exe: &str, input: &[u8]) -> (bool, String, String) {
+fn pipe(exe: &str, args: &[&Path], input: &[u8]) -> (bool, String, String) {
     let mut child = Command::new(exe)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -28,11 +30,14 @@ fn pipe(exe: &str, input: &[u8]) -> (bool, String, String) {
 }
 
 fn execute(source: &Path) -> String {
-    let (ok, code, errors) = pipe(env!("CARGO_BIN_EXE_parlesc"), &fs::read(source).unwrap());
+    let (ok, code, errors) = pipe(env!("CARGO_BIN_EXE_parlesc"), &[], &fs::read(source).unwrap());
     if !ok {
         return format!("{}\n", errors.trim());
     }
-    let (_, printed, errors) = pipe(env!("CARGO_BIN_EXE_parlesvm"), code.as_bytes());
+    // what the program reads is the .input file beside it, if there is one
+    let input = source.with_extension("input");
+    let args: Vec<&Path> = if input.exists() { vec![Path::new("-"), &input] } else { vec![] };
+    let (_, printed, errors) = pipe(env!("CARGO_BIN_EXE_parlesvm"), &args, code.as_bytes());
     printed + &errors
 }
 

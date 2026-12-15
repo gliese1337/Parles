@@ -16,6 +16,10 @@
 //! Most operations take their operands from their arguments.  `pop` takes
 //! the top of the stack, `dmod` pushes two results itself, and `fmt` pops one
 //! value for each directive of the format string that is its argument.
+//! `eq` compares any two values of one type.  `read` is the rest of the
+//! machine's input as a string, `len rN` the number of characters in a
+//! string, `char rN rM` the code point of the character at a position, and
+//! `fail rN` ends the run with the string as the message.
 //!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
@@ -92,9 +96,18 @@ pub enum Op {
     /// Skip as many instructions as the place of the constructor of the
     /// value in the first argument among the constructors of its type.
     Jtag,
+    /// What is left of the input, as a string.
+    Read,
+    /// The number of characters in the string in the first argument.
+    Len,
+    /// The code point of the character of the string in the first argument
+    /// at the position in the second, counting from 0.
+    Char,
+    /// Stop the program: the first argument is the message.
+    Fail,
 }
 
-const OPS: [(Op, &str); 24] = [
+const OPS: [(Op, &str); 28] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -119,6 +132,10 @@ const OPS: [(Op, &str); 24] = [
     (Op::Get, "get"),
     (Op::Fld, "fld"),
     (Op::Jtag, "jtag"),
+    (Op::Read, "read"),
+    (Op::Len, "len"),
+    (Op::Char, "char"),
+    (Op::Fail, "fail"),
 ];
 
 impl Op {

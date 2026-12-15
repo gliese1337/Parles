@@ -70,6 +70,10 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
             unary(Dest::None, Op::Call, 0), // call it
         ],
         "print" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Print, 0)],
+        "read" => vec![Instr::new(Dest::Stack, Op::Read, Arg::Unused, Arg::Unused)],
+        "length" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Len, 0)],
+        "char-at" => binary(Dest::Stack, Op::Char),
+        "fail" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Fail, 0)],
         _ => return None,
     })
 }
@@ -94,7 +98,8 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("/%", func("a", vec![num(), num()], "a", vec![num(), num()])),
         ("<", compare()),
         (">", compare()),
-        ("=", compare()),
+        // any two values of one type can be compared
+        ("=", func("a", vec![Type::var("b"), Type::var("b")], "a", vec![boolean()])),
         ("not", func("a", vec![boolean()], "a", vec![boolean()])),
         ("and", func("a", vec![boolean(), boolean()], "a", vec![boolean()])),
         ("or", func("a", vec![boolean(), boolean()], "a", vec![boolean()])),
@@ -109,5 +114,11 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("call", func("a", vec![branch()], "b", vec![])),
         ("drop", func("a", vec![Type::var("b")], "a", vec![])),
         ("print", func("a", vec![Type::atom("str")], "a", vec![])),
+        ("read", func("a", vec![], "a", vec![Type::atom("str")])),
+        ("length", func("a", vec![Type::atom("str")], "a", vec![num()])),
+        // the position is under the string: `char-at s i`, `s.char-at i`
+        ("char-at", func("a", vec![num(), Type::atom("str")], "a", vec![num()])),
+        // never returns, so what it leaves can be whatever is wanted
+        ("fail", func("a", vec![Type::atom("str")], "b", vec![])),
     ]
 }
