@@ -75,6 +75,24 @@ fn compiles_programs_as_parlesc_does() {
     }
 }
 
+/// Recursive words whose guessed types grow without end (see `GUESSED_SIZE`
+/// in the type checker): both compilers give up, with the same words.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in a debug build; run with --release")]
+fn gives_up_on_types_that_grow() {
+    let (_, compiler) = compiler();
+    let programs = [
+        r"[ x -> \ loop [ i acc -> if = i x #; [ acc ] [ loop loop + i 1 + acc i ] ] ; loop 0 0 ]",
+        r"\f [c -> if c [g g]]; \g [c -> if c [f f]]; 1",
+        r"\h [n -> \f [c -> if = c n [f f f]]; if < n 1 [0] [h - n 1]]; h 3",
+    ];
+    for src in programs {
+        let found = native(src);
+        assert!(matches!(&found, Err(m) if m.contains("Cannot infer a type")), "{}", src);
+        assert_eq!(selfhosted(&compiler, src), found, "{}", src);
+    }
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in a debug build; run with --release")]
 fn compiles_itself() {

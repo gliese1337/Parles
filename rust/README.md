@@ -205,6 +205,28 @@ them.
     it matches: `1 1 1 ...` takes time quadratic in its length. This too is
     as it was, and has to do with the height of the stack, not with nesting.
 
+  One kind of program had no bound at all. The type of a recursive word
+  without a declared type is found by assuming one, inferring the quote,
+  and assuming what was found if that is something else, up to eight times.
+  Where a word is applied to its own result (`\f [c -> if c [f f]]`) the
+  type found has the type assumed at every row variable of the type
+  assumed, so its size is the square of the size before: 25, 77, 561 and
+  24,677 characters as written for a word found by mutating programs, and
+  the fifth pass ran until the machine was out of memory. No type is that
+  big for a reason: the types of ordinary code are as big as the stack is
+  high or the brackets are deep. So while a word's type is one that a pass
+  found, a type that is made of more than 131,072 types, and 4 more for
+  each word, literal and bracket of the program, ends the inference with
+  the message that the eighth pass would give, "Cannot infer a type for the
+  recursive word(s) f; declare one" (`GUESSED_SIZE` in `typechecker.rs`).
+  Types are counted as they are copied, looked through for variables and
+  matched, since most of such a type is never written out: it is in the
+  values of variables that are each used in many places. The programs above
+  are rejected in 0.02 to 0.15 s and 16 to 32 MB. A program that is 1,200,000
+  quotes deep inside a recursive word, whose type is as deep, compiles as
+  before, which is what the part of the bound that grows with the program
+  is for.
+
 ## Declared types
 
 The language is described in the top-level README. This is how it is
@@ -312,6 +334,11 @@ What is different is what Parles does not have:
   time that grows faster than the program where this crate was made linear:
   with the depth of nested quotes (quadratic) and with recursive words nested
   in recursive words (doubling for each level).
+* It has the same bound on types worked out from the guessed type of a
+  recursive word (see above). Its types are values, so a type is measured
+  before it is copied or looked through, not while. It gives up on the same
+  programs with the same message, in 1 to 4 s for the simple ones and up to
+  a minute or so where such words are inside other recursive words.
 
 Measured (release build): it compiles itself, 2,500 lines, in 14 s and
 175 MB, to the text it was run from; without its type checker the same takes

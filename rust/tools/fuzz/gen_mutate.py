@@ -59,6 +59,34 @@ if < 1 2 [1] : (A -> A num) [2] ; (if #t ["a"] ["b"]) : str
 \r : (A num -> A any) [n -> if < n 1 [0] [r - n 1]] ; \s [r 3] ; + s 1
 [k -> \a : (A any -> A) [drop] ; \b [x -> a x a k b x] ; b]
 ''',
+    # recursive words without a declared type whose guessed types grow from pass to pass: words
+    # applied to their own results, to each other's, inside other recursive words, through
+    # quotes and arguments.  None has a type that can be inferred; the point is that the
+    # compiler says so, and soon.  (Give an old compiler a memory limit: it has none of its
+    # own for these.)
+    'growing': r'''
+\f [c -> if c [f f]] ; 1
+\f [c -> if c [f f f]] ; 1
+[x -> \loop [i acc -> if = i x [loop loop + i 1 + acc i]] ; loop 0 0]
+\f [c -> if c [g g]] ; \g [c -> if c [f f]] ; 1
+\f [c -> if c [g f]] ; \g [c -> if c [g g f]] ; \h [f g] ; 1
+\h [n -> \f [c -> if c [f f f f]] ; if < n 1 [0] [h - n 1]] ; h 3
+\h [n -> \f [c -> if = c n [f f]] ; if < n 1 [0] [h - n 1]] ; h 3
+\f [c -> \g [d -> if d [f g g]] ; if c [g f]] ; 1
+\f [c k -> if c [f f k]] ; 1
+\f [c -> if c [[f f]] [[f]]] ; 1
+\f [c -> if c [call [f f]]] ; f #t
+\f [c -> if c [f dup f]] ; 1
+\f [c q -> if c [f f q q]] ; f #t [1]
+\f [c -> \v [f f] ; if c [call v]] ; 1
+\f [n -> if < n 1 [f f + n 1] [f f f n]] ; 1
+\f [a b -> if = a b [f f a b] [f b a f]] ; 1
+\f [c -> if c [= f f]] ; 1
+\tw [g : (A -> A) -> g g] ; \f [c -> if c [tw [f f]]] ; 1
+\f : (A bool -> A) [c -> if c [f f]] ; 1
+\f [c -> if c [f f] [f]] ; \g [c -> if c [f g g]] ; g #t
+#type (lst 'a) {nil | cons 'a (lst 'a)}; \f [c l -> if c [f f cons l nil]] ; 1
+''',
     # words defined inside recursive words: which types can be kept from one pass to the next
     'nested': r'''
 \f [n -> \g [m -> if < m 1 [0] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2

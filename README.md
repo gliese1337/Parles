@@ -120,7 +120,7 @@ A word is in scope inside the quote it is bound to, so a function can call itsel
     fact 10;
     fib 20
 
-No type declaration is needed; the type of a recursive word is inferred, and it is just as polymorphic inside its own body as outside. A function whose effect on the stack depends on its argument, such as one that pushes `n` items, has no type and is rejected.
+No type declaration is needed; the type of a recursive word is inferred, and it is just as polymorphic inside its own body as outside. A function whose effect on the stack depends on its argument, such as one that pushes `n` items, has no type and is rejected. So is a word that is applied to its own result when what it takes and leaves depends on the code before it, as `f` is in `\f [c -> if c [f f]]` ("Cannot infer a type for the recursive word(s) f; declare one"): the type that fits it gets bigger with every attempt to find one.
 
 Words that are defined one straight after another, with no other code between the definitions, are also in scope inside each other's quotes, so they can be mutually recursive, and a word may be used by a definition written before it:
 

@@ -297,6 +297,41 @@ fn type_error_messages() {
     }
 }
 
+/// A word applied to its own result has no type that can be inferred: each
+/// pass finds a type with the type assumed in the pass before at every row
+/// variable of it, so the size is squared from pass to pass.  The compiler
+/// used to run out of memory on these, some passes short of the number at
+/// which it gives up.
+#[test]
+fn guessed_types_that_grow() {
+    let cases = [
+        // (found by mutating programs: `#;` took the first branch away)
+        (r"[ x -> \ loop [ i acc -> if = i x #; [ acc ] [ loop loop + i 1 + acc i ] ] ; loop 0 0 ]", "loop"),
+        (r"\f [c -> if c [f f]]; 1", "f"),
+        (r"\f [c -> if c [f f f]]; 1", "f"),
+        (r"\f [c -> if c [g g]]; \g [c -> if c [f f]]; 1", "f, g"),
+        // inside a recursive word, where no type is copied whole before the
+        // variables of one are looked for
+        (r"\h [n -> \f [c -> if c [f f f f]]; if < n 1 [0] [h - n 1]]; h 3", "f"),
+        (r"\h [n -> \f [c -> if = c n [f f]]; if < n 1 [0] [h - n 1]]; h 3", "f"),
+        (r"\f [c -> \g [d -> if d [f g g]]; if c [g f]]; 1", "g"),
+        (r"\f [c -> \v [f f]; if c [call v]]; 1", "f"),
+    ];
+    for (src, words) in cases {
+        let message = format!("Cannot infer a type for the recursive word(s) {}; declare one", words);
+        match compile(src) {
+            Err(Error::Type(found)) => assert_eq!(found, message, "{}", src),
+            _ => panic!("{} should be a type error", src),
+        }
+    }
+    // with a declared type there is nothing to guess
+    assert!(compile(r"\f : (A bool -> A) [c -> if c [f #f] []]; f #t").is_ok());
+    match compile(r"\f : (A bool -> A) [c -> if c [f f] []]; 1") {
+        Err(Error::Type(found)) => assert!(found.starts_with("Stack depth mismatch"), "{}", found),
+        _ => panic!("f f should be a type error"),
+    }
+}
+
 #[test]
 fn syntax_errors() {
     for src in ["[1", "(1]", "\"abc", ": num", "\\ 1", "x : 5", ".print", "1 . 2",

@@ -416,6 +416,30 @@ enum Relation {
 
 const RECURSION_PASSES: usize = 8;
 
+/// How many types (the items of stacks, and so on inwards) one type may be
+/// made of while it is worked out from the guessed type of a recursive word,
+/// in a program of no size; `GUESSED_PER_NODE` more for each word, literal
+/// and bracket of the program (`Checker::most`).  It is how many of them
+/// there may be to copy or to look through for variables, and a quarter of
+/// how many steps matching two types may take.
+///
+/// A guess that does not hold is replaced by the type that was found with
+/// it, and where a word is applied to its own result
+/// (`\\ f [ c -> if c [ f f ] ]`) that type has the guess in it at every
+/// place where the guess has a row variable, so its size is the square of
+/// the size of the guess: after a few passes it is beyond any memory, long
+/// before `RECURSION_PASSES`.  Such a word has no type that can be inferred,
+/// and a type this big is taken as the sign of it.  (The types of ordinary
+/// code are as big as the stack is high or as the brackets are deep, which
+/// is why this is not small, and why it grows with the program: code that
+/// is a million brackets deep has a type that is.)
+///
+/// The types are not there to be measured: most of such a type is in the
+/// values of its variables, each written once and used in many places, so
+/// it is the work on a type that is counted.
+const GUESSED_SIZE: usize = 1 << 17;
+const GUESSED_PER_NODE: usize = 4;
+
 pub struct Checker {
     count: usize,
     /// value type variable -> type
@@ -463,6 +487,14 @@ pub struct Checker {
     /// the uses of shared field names that are not settled yet, in the
     /// order they were met
     pending: Vec<Pending>,
+    /// the sets of recursive words being inferred with a guess that a pass
+    /// came up with, each inside the one before: the names of their words
+    /// without a declared type
+    guessing: Vec<String>,
+    /// how many types such a type may be made of (see `GUESSED_SIZE`)
+    most: usize,
+    /// has one outgrown that?
+    outgrown: Cell<bool>,
 }
 
 impl Default for Checker {
@@ -529,6 +561,9 @@ impl Checker {
             count: 0,
             vsub: HashMap::new(),
             within: HashMap::new(),
+            guessing: Vec::new(),
+            most: GUESSED_SIZE,
+            outgrown: Cell::new(false),
             rsub: HashMap::new(),
             trail: Vec::new(),
             row_skolems: HashSet::new(),
@@ -710,7 +745,15 @@ impl Checker {
     /// Adds to `acc` the free variables of what is in `work`: rows (rigid
     /// ones included), value variables and rigid value types.
     fn ftv_walk<'a>(&'a self, mut work: Vec<Walk<'a>>, acc: &mut VarSet) {
+        let mut room = self.room();
         while let Some(item) = work.pop() {
+            if room == 0 {
+                // not all of them: the inference is over (see
+                // `Checker::outgrew`)
+                self.outgrown.set(true);
+                return;
+            }
+            room -= 1;
             match item {
                 Walk::Row(mut row) => {
                     while let Some(s) = self.rsub.get(row) {
@@ -842,7 +885,9 @@ impl Checker {
                 self.ftv(&use_.to, &mut bound);
             }
             let slow: VarSet = self.free_func(f).into_iter().filter(|k| !bound.contains(k)).collect();
-            assert_eq!(free, slow, "levels disagree with the variables in scope");
+            // (not all the variables were looked for where a type has
+            // outgrown what a type may be: see `Checker::outgrew`)
+            assert!(free == slow || self.outgrown.get(), "levels disagree with the variables in scope");
         }
         free
     }
@@ -905,6 +950,10 @@ impl Checker {
     /// A copy of what `first` is of, with the variables in `m` (keyed like
     /// ftv) replaced and those that have a value replaced by it.
     fn build<'a>(&'a self, first: Copying<'a>, m: &HashMap<Key, Type>) -> Built {
+        // while the type of a recursive word is a guess, how many more
+        // types this one may be made of
+        let mut room = self.room();
+        let whole = first.src;
         // the types being built, each for the one before
         let mut building = vec![first];
         // an item that is ready for the type being built
@@ -913,6 +962,15 @@ impl Checker {
             let top = building.last_mut().expect("a type is being built");
             top.items.extend(done.take());
             if let Some(t) = top.todo.pop() {
+                if room == 0 {
+                    // no copy: the inference is over (see `Checker::outgrew`)
+                    self.outgrown.set(true);
+                    return match whole {
+                        Source::Func(f) | Source::Poly(_, f) => Built::Func(f.clone()),
+                        Source::App(a) => Built::Type(Type::app(&a.name, a.args.clone())),
+                    };
+                }
+                room -= 1;
                 match self.vprune(t) {
                     Type::Var(name) => {
                         done = Some(match m.get(&(Kind::Value, name.clone())) {
@@ -1069,7 +1127,13 @@ impl Checker {
         // before the output, a row before the items above it, and those
         // from the top down
         let mut work = vec![Visit::Stack(&body.output), Visit::Stack(&body.input)];
+        let mut room = self.room();
         while let Some(visit) = work.pop() {
+            if room == 0 {
+                self.outgrown.set(true);
+                break;
+            }
+            room -= 1;
             match visit {
                 Visit::Stack(s) => {
                     let (row, items) = self.stack_items(s);
@@ -1108,7 +1172,13 @@ impl Checker {
     /// `PolyEnd`s still waiting.
     fn solve(&mut self, first: Job) -> Check<()> {
         let mut jobs = vec![first];
+        let mut room = self.room().saturating_mul(4);
         while let Some(job) = jobs.pop() {
+            if room == 0 {
+                self.outgrown.set(true);
+                self.outgrew()?;
+            }
+            room -= 1;
             let step = match job {
                 Job::Relate(p, q, Relation::Unify) => self.unify(&p, &q, &mut jobs),
                 Job::Relate(p, q, Relation::Subsume) => self.subsume(&p, &q, &mut jobs),
@@ -1120,6 +1190,8 @@ impl Checker {
                 Job::Poly(a, e) => self.check_poly(&a, &e, &mut jobs),
                 Job::PolyEnd { a, e, rigids } => self.check_escape(&a, &e, &rigids),
             };
+            // (what the rest would be matched against is no copy)
+            self.outgrew()?;
             if let Err(mut err) = step {
                 while let Some(job) = jobs.pop() {
                     if let Job::PolyEnd { a, e, .. } = job {
@@ -1131,6 +1203,27 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// How many types a type may be made of here (see `GUESSED_SIZE`).
+    fn room(&self) -> usize {
+        if self.guessing.is_empty() {
+            usize::MAX
+        } else if self.outgrown.get() {
+            0
+        } else {
+            self.most
+        }
+    }
+
+    /// The error if a type has outgrown `Checker::most`: the guessed types
+    /// of the recursive words lead nowhere.
+    fn outgrew(&self) -> Check<()> {
+        if !self.outgrown.get() {
+            return Ok(());
+        }
+        let stuck = self.guessing.last().expect("the type of a recursive word is a guess");
+        Err(format!("Cannot infer a type for the recursive word(s) {}; declare one", stuck))
     }
 
     /// Make two value types equal.
@@ -2154,6 +2247,9 @@ impl Checker {
                 self.scopes.leave(component.inside);
                 match self.settle(&mut component)? {
                     Some(lets) => {
+                        if component.passes > 0 {
+                            self.guessing.pop();
+                        }
                         self.level -= 1;
                         self.inferring -= 1;
                         // Types worked out from nothing that varies outside
@@ -2189,18 +2285,23 @@ impl Checker {
                     None => {
                         self.records.truncate(component.records);
                         component.passes += 1;
+                        let stuck: Vec<&str> = component
+                            .members
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| component.guesses[*i].is_some())
+                            .map(|(_, (_, b))| b.args[0].val.split(':').next().unwrap_or(""))
+                            .collect();
                         if component.passes == RECURSION_PASSES {
-                            let stuck: Vec<&str> = component
-                                .members
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, _)| component.guesses[*i].is_some())
-                                .map(|(_, (_, b))| b.args[0].val.split(':').next().unwrap_or(""))
-                                .collect();
                             return Err(format!(
                                 "Cannot infer a type for the recursive word(s) {}; declare one",
                                 stuck.join(", ")
                             ));
+                        }
+                        // from here on the words are assumed to have types
+                        // that a pass found (see `GUESSED_SIZE`)
+                        if component.passes == 1 {
+                            self.guessing.push(stuck.join(", "));
                         }
                         self.pass(component, frames)
                     }
@@ -2780,6 +2881,7 @@ impl Checker {
         // (only now is it known which of the words were referred to)
         for (i, qt) in types.iter().enumerate() {
             let qt = self.resolve_func(qt);
+            self.outgrew()?;
             let found: Scheme = (self.generalizable(&qt), qt);
             if let Some(sig) = &sigs[i] {
                 self.solve(Job::Poly(forall(&found), forall(sig)))?;
@@ -2789,6 +2891,8 @@ impl Checker {
             } else {
                 let guess = forall(guesses[i].as_ref().unwrap());
                 if self.solve(Job::Poly(forall(&found), guess)).is_err() {
+                    // (the one error that is not the guess being wrong)
+                    self.outgrew()?;
                     guesses[i] = Some(found);
                     settled = false;
                 }
@@ -2824,6 +2928,7 @@ impl Checker {
         let mut uses = Uses { program: node, index: None };
         let mut step = Step::Enter(node);
         loop {
+            self.outgrew()?;
             step = match step {
                 Step::Enter(None) => Step::Return(self.identity()),
                 Step::Enter(Some(node)) => self.enter(node, &mut frames)?,
@@ -3065,6 +3170,33 @@ impl<'a> Uses<'a> {
     }
 }
 
+/// How many words, literals and brackets a piece of code has.
+fn size(node: Option<&Node>) -> usize {
+    let mut count = 0;
+    let mut work: Vec<&Node> = node.into_iter().collect();
+    while let Some(node) = work.pop() {
+        match node {
+            Node::Sequence(s) => {
+                work.push(&s.left);
+                work.push(&s.right);
+            }
+            Node::Scope(s) => {
+                count += 1;
+                work.extend(s.body.as_deref());
+            }
+            Node::Match(m) => {
+                for arm in &m.arms {
+                    count += 1;
+                    work.extend(arm.body.body.as_deref());
+                }
+            }
+            Node::Typed(t) => work.push(&t.node),
+            Node::Word(_) | Node::Literal(_) | Node::Build(_) => count += 1,
+        }
+    }
+    count
+}
+
 /// The names of the words used in a piece of code.
 fn references<'a>(node: Option<&'a Node>, acc: &mut HashSet<&'a String>) {
     let mut work: Vec<&Node> = node.into_iter().collect();
@@ -3288,6 +3420,7 @@ pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>, data: &Data) -> Result<
     } else {
         checker.declare(data, env).map_err(Error::Type)?
     });
+    checker.most = GUESSED_SIZE.saturating_add(GUESSED_PER_NODE.saturating_mul(size(node.as_ref())));
     let effect = checker.infer(node.as_ref()).map_err(Error::Type)?;
     checker.settle_fields(0, true).map_err(Error::Type)?;
     let effect = checker.resolve_func(&effect);

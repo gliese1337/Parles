@@ -309,6 +309,19 @@ fn nested_definitions_run() {
     assert!(on_small_stack(move || compile(&format!("{}7", binds)).is_ok()));
 }
 
+/// The type of a recursive word may be as big as its code is deep, also
+/// when it is found from a guess: what is taken for a type that will never
+/// stop growing (see `GUESSED_SIZE` in the type checker) is far more than
+/// the code accounts for.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in a debug build; run with --release")]
+fn big_guessed_types_check() {
+    // (more levels than a type may have in a small program)
+    let n = 150_000;
+    let src = format!("\\f [n -> if < n 1 [{}1{}] [f - n 1]]; 7", "[".repeat(n), "]".repeat(n));
+    assert!(on_small_stack(move || compile(&src).is_ok()));
+}
+
 /// Pipes and method calls nest to the left, one level for each.
 #[test]
 fn long_chains_run() {

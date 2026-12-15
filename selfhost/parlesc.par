@@ -1052,21 +1052,40 @@
 #type binding {binding typ bool (list num) bool num};
 #; "what inference knows: how many variables there are, what the value and
     the row variables stand for, the bindings that were used, the field uses
-    not yet settled, and the words whose types are found but whose binders
-    have not been reached"
+    not yet settled, the words whose types are found but whose binders
+    have not been reached, and the bounds on the types worked out from a
+    guess"
 #type tc {
     tc-count : num  tc-vsub : (imap typ)  tc-rsub : (imap cstk)
-    tc-used : (imap bool)  tc-pending : (list pend)  tc-solved : (smap (opt binding))};
+    tc-used : (imap bool)  tc-pending : (list pend)  tc-solved : (smap (opt binding))
+    tc-guess : guess};
+#; "The recursive words that are being inferred with a guess that a pass
+    came up with (their names; none: the empty string), how many types one
+    type may be made of meanwhile, and how many steps the matching of two
+    types has taken.
+
+    A guess that does not hold is replaced by the type that was found with
+    it, and where a word is applied to its own result (\\ f [ c -> if c
+    [ f f ] ]) that type has the guess in it wherever the guess has a row
+    variable: its size is the square of the size of the guess, and after a
+    few passes it is beyond any memory.  Such a word has no type that can
+    be inferred, and a type too big is taken as the sign of it.  Most of
+    such a type is in the values of its variables, so a type is measured
+    (fits) before it is copied or looked through for its variables."
+#type guess {g-stuck : str  g-most : num  g-steps : num};
 
 \vk [k -> if < k 0 [- (* -2 k) 1] [* 2 k]];
 \tc-fresh [st ->
     \n + st.tc-count 1;
-    n tc n st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved];
-\bind-var [v t st -> tc st.tc-count (im-put (vk v) t st.tc-vsub) st.tc-rsub st.tc-used st.tc-pending st.tc-solved];
-\bind-row [r s st -> tc st.tc-count st.tc-vsub (im-put (vk r) s st.tc-rsub) st.tc-used st.tc-pending st.tc-solved];
-\set-pending [p st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used p st.tc-solved];
-\set-solved [s st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending s];
-\set-used [id st -> tc st.tc-count st.tc-vsub st.tc-rsub (im-put id #t st.tc-used) st.tc-pending st.tc-solved];
+    n tc n st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess];
+\bind-var [v t st -> tc st.tc-count (im-put (vk v) t st.tc-vsub) st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess];
+\bind-row [r s st -> tc st.tc-count st.tc-vsub (im-put (vk r) s st.tc-rsub) st.tc-used st.tc-pending st.tc-solved st.tc-guess];
+\set-pending [p st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used p st.tc-solved st.tc-guess];
+\set-solved [s st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending s st.tc-guess];
+\set-used [id st -> tc st.tc-count st.tc-vsub st.tc-rsub (im-put id #t st.tc-used) st.tc-pending st.tc-solved st.tc-guess];
+\set-guess [g st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved g];
+\guessing [st -> not = "" st.tc-guess.g-stuck];
+\outgrown [st -> type-error "Cannot infer a type for the recursive word(s) %s; declare one" st.tc-guess.g-stuck];
 
 \vprune [t st -> #match {
     c-var [v -> #match {none [t] | some [b -> vprune b st]} im-get (vk v) st.tc-vsub]
@@ -1094,6 +1113,24 @@
     cstk (#match {none [row] | some [r -> r]} im-get (vk row) mr) copy-list items m st]} m]} sprune s st];
 \copy-eff [e m st -> #match {eff [a b -> eff (copy-stack a m st) copy-stack b m st]} e];
 \resolve [t st -> copy t no-map st];
+
+#; "how many more types a type may be made of, after one that is given:
+    less than none if it has too many"
+\room [t left st -> if < left 0 [left] [#match {
+    c-func [a b -> room-stack b (room-stack a left st) st]
+  | c-all [vars a b -> room-stack b (room-stack a left st) st]
+  | c-app [name args -> room-list args left st]
+  | #else [x -> left]} vprune t st]];
+\room-list [items left st -> #match {
+    nil [left]
+  | cons [h t -> if < left 0 [left] [room-list t (room h (- left 1) st) st]]} items];
+\room-stack [s left st -> if < left 0 [left] [room-list (stack-items sprune s st) left st]];
+#; "a type, a stack or an effect, if it is not too big to be the type of
+    anything (see guess)"
+\fits [t st -> if guessing st [if < (room t st.tc-guess.g-most st) 0 [outgrown st] [t]] [t]];
+\fits-stack [s st -> if guessing st [if < (room-stack s st.tc-guess.g-most st) 0 [outgrown st] [s]] [s]];
+\fits-eff [e st -> if guessing st [
+    if < (room-stack (eff-out e) (room-stack (eff-in e) st.tc-guess.g-most st) st) 0 [outgrown st] [e]] [e]];
 
 #; "the free variables of a type"
 \add-key [k acc -> if has k acc [acc] [cons k acc]];
@@ -1213,12 +1250,12 @@
         sh h st nm; \s; \nm2;
         sh-items t st nm2; \more; \nm3;
         (" %s%s" s more) nm3]} items];
-\show [t st -> sh (resolve t st) st new-namer; \s; \nm; s];
-\show-stack [s st -> sh-stack (copy-stack s no-map st) st new-namer; \x; \nm; x];
+\show [t st -> sh (resolve (fits t st) st) st new-namer; \s; \nm; s];
+\show-stack [s st -> sh-stack (copy-stack (fits-stack s st) no-map st) st new-namer; \x; \nm; x];
 #; "two types with the same names for the same variables"
 \showall [a b st ->
-    sh (resolve a st) st new-namer; \sa; \nm;
-    sh (resolve b st) st nm; \sb; \nm2;
+    sh (resolve (fits a st) st) st new-namer; \sa; \nm;
+    sh (resolve (fits b st) st) st nm; \sb; \nm2;
     sa sb];
 \show-eff [e st -> #match {eff [a b ->
     sh-inside (copy-stack a no-map st) (copy-stack b no-map st) st new-namer; \s; \nm; cat "(" s]} e];
@@ -1239,7 +1276,14 @@
   | j-polyend typ typ (list num)};
 #type sres {s-ok tc | s-err str tc};
 
-\solve [jobs st -> #match {
+#; "one more step of a matching, while the type of a recursive word is a
+    guess: there are no more than a few for each of the types that the two
+    types are made of"
+\step [st -> if guessing st [
+    \g st.tc-guess;
+    if > g.g-steps * 4 g.g-most [outgrown st] [set-guess (guess g.g-stuck g.g-most + g.g-steps 1) st]] [st]];
+\first-step [st -> if guessing st [\g st.tc-guess; set-guess (guess g.g-stuck g.g-most 0) st] [st]];
+\solve [jobs st0 -> \st step st0; #match {
     nil [s-ok st]
   | cons [j rest -> #match {
         j-rel [p q sub -> if sub [subsume p q rest st] [unify p q rest st]]
@@ -1268,7 +1312,7 @@
     #match {
         c-var [x ->
             if = a b [solve jobs st]
-            [if has x ftv b st nil
+            [if has x ftv (fits b st) st nil
                 [solve-fail ("Recursive type: %s occurs in %s" (show a st) (show b st)) jobs st]
                 [solve jobs bind-var x b st]]]
       | #else [y -> unify2 a b jobs st]} a];
@@ -1303,8 +1347,8 @@
     ] [#match {
         c-all [va ia oa -> #match {
             c-all [vb ib ob ->
-                \qa qorder va ia oa st;
-                \qb qorder vb ib ob st;
+                \qa qorder va (fits-stack ia st) (fits-stack oa st) st;
+                \qb qorder vb (fits-stack ib st) (fits-stack ob st) st;
                 if kinds-same qa qb [
                     shared-maps qa qb im-leaf im-leaf im-leaf im-leaf st; \ma; \mb; \st2;
                     solve (cons (j-stacks (copy-stack ia ma st2) (copy-stack ib mb st2) #f)
@@ -1337,7 +1381,7 @@
             c-all [va ia oa ->
                 if or is-var e is-func e [
                     instantiate va st; \m; \st2;
-                    solve (cons (j-rel (c-func (copy-stack ia m st2) copy-stack oa m st2) e #t) jobs) st2
+                    solve (cons (j-rel (c-func (copy-stack (fits-stack ia st2) m st2) copy-stack (fits-stack oa st2) m st2) e #t) jobs) st2
                 ] [mismatch a e jobs st]]
           | c-func [ia oa -> #match {
                 c-func [ie oe -> solve (cons (j-stacks ie ia #t) cons (j-stacks oa oe #t) jobs) st]
@@ -1350,22 +1394,22 @@
     c-all [ve ie oe ->
         \go [ia oa st1 ->
             rigid-map ve im-leaf im-leaf nil st1; \m; \rigids; \st2;
-            solve (cons (j-stacks (copy-stack ie m st2) ia #t)
-                   cons (j-stacks oa (copy-stack oe m st2) #t)
+            solve (cons (j-stacks (copy-stack (fits-stack ie st2) m st2) ia #t)
+                   cons (j-stacks oa (copy-stack (fits-stack oe st2) m st2) #t)
                    cons (j-polyend a e rigids) jobs) st2];
         #match {
             c-all [va ia oa ->
                 rigid-map ve im-leaf im-leaf nil st; \m; \rigids; \st2;
                 instantiate va st2; \mi; \st3;
-                solve (cons (j-stacks (copy-stack ie m st3) (copy-stack ia mi st3) #t)
-                       cons (j-stacks (copy-stack oa mi st3) (copy-stack oe m st3) #t)
+                solve (cons (j-stacks (copy-stack (fits-stack ie st3) m st3) (copy-stack (fits-stack ia st3) mi st3) #t)
+                       cons (j-stacks (copy-stack (fits-stack oa st3) mi st3) (copy-stack (fits-stack oe st3) m st3) #t)
                        cons (j-polyend a e rigids) jobs) st3]
           | c-func [ia oa -> go ia oa st]
           | #else [x -> mismatch a e jobs st]} a]
   | #else [x -> internal "check-poly expects a polymorphic type"]} e];
 \any-in [seen -> #match {nil [#f] | cons [r t -> if has r seen [#t] [any-in seen t]]}];
 \check-escape [a e rigids jobs st ->
-    if any-in (ftv e st ftv a st nil) rigids [
+    if any-in (ftv (fits e st) st ftv (fits a st) st nil) rigids [
         showall a e st; \sa; \se;
         solve-fail ("%s is not as polymorphic as %s: its type is fixed by its surroundings.\n  (A polymorphic argument must be a quote literal, or a quote around a polymorphic word, passed directly.)" sa se)
             jobs st
@@ -1393,20 +1437,20 @@
         \bare empty stack-items q;
         if and bare = pr qr [solve jobs st]
         [if > pr -1 [
-            if has pr ftv-stack q st nil
+            if has pr ftv-stack (fits-stack q st) st nil
                 [solve-fail ("Stack depth mismatch: %s would have to contain itself" show-stack q st) jobs st]
                 [solve jobs bind-row pr q st]
         ] [if and bare > qr -1 [solve jobs bind-row qr p st] [
-            sh-stack (copy-stack p no-map st) st new-namer; \sp; \nm;
-            sh-stack (copy-stack q no-map st) st nm; \sq; \nm2;
+            sh-stack (copy-stack (fits-stack p st) no-map st) st new-namer; \sp; \nm;
+            sh-stack (copy-stack (fits-stack q st) no-map st) st nm; \sq; \nm2;
             solve-fail ("Stack depth mismatch: %s against %s; a quantified row variable cannot be given a particular shape" sp sq)
                 jobs st]]]]];
 
 \must [#match {s-ok [st -> st] | s-err [msg st -> type-error msg]}];
-\relate [a b sub st -> must solve (cons (j-rel a b sub) nil) st];
+\relate [a b sub st -> must solve (cons (j-rel a b sub) nil) first-step st];
 #; "the effect of running f and then g"
 \then [f g st -> #match {eff [fi fo -> #match {eff [gi go ->
-    (eff fi go) must solve (cons (j-stacks fo gi #t) nil) st]} g]} f];
+    (eff fi go) must solve (cons (j-stacks fo gi #t) nil) first-step st]} g]} f];
 
 #; "---------------------------------------------------------------- declared types, for inference
 
@@ -1631,10 +1675,10 @@
     settled"
 \env-free [st acc -> #match {
     nil [acc]
-  | cons [b t -> #match {binding [type w qs v id -> env-free st (minus acc qs ftv type st nil) t]} b]}];
+  | cons [b t -> #match {binding [type w qs v id -> env-free st (minus acc qs ftv (fits type st) st nil) t]} b]}];
 \pending-free [st acc -> #match {
     nil [acc]
-  | cons [p t -> #match {pend [f from to -> pending-free st (ftv to st ftv from st acc) t]} p]}];
+  | cons [p t -> #match {pend [f from to -> pending-free st (ftv (fits to st) st ftv (fits from st) st acc) t]} p]}];
 \generalizable [e en st ->
     minus nil (pending-free st (env-free st nil en.e-open) st.tc-pending) ftv-eff e st nil];
 
@@ -1678,7 +1722,7 @@
       | some [b -> #match {binding [type word qs varies id ->
             \st1 if > id 0 [set-used id st] [st];
             instantiate qs st1; \m; \st2;
-            \t if empty qs [type] [copy type m st2];
+            \t if empty qs [type] [copy (fits type st2) m st2];
             if word [
                 #match {
                     c-func [a b -> (eff a b) #t st2]
@@ -1747,7 +1791,7 @@
             \mark len st.tc-pending;
             infer-scope 0 args body none en st; \e; \st2;
             \st3 settle-fields mark #f en.e-di st2;
-            \qt copy-eff e no-map st3;
+            \qt copy-eff (fits-eff e st3) no-map st3;
             \qvars generalizable qt en st3;
             produce (#match {eff [a b -> if empty qvars [c-func a b] [c-all qvars a b]]} qt) st3
         ] [infer-scope kind args body none en st]]
@@ -1864,7 +1908,7 @@
         } ctor;
         then (eff (cstk under nil) (cstk under given)) found st2; \ran; \st3;
         infer-arms t value m under after en
-            (must solve (cons (j-stacks (eff-out ran) (cstk after nil) #t) nil) st3)]} a]} arms];
+            (must solve (cons (j-stacks (eff-out ran) (cstk after nil) #t) nil) first-step st3)]} a]} arms];
 \infer-match [arms en st ->
     \di en.e-di;
     match-arms arms nil none di; \number; \named;
@@ -1993,17 +2037,17 @@
 \settle-all [types assumed recs settled en st -> #match {
     nil [nil settled st]
   | cons [e t -> #match {assume [sig vars a b ->
-        \qt copy-eff e no-map st;
+        \qt copy-eff (fits-eff e st) no-map st;
         \found c-all (generalizable qt en st) (eff-in qt) eff-out qt;
         \rest [as s st9 ->
             settle-all t (tail assumed) (tail recs) s en st9; \more; \s2; \st10;
             (cons as more) s2 st10];
-        if sig [rest (nth 0 assumed) settled must solve (cons (j-poly found c-all vars a b) nil) st]
+        if sig [rest (nth 0 assumed) settled must solve (cons (j-poly found c-all vars a b) nil) first-step st]
         [if not was-used (nth 0 recs) st [rest (to-guess found) settled st]
         [#match {
             s-ok [st2 -> rest (nth 0 assumed) settled st2]
           | s-err [msg st2 -> rest (to-guess found) #f st2]
-        } solve (cons (j-poly found c-all vars a b) nil) st]]]} nth 0 assumed]} types];
+        } solve (cons (j-poly found c-all vars a b) nil) first-step st]]]} nth 0 assumed]} types];
 \union [a -> #match {nil [a] | cons [h t -> union (add-key h a) t]}];
 \make-lets [en st -> #match {
     nil [nil]
@@ -2016,14 +2060,17 @@
   | cons [x t -> #match {assume [sig vars a b ->
         if sig [stuck (tail ms) t] [cons (before-colon (m-name nth 0 ms) 0) stuck (tail ms) t]]} x]}];
 \run-pass [passes ms assumed entry en st ->
+    #; "after a pass that failed, the words are assumed to have types that
+        a pass found (see guess)"
     make-recs assumed
         (tc st.tc-count entry.tc-vsub entry.tc-rsub st.tc-used
-            (take (len entry.tc-pending) st.tc-pending) st.tc-solved);
+            (take (len entry.tc-pending) st.tc-pending) st.tc-solved
+            (if = passes 0 [entry.tc-guess] [guess (join ", " stuck ms assumed) entry.tc-guess.g-most 0]));
     \recs; \st1;
     infer-quotes ms (bind-recs ms recs en) st1; \types; \st2;
     settle-all types assumed recs #t en settle-fields (len entry.tc-pending) #f en.e-di st2;
     \assumed2; \settled; \st3;
-    if settled [(make-lets en st3 assumed2) st3]
+    if settled [(make-lets en st3 assumed2) set-guess entry.tc-guess st3]
     [if = passes 7
         [type-error "Cannot infer a type for the recursive word(s) %s; declare one" join ", " stuck ms assumed2]
         [run-pass + passes 1 ms assumed2 entry en st3]]];
@@ -2051,8 +2098,22 @@
         (index-members 0 im-leaf members) en st];
 
 #; "the type of a program, as it is written"
+#; "how many words, literals and brackets a piece of code has"
+\node-size [#match {
+    n-scope [kind args body -> + 1 opt-size body]
+  | n-seq [kind l r -> + node-size l node-size r]
+  | n-match [arms -> arms-size arms]
+  | n-typed [inner type -> node-size inner]
+  | #else [x -> 1]}];
+\opt-size [#match {none [0] | some [n -> node-size n]}];
+\arms-size [#match {
+    nil [0]
+  | cons [a t -> #match {arm [ctor args body -> + 1 + (opt-size body) arms-size t]} a]}];
+#; "(a type worked out from a guess may be made of as many types as this:
+    the types of ordinary code are as big as the stack is high or the
+    brackets are deep, so the bound grows with the program)"
 \typecheck [code d ->
-    \st0 tc 3 im-leaf im-leaf im-leaf nil sm-leaf;
+    \st0 tc 3 im-leaf im-leaf im-leaf nil sm-leaf (guess "" (+ 131072 * 4 opt-size code) 0);
     (if empty d.d-decls [(dinfo im-leaf sm-leaf sm-leaf sm-leaf sm-leaf) builtin-table st0]
                         [declare d builtin-table st0]);
     \di; \table; \st1;
