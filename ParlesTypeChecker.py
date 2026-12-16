@@ -150,9 +150,11 @@ def skolemize(qvars, body):
   return copy(body, m), {('r' if k[0] == 'r' else 's', v) for k, v in m.items()}
 
 
-def qorder(f):
+def qorder(f, written=False):
   """The quantified variables of a Forall in order of first use, so that two
-  Foralls can be compared whatever their variables are called."""
+  Foralls can be compared whatever their variables are called.  The items of
+  a stack are gone through from the top down, or, if `written`, from the
+  bottom up, which is the order they are shown in."""
   order = []
 
   def walk(t):
@@ -161,7 +163,7 @@ def qorder(f):
       k = ('r', s.row)
       if k in f.vars and k not in order:
         order.append(k)
-      for x in reversed(s.top):
+      for x in (s.top if written else reversed(s.top)):
         walk(x)
       return
     t = vprune(t)
@@ -600,12 +602,12 @@ class Namer(object):
 
   def show(self, t):
     if isinstance(t, StackType):
-      return ' '.join([self.name(('r', t.row), "RSTUVW")] + [self.show(x) for x in reversed(t.top)])
+      return ' '.join([self.name(('r', t.row), "RSTUVW")] + [self.show(x) for x in t.top])
     if isinstance(t, FuncType):
       return '(' + self.show(t.input) + ' -> ' + self.show(t.output) + ')'
     if isinstance(t, Forall):
       body = self.show(t.body)
-      qs = [("'" if k[0] == 'v' else '') + self.names[k] for k in qorder(t) if k in self.names]
+      qs = [("'" if k[0] == 'v' else '') + self.names[k] for k in qorder(t, True) if k in self.names]
       return '(forall ' + ' '.join(qs) + ' . ' + body[1:] if qs else body
     if isinstance(t, (TypeVar, Skolem)):
       return "'" + self.name(('v', t), "abcdefgh")
@@ -613,7 +615,7 @@ class Namer(object):
 
 
 def show(t):
-  """A type in source syntax: stacks top first, variables renamed."""
+  """A type in source syntax: stacks top last, variables renamed."""
   return Namer().show(resolve(t))
 
 

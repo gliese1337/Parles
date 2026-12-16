@@ -5,7 +5,7 @@
 #; "a function applied to each key and value in turn"
 \each [f c -> if done c [] [next c | {k v rest -> call f k v; each f rest}]];
 #; "one value made of all of them: f takes what there is so far, a key and its value"
-\fold [f : (A 'acc 'k 'v -> A 'acc) acc c ->
+\fold [f : (A 'v 'k 'acc -> A 'acc) acc c ->
     if done c [acc] [next c | {k v rest -> fold [f] (f acc k v) rest}]];
 \keys [c -> if done c [nil] [next c | {k v rest -> cons k keys rest}]];
 #; "the map in which each value of m stands for its key"

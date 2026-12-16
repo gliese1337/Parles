@@ -1,9 +1,11 @@
 from collections import namedtuple
 
 # Stack types hold their items bottom-to-top: StackType.top[-1] is the top of
-# the stack.  Source syntax and printed types are written the other way round,
-# top first, so that a signature reads in the same order as a call:
-#   if : (A bool (A -> B) (A -> B) -> B)      if cond [then] [else]
+# the stack.  Source syntax and printed types are written the same way: the
+# row variable, which stands for whatever lies under the rest, then the items
+# with the top one last.  A signature therefore reads in the opposite order to
+# a call, whose first argument is the last to be pushed:
+#   if : (A (A -> B) (A -> B) bool -> B)      if cond [then] [else]
 
 
 class TypeVar(str):
@@ -35,7 +37,7 @@ class AtomType():
 
 class StackType(namedtuple('StackType', ['row', 'top'])):
   def __repr__(self):
-    return ' '.join([str(self.row)] + [str(t) for t in reversed(self.top)])
+    return ' '.join([str(self.row)] + [str(t) for t in self.top])
 
 
 class FuncType(namedtuple('FuncType', ['input', 'output'])):

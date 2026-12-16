@@ -43,15 +43,15 @@ fn cases() -> Vec<(String, Want)> {
         (s(r#"\average [x y -> / + x y 2]; average "a" 10"#), Reject),
         (s(r"\myif [if]; + myif < 1 2 [+ 1] [+ 2] 5 myif > 1 2 [1] [2]"), Run("(R -> R num)", "[8]")),
         (s(r#"\myif [if]; myif < 1 2 [1] ["x"]"#), Reject),
-        (s(r#"\dup2 [x -> x x]; + dup2 4; dup2 "s""#), Run("(R -> R str str num)", "['s', 's', 8]")),
+        (s(r#"\dup2 [x -> x x]; + dup2 4; dup2 "s""#), Run("(R -> R num str str)", "['s', 's', 8]")),
         (s(r"\inc [+ 1]; \add2 [inc inc]; add2 5"), Run("(R -> R num)", "[7]")),
         (s(r"\drop [1]; drop"), Run("(R -> R num)", "[1]")),
 
         // ---- signatures on bound words are checked, not just unified
         (s(r"\swap : (A any any -> A any any) [a : any b : any -> b a]; / swap 3 6"), Run("(R -> R num)", "[2]")),
-        (s(r#"\sw : (A 'x 'y -> A 'y 'x) [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
-        (s(r"\sw : (A 'x 'y -> A 'x 'y) [a b -> b a]; sw 1 2"), Reject),
-        (s(r"\myif : (A bool (A -> B) (A -> B) -> B) [if]; myif < 1 2 [1] [2]"), Run("(R -> R num)", "[1]")),
+        (s(r#"\sw : (A 'y 'x -> A 'x 'y) [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
+        (s(r"\sw : (A 'y 'x -> A 'y 'x) [a b -> b a]; sw 1 2"), Reject),
+        (s(r"\myif : (A (A -> B) (A -> B) bool -> B) [if]; myif < 1 2 [1] [2]"), Run("(R -> R num)", "[1]")),
         (s(r"\f : (A num -> A num) [print]; f 1"), Reject),
         (s(r"\f : (A -> B) [x y -> / + x y 2]; f 6 10"), Reject),
         (s(r"\id : (A 'x -> A 'x) [x -> + x 0]; id 1"), Reject),
@@ -72,18 +72,18 @@ fn cases() -> Vec<(String, Want)> {
         (ap("ap [+]"), Reject),
         (ap("[g : (B num -> B num) -> ap [g]]"), Reject),
         (ap("ap swap 5 [+ 1]"), Reject),
-        (both("both [dup]"), Run("(R -> R num num str str)", "[1, 1, 's', 's']")),
-        (both("both [x -> x x]"), Run("(R -> R num num str str)", "[1, 1, 's', 's']")),
+        (both("both [dup]"), Run("(R -> R str str num num)", "[1, 1, 's', 's']")),
+        (both("both [x -> x x]"), Run("(R -> R str str num num)", "[1, 1, 's', 's']")),
         (both("both [x -> x 1]"), Reject),
         (s(r#"\poly [f : (forall A 'x . A 'x -> A 'x) -> f 1 f "s"]; [y -> poly [z -> y]]"#), Reject),
-        (both("[both]"), Type("(R -> R (forall S . S (forall T 'a . T 'a -> T 'a 'a) -> S num num str str))")),
+        (both("[both]"), Type("(R -> R (forall S . S (forall T 'a . T 'a -> T 'a 'a) -> S str str num num))")),
         (s("[ap : (forall R . R (forall A . A num -> A num) -> R num) -> ap [+ 1] ap [* 2]]"),
          Type("(R -> R (forall S . S (forall T . T (forall U . U num -> U num) -> T num) -> S num num))")),
 
         // ---- inferred quote types
         (s("[x y -> / + x y 2]"), Type("(R -> R (forall S . S num num -> S num))")),
         (s("[x -> x x]"), Type("(R -> R (forall S 'a . S 'a -> S 'a 'a))")),
-        (s("[if]"), Type("(R -> R (forall S T . S bool (S -> T) (S -> T) -> T))")),
+        (s("[if]"), Type("(R -> R (forall S T . S (S -> T) (S -> T) bool -> T))")),
         (s("[f -> call f call f]"), Type("(R -> R (forall S . S (S -> S) -> S))")),
         (s("call if < 1 2 [[+ 1]] [[+ 2]] 5"), Run("(R -> R num)", "[6]")),
 
@@ -122,8 +122,8 @@ fn cases() -> Vec<(String, Want)> {
         (s(r"\f [g]; \g [1]; f"), Run("(R -> R num)", "[1]")),
         (s(r"\f [[g]]; \g [5]; call f"), Run("(R -> R num)", "[5]")),
         (s(r"\f [g]; f; \g [1]"), Reject),
-        (s(r#"\use [id 1 id "s"]; \id [x -> x]; use"#), Run("(R -> R num str)", "[1, 's']")),
-        (s(r#"\f [x -> g x]; \g [x -> x]; f 1 f "s""#), Run("(R -> R num str)", "[1, 's']")),
+        (s(r#"\use [id 1 id "s"]; \id [x -> x]; use"#), Run("(R -> R str num)", "[1, 's']")),
+        (s(r#"\f [x -> g x]; \g [x -> x]; f 1 f "s""#), Run("(R -> R str num)", "[1, 's']")),
         (s(r#"\f [x -> if = x 0 [0] [g x]]; \g [x -> f - x 1]; f 1 f "s""#), Reject),
         (s(r"\outer [\e [n -> if = n 0 [1] [o - n 1]]; \o [n -> if = n 0 [0] [e - n 1]]; e]; outer 4 outer 3"),
          Run("(R -> R num num)", "[1, 0]")),
@@ -270,7 +270,7 @@ fn type_error_messages() {
         // both types are shown with that value
         (
             r"\x : (A any -> A any) [f -> x]; f 1",
-            "(forall R 'a 'c . R 'a 'b -> R 'c) is not as polymorphic as (forall S . S 'b -> S 'c)\n  \
+            "(forall R 'b 'c . R 'a 'b -> R 'c) is not as polymorphic as (forall S . S 'a -> S 'c)\n  \
              (Stack depth mismatch: R against S 'a; a quantified row variable cannot be given a particular shape)",
         ),
         // the guess for f after one pass mentions the type of v, by a

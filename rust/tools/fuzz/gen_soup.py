@@ -11,7 +11,7 @@ literals = sys.argv[3:4] == ['literals']
 brackets = [('[', ']'), ('(', ')'), ('{', '}')] + ([('#(', ')'), ('#[', ']'), ('#{', '}')] if literals else [])
 atoms = ['a', 'b', 'c', '1', '-2', '"s"', '"%d"', '+', 'dup', 'x', 'y']
 types = ['num', 'str', "'t", 'any', '(A -> A)', '(A num -> A num)', '(forall A . A -> A)', "(forall A 't . A 't -> A)",
-         '(A (B -> B num) -> A)', '(A num', '(forall . A -> A)', '(-> A)', "('t -> A)", '(A -> A', '(A (A (A -> A) -> A) (A -> A) -> A)']
+         '(A (B -> B num) -> A)', '(A num', '(forall . A -> A)', '(-> A)', "('t -> A)", '(A -> A', '(A (A -> A) (A (A -> A) -> A) -> A)']
 def code(d):
     out = []
     for _ in range(rnd.randint(0, 4)):

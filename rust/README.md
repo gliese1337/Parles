@@ -17,7 +17,8 @@ to standard error as `Type error: ...` or `Syntax error: ...`, with exit
 status 1.
 
 `parlesvm [program [input]]` reads a compiled program the same way, runs it,
-and prints `Final Stack: [...]`, top first. A failure at run time (`VM:
+and prints `Final Stack: [...]`, top first (a stack in a type is written
+the other way, top last). A failure at run time (`VM:
 division by zero`, `VM: integer overflow`, `VM: stack underflow`) goes to
 standard error after whatever the program printed, with exit status 1. So
 does the message of the program's own `fail`, without the `VM:`.
@@ -619,6 +620,18 @@ again on 20,000 programs, a quarter of them about maps and `put`: the same
 text or the same message for all but 8 that it takes more than a minute
 over, as it did before (recursive words inside recursive words whose
 guessed types grow).
+
+## Stacks in types
+
+A stack in a type is written from the bottom up, in source and in what the
+compilers print: the row variable, then the items with the top one last, so
+`if` is `(A (A -> B) (A -> B) bool -> B)`. That is how the language was
+first written. From the move to Python 3 until this was put back, all three
+compilers read and wrote stacks top first, in the order of a call.
+`tools/flipstacks.py src` rewrites the types of a program from either order
+to the other; argument lists, the fields of a declared type and the final
+stack that `parlesvm` prints are in the order of a call, top first, as they
+always were.
 
 ## Compatibility with the Python implementation
 

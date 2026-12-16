@@ -86,8 +86,9 @@ def parseBlock(tokenizer):
 #   func  := '(' ['forall' var+ '.'] stack '->' stack ')'
 #   stack := rowvar (name | func)*
 #
-# A stack is written top first, like the arguments of a call, and stored
-# bottom first (see ParlesTypes).  A name beginning with ' is a value type
+# A stack is written as it is stored (see ParlesTypes): its row variable,
+# which is what lies under the rest, then its items from the bottom one to
+# the top one.  A name beginning with ' is a value type
 # variable; `any` is an anonymous one.  Both are left as AtomTypes here and
 # given their meaning by the type checker, which knows their scope.
 
@@ -107,7 +108,6 @@ def parseStack(tokenizer, first=None):
     elif type == 'OPEN_PAREN':
       typelist.append(parseFunc(tokenizer))
     else:
-      typelist.reverse()
       return StackType(rowvar, typelist), (type, val)
     type, val = next(tokenizer)
 

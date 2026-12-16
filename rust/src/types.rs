@@ -2,11 +2,13 @@
 //!
 //! Stack types hold their items bottom-to-top: the last element of
 //! `StackType::top` is the top of the stack.  Source syntax and printed types
-//! are written the other way round, top first, so that a signature reads in
-//! the same order as a call:
+//! are written the same way: the row variable, which stands for whatever lies
+//! under the rest, then the items with the top one last.  A signature
+//! therefore reads in the opposite order to a call, whose first argument is
+//! the last to be pushed:
 //!
 //! ```text
-//! if : (A bool (A -> B) (A -> B) -> B)      if cond [then] [else]
+//! if : (A (A -> B) (A -> B) bool -> B)      if cond [then] [else]
 //! ```
 
 use std::cell::{Cell, OnceCell};

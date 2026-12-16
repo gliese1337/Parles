@@ -32,7 +32,7 @@ fn cases() -> Vec<(&'static str, Want)> {
         // ---- it is the same as binding them one statement at a time
         (r##"/% 17 5; \quot; \rem; quot rem"##, Gives("(R -> R num num)", "[3, 2]", "")),
         // ---- declared types
-        (r##"\a : str \b : num 1 "s"; a b"##, Gives("(R -> R str num)", "['s', 1]", "")),
+        (r##"\a : str \b : num 1 "s"; a b"##, Gives("(R -> R num str)", "['s', 1]", "")),
         (r##"\a : num \b : num 1 "s"; a b"##, Fails("Type error: Cannot unify str with num")),
         // ---- fewer values than names, and more
         (r##"\a \b 1; + a b"##, Gives("(R num -> R num)", "VM: stack underflow", "")),
@@ -57,8 +57,8 @@ fn cases() -> Vec<(&'static str, Want)> {
         // ---- words among them
         (r##"\a \f [+ 1] 5; f a"##, Gives("(R -> R num)", "[6]", "")),
         (r##"\f [+ 1] \a 5; f a"##, Gives("(R -> R num)", "[6]", "")),
-        (r##"\a \id [x -> x] 5; id a id "s""##, Gives("(R -> R num str)", "[5, 's']", "")),
-        (r##"\two [x -> x x]; \a \b two 1; \c \d two "s"; a b c d"##, Gives("(R -> R num num str str)", "[1, 1, 's', 's']", "")),
+        (r##"\a \id [x -> x] 5; id a id "s""##, Gives("(R -> R str num)", "[5, 's']", "")),
+        (r##"\two [x -> x x]; \a \b two 1; \c \d two "s"; a b c d"##, Gives("(R -> R str str num num)", "[1, 1, 's', 's']", "")),
         // ---- with pipes
         (r##"\a \b 2 | /% 7; a b"##, Gives("(R -> R num num)", "[1, 3]", "")),
         (r##"\a 2 | /% 7 | \b; a b"##, Gives("(R -> R num num)", "[1, 3]", "")),

@@ -1370,7 +1370,9 @@ impl Checker {
 
     /// The quantified variables of a Forall in order of first use, so that
     /// two Foralls can be compared whatever their variables are called.
-    fn qorder(&self, vars: &VarSet, body: &FuncType) -> Vec<Key> {
+    /// The items of a stack are gone through from the top down, or, if
+    /// `written`, from the bottom up, which is the order they are shown in.
+    fn qorder(&self, vars: &VarSet, body: &FuncType, written: bool) -> Vec<Key> {
         enum Visit<'a> {
             Type(&'a Type),
             Stack(&'a StackType),
@@ -1382,8 +1384,7 @@ impl Checker {
             }
         };
         // what is still to be visited, the next thing last: the input
-        // before the output, a row before the items above it, and those
-        // from the top down
+        // before the output, and a row before the items above it
         let mut work = vec![Visit::Stack(&body.output), Visit::Stack(&body.input)];
         let mut room = self.room();
         while let Some(visit) = work.pop() {
@@ -1396,7 +1397,11 @@ impl Checker {
                 Visit::Stack(s) => {
                     let (row, items) = self.stack_items(s);
                     note((Kind::Row, row.clone()));
-                    work.extend(items.into_iter().map(Visit::Type));
+                    if written {
+                        work.extend(items.into_iter().rev().map(Visit::Type));
+                    } else {
+                        work.extend(items.into_iter().map(Visit::Type));
+                    }
                 }
                 Visit::Type(t) => match self.vprune(t) {
                     Type::Var(name) => note((Kind::Value, name.clone())),
@@ -1524,7 +1529,7 @@ impl Checker {
                 ))
             }
             (Type::Forall(pa), Type::Forall(pb)) => {
-                let (oa, ob) = (self.qorder(&pa.vars, &pa.body), self.qorder(&pb.vars, &pb.body));
+                let (oa, ob) = (self.qorder(&pa.vars, &pa.body, false), self.qorder(&pb.vars, &pb.body, false));
                 if !oa.iter().map(|k| k.0).eq(ob.iter().map(|k| k.0)) {
                     let (sa, sb) = self.showall(&a, &b);
                     return Err(format!("Cannot unify {} with {}", sa, sb));
@@ -3737,7 +3742,7 @@ impl Checker {
 
     // ------------------------------------------------------------ display
 
-    /// A type in source syntax: stacks top first, variables renamed.
+    /// A type in source syntax: stacks top last, variables renamed.
     fn show(&self, t: &Type) -> String {
         Namer::new(self).show(&self.resolve(t))
     }
@@ -4124,8 +4129,8 @@ impl<'a> Namer<'a> {
                 Show::Text(text) => pieces.push(text.to_string()),
                 Show::Stack(s) => {
                     pieces.push(self.name((Kind::Row, s.row.clone()), "RSTUVW"));
-                    // the top item is written first: it goes on the list last
-                    for x in &s.top {
+                    // the top item is written last: it goes on the list first
+                    for x in s.top.iter().rev() {
                         work.push(Show::Type(x));
                         work.push(Show::Text(" "));
                     }
@@ -4158,7 +4163,7 @@ impl<'a> Namer<'a> {
                 Show::Quantifier { open, poly } => {
                     let qs: Vec<String> = self
                         .checker
-                        .qorder(&poly.vars, &poly.body)
+                        .qorder(&poly.vars, &poly.body, true)
                         .iter()
                         .filter_map(|k| {
                             let name = self.names.get(k)?;
@@ -4187,7 +4192,7 @@ impl<'a> Namer<'a> {
     }
 }
 
-/// A resolved stack effect in source syntax: stacks top first, variables
+/// A resolved stack effect in source syntax: stacks top last, variables
 /// renamed.
 pub fn show(t: &FuncType) -> String {
     Namer::new(&Checker::new()).func(t)

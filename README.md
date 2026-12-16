@@ -95,7 +95,7 @@ A function that leaves several values can have each of them bound, by writing se
     \remainder \quotient /% 17 5;
     print "%d remainder %d" quotient remainder
 
-Nothing new is needed for this. Each binding is a function which takes one input, and a line runs from its end: `/% 17 5` leaves the quotient on top of the remainder, `\quotient` takes the top of the stack and `\remainder` takes what is on top after that. So the name written last, nearest the value, gets the top of the stack, and the names read in the opposite order to the arguments of `{quotient remainder -> ...}`. Any number of bindings can be written this way, with or without type declarations, and every one of them is in scope in the lines that follow the semicolon. The example is equivalent to both of
+Nothing new is needed for this. Each binding is a function which takes one input, and a line runs from its end: `/% 17 5` leaves the quotient on top of the remainder, `\quotient` takes the top of the stack and `\remainder` takes what is on top after that. So the name written last, nearest the value, gets the top of the stack: the names read from the bottom of the stack up, as the types in a signature do, and in the opposite order to the arguments of `{quotient remainder -> ...}`. Any number of bindings can be written this way, with or without type declarations, and every one of them is in scope in the lines that follow the semicolon. The example is equivalent to both of
 
     /% 17 5; \quotient; \remainder;
     print "%d remainder %d" quotient remainder
@@ -118,7 +118,7 @@ Parles has no special syntax for named functions; named functions are just quote
     \swap : (A any any -> A any any)
     [a : any b : any -> b a]
 
-Function type signatures include an initial row type variable before the input and output types. These are necessary to include in order to indicate constraints on the types of related functions (like the arguments to `if`, described below). The rest of each stack is written top first, in the same order as the arguments of a call. The type declaration is optional; `\swap [a b -> b a]` is given the same type by inference.
+Function type signatures include an initial row type variable before the input and output types. These are necessary to include in order to indicate constraints on the types of related functions (like the arguments to `if`, described below). A stack is written from the bottom up: the row variable stands for whatever lies under the values that the function is concerned with, the type written next to it is that of the bottom-most of those values, and the type written last is that of the top of the stack. A signature therefore reads in the opposite order to a call and to an argument list, where the first thing written is the last to be pushed and so is on top: a function called as `label 5 "x"`, written `[n : num s : str -> ...]`, takes `(A str num -> ...)`. The type declaration is optional; `\swap [a b -> b a]` is given the same type by inference.
 
 A name bound directly to a quote like this is a _word_, and behaves exactly like a built-in function such as `print`, `+`, or `/%`: it executes whenever it is referenced, and it is polymorphic, so each reference may use it at different types and at a different stack depth. Thus, passing functions as arguments uniformly requires the use of quoting square brackets (or referencing a function which itself returns a function). We can thus write
 
@@ -157,9 +157,9 @@ Type Variables and Signatures
 
 Inside a type declaration, a row variable is any ordinary name in the first position of a stack. A value type variable is written with a leading apostrophe, and `any` is an anonymous type variable, different at each occurrence, whose meaning is left to inference.
 
-    \swap : (A 'x 'y -> A 'y 'x) [a b -> b a]
+    \swap : (A 'y 'x -> A 'x 'y) [a b -> b a]
 
-A declaration on a word is a signature. The quote must really be as general as the signature claims, so declaring `[a b -> b a]` as `(A 'x 'y -> A 'x 'y)` is an error, and so is declaring `[+ 1]` as `(A 'x -> A 'x)`.
+A declaration on a word is a signature. The quote must really be as general as the signature claims, so declaring `[a b -> b a]` as `(A 'y 'x -> A 'y 'x)` is an error, and so is declaring `[+ 1]` as `(A 'x -> A 'x)`.
 
 A type can also be declared for a piece of code where it is used, by writing `: type` after it. The code is the one thing before the colon: a word, a number, a string, a bracketed scope or a method call. Such a declaration is checked, and an error if the code does not have the type:
 
@@ -203,7 +203,7 @@ Parles uses quotes (with `[`square brackets`]`) for all delayed or skipped compu
         ]
     ]
 
-The type of `if` is `(A bool (A -> B) (A -> B) -> B)`.
+The type of `if` is `(A (A -> B) (A -> B) bool -> B)`.
 This could be implemented entirely inside the language, with a custom bool type constructed out of appropriate pair-selecting anonymous function values. While that would be rather inefficient, however, with two closures being generated every time the `if` construct is encountered even though only one of them will ever run, the compiler can recognize references to its built-in `if` function and inline all the code for closures that it knows cannot be called from any other location, resulting in compiled code no different from what you'd get out of a language with a special `if` keyword; this is similar to how the Java compiler handles intrinsic functions.
 
 A future version of the language is planned to include support for continuations, to allow constructing arbitrary control structures in-language.
@@ -230,7 +230,7 @@ String literals use `printf` syntax. A literal with no directives in it is a `st
     print "%d + %d = %d" 1 2 + 1 2;
     print "%-8s|%5d|" "total" 42
 
-The arguments are written after the string in the order of the directives, like the arguments of any other call. The type of `"%s has %d items"` is `(A str num -> A str)`. As far as the type system is concerned such a literal is a word, like `+`: it runs where it is written, and to pass the formatter itself as a function it has to be quoted.
+The arguments are written after the string in the order of the directives, like the arguments of any other call. The type of `"%s has %d items"` is `(A num str -> A str)`. As far as the type system is concerned such a literal is a word, like `+`: it runs where it is written, and to pass the formatter itself as a function it has to be quoted.
 
     \describe ["%s has %d items"];
     describe "list" 3
@@ -255,11 +255,11 @@ Input, Parts of Strings, and Stopping
     \src read;
     print "%d characters, the first is %c" src.length src.char-at 0
 
-Their types are `(A -> A str)`, `(A str -> A num)` and `(A str num -> A num)`. A position that is not in the string stops the program. Since `and` and `or` run both of their arguments, the test for the end of a string has to be an `if`:
+Their types are `(A -> A str)`, `(A str -> A num)` and `(A num str -> A num)`. A position that is not in the string stops the program. Since `and` and `or` run both of their arguments, the test for the end of a string has to be an `if`:
 
     \at [i -> if < i src.length [src.char-at i] [-1]];
 
-`slice` is the part of a string from one position up to, and not including, another: `slice "hello, world" 7 12`, or `"hello, world".slice 7 12`, is `"world"`. Its type is `(A str num num -> A str)`. The second position may be the length of the string, and the two may be the same, which gives the empty string; any other positions that are not in the string, or are the wrong way round, stop the program.
+`slice` is the part of a string from one position up to, and not including, another: `slice "hello, world" 7 12`, or `"hello, world".slice 7 12`, is `"world"`. Its type is `(A num num str -> A str)`. The second position may be the length of the string, and the two may be the same, which gives the empty string; any other positions that are not in the string, or are the wrong way round, stop the program.
 
     \word [s from to -> if < to s.length [s.slice from to] [s.slice from s.length]]
 
@@ -290,7 +290,7 @@ A constructor is a word, like `+`. It takes its fields as arguments, in the orde
 
     rect 3 4            _a_ shape
     cons 1 cons 2 nil   _a_ (list num)
-    [cons]              _a function:_ (A 'a (list 'a) -> A (list 'a))
+    [cons]              _a function:_ (A (list 'a) 'a -> A (list 'a))
 
 The values of declared types cannot be changed. The stack that a program leaves shows them as they would be written with brackets around each: `(cons 1 (cons 2 nil))`.
 
@@ -414,15 +414,15 @@ The value at a position of a vector is `at`, with the vector on top and the posi
 
     at #[10 20 30] 1        _is_ 20
     #[10 20 30].at 1        _the same_
-    at : (A (vec 'a) num -> A 'a)
+    at : (A num (vec 'a) -> A 'a)
 
 What a key stands for in a map is `get`, with the map on top and the key under it, and `has` says whether a map has a key:
 
     \ages #{"ann" 31 "bob" 27};
     ages.get "bob"          _is_ 27
     ages.has "cy"           _is_ #f
-    get : (A (map 'k 'v) 'k -> A 'v)
-    has : (A (map 'k 'v) 'k -> A bool)
+    get : (A 'k (map 'k 'v) -> A 'v)
+    has : (A 'k (map 'k 'v) -> A bool)
 
 A position that the vector does not have (below 0, or the number of its values and up) stops the program, and so does a key that the map does not have: test with `size` and `has` first where that can happen.
 
@@ -434,7 +434,7 @@ A map with one more key is `put`, with the map on top, then the key, then what t
     more.get "cy"           _is_ 40
     ages.has "cy"           _is_ #f
     ages.put "bob" 28       _is_ #{"ann" 31 "bob" 28}
-    put : (A (map 'k 'v) 'k 'v -> A (map 'k 'v))
+    put : (A 'v 'k (map 'k 'v) -> A (map 'k 'v))
 
 `put` changes nothing: `ages` is the map it was, and what `put` leaves is another map, in which the key stands for the value whether or not it stood for one before. So a table that grows is a map handed on from each step to the next, starting with `#{}`:
 
@@ -478,7 +478,7 @@ A vector or a map is gone through with a _cursor_, a value that stands for a pla
     done c                  _is_ #f
     next c                  _leaves_ 0 "a" _and a cursor at_ "b"
     done : (A (cursor 'k 'v) -> A bool)
-    next : (A (cursor 'k 'v) -> A 'k 'v (cursor 'k 'v))
+    next : (A (cursor 'k 'v) -> A (cursor 'k 'v) 'v 'k)
 
 The keys of a vector are its positions, so the cursor of a `(vec 'a)` is a `(cursor num 'a)`, and that of a `(map 'k 'v)` is a `(cursor 'k 'v)`. A map is gone through in the order of its keys, which is the order it is shown in. `cursor` is a built-in type, as `vec` and `map` are, and cannot be declared with `#type`.
 

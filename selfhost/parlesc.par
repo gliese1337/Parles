@@ -292,7 +292,8 @@
     (ast.rs, types.rs)
 
     A type as it is written.  A stack is its row variable and its items,
-    the top first."
+    the top first; it is written with the top last, so the items are in the
+    order they were read in, each put before the ones read earlier."
 
 #type ty {
     ty-atom str
@@ -437,13 +438,13 @@
                 if and = x t-cp is-none quant [ty-app row (rev items) rest]
                 [if = x t-arrow [
                     next rest; \t2; \rest2;
-                    func-stack quant (some stk row rev items) (parse-row t2) nil rest2
+                    func-stack quant (some stk row items) (parse-row t2) nil rest2
                 ] [syntax "Invalid type declaration: expected '->'"]]]
           | some [in ->
                 if = x t-cp [
                     (#match {
-                        none [ty-func in stk row rev items]
-                      | some [vars -> ty-forall vars in stk row rev items]} quant) rest
+                        none [ty-func in stk row items]
+                      | some [vars -> ty-forall vars in stk row items]} quant) rest
                 ] [syntax "Invalid type declaration: expected ')'"]]
         } input]
     } t];
@@ -1216,22 +1217,24 @@
 \closed-stack [s qs -> #match {cstk [row items -> if among row qs [closed-list items qs] [#f]]} s];
 
 #; "the variables vars in the order they are first met in a function
-    type, each with whether it is a row; the last first"
+    type, each with whether it is a row; the last first.  The items of a
+    stack are gone through from the top down or, if up, from the bottom up,
+    which is the order they are shown in"
 #type qk {qk num bool};
 \qk-num [#match {qk [n r -> n]}];
 \qk-row [#match {qk [n r -> r]}];
 \qo-has [n -> #match {nil [#f] | cons [h t -> if = n qk-num h [#t] [qo-has n t]]}];
 \qo-note [n isrow vars order -> if and among n vars not qo-has n order [cons (qk n isrow) order] [order]];
-\qo-type [t vars st order -> #match {
+\qo-type [up t vars st order -> #match {
     c-var [v -> qo-note v #f vars order]
-  | c-func [a b -> qo-stack b vars st qo-stack a vars st order]
-  | c-all [qs a b -> qo-stack b vars st qo-stack a vars st order]
-  | c-app [name args -> qo-list args vars st order]
+  | c-func [a b -> qo-stack up b vars st qo-stack up a vars st order]
+  | c-all [qs a b -> qo-stack up b vars st qo-stack up a vars st order]
+  | c-app [name args -> qo-list up args vars st order]
   | #else [x -> order]} vprune t st];
-\qo-list [items vars st order -> #match {nil [order] | cons [h t -> qo-list t vars st qo-type h vars st order]} items];
-\qo-stack [s vars st order -> #match {cstk [row items ->
-    qo-list items vars st qo-note row #t vars order]} sprune s st];
-\qorder [vars a b st -> rev qo-stack b vars st qo-stack a vars st nil];
+\qo-list [up items vars st order -> #match {nil [order] | cons [h t -> qo-list up t vars st qo-type up h vars st order]} items];
+\qo-stack [up s vars st order -> #match {cstk [row items ->
+    qo-list up (if up [rev items] [items]) vars st qo-note row #t vars order]} sprune s st];
+\qorder [up vars a b st -> rev qo-stack up b vars st qo-stack up a vars st nil];
 
 #; "new variables for old: unknown ones, or rigid ones"
 \fresh-map [vars mv mr st -> #match {
@@ -1272,7 +1275,7 @@
   | c-func [a b -> sh-inside a b st nm; \s; \nm2; (cat "(" s) nm2]
   | c-all [vars a b ->
         sh-inside a b st nm; \s; \nm2;
-        \qs named-qs nm2 qorder vars a b st;
+        \qs named-qs nm2 qorder #t vars a b st;
         (if empty qs [cat "(" s] ["(forall %s . %s" (join " " qs) s]) nm2]
   | c-app [name args ->
         if empty args [name nm] [sh-items args st nm; \s; \nm2; ("(%s%s)" name s) nm2]]} t];
@@ -1282,7 +1285,8 @@
     ("%s -> %s)" sa sb) nm3];
 \sh-stack [s st nm -> #match {cstk [row items ->
     nm-name row #t nm; \r; \nm2;
-    sh-items items st nm2; \more; \nm3;
+    #; "the top item is shown last"
+    sh-items (rev items) st nm2; \more; \nm3;
     (cat r more) nm3]} s];
 \sh-items [items st nm -> #match {
     nil ["" nm]
@@ -1409,8 +1413,8 @@
     ] [#match {
         c-all [va ia oa -> #match {
             c-all [vb ib ob ->
-                \qa qorder va (fits-stack ia st) (fits-stack oa st) st;
-                \qb qorder vb (fits-stack ib st) (fits-stack ob st) st;
+                \qa qorder #f va (fits-stack ia st) (fits-stack oa st) st;
+                \qb qorder #f vb (fits-stack ib st) (fits-stack ob st) st;
                 if kinds-same qa qb [
                     shared-maps qa qb #{} #{} #{} #{} st; \ma; \mb; \st2;
                     solve (cons (j-stacks (copy-stack ia ma st2) (copy-stack ib mb st2) #f)

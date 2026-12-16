@@ -25,7 +25,7 @@ dup : (A num -> A num num) 1 ; dup : (A 'x -> A 'x 'x) "s"
 \inc [+ 1] ; + 5.inc 10.inc ; 5.inc.inc : num
 \x 4 ; * x.dup ; #t.not.not : bool
 "%d" : (A num -> A str) 5 ; "s".print
-print "%s is %d" : (A str num -> A str) "x" 1 ; "100%%" : str ; "%d" : str
+print "%s is %d" : (A num str -> A str) "x" 1 ; "100%%" : str ; "%d" : str
 \twice [f : (A -> A) -> f f] ; twice [+ 1] : (A num -> A num) 5
 [x : num -> x : num] 3 ; \g ; call g 1
 \k [x -> [x] : (A -> A num)] ; call k 5
@@ -55,7 +55,7 @@ if < 1 2 [1] : (A -> A num) [2] ; (if #t ["a"] ["b"]) : str
 \f : (A any any -> A any) [x y -> if < 1 2 [x] [f y x]] ; f 1 2
 \g : (forall A . A any -> A any any) [dup] ; \h [x -> g x] ; h 1 h "s"
 \w [f : (forall A 't . A 't -> A 't) -> f 1 f "s"] ; w [x -> x]
-\p : (A (A any -> A any) any -> A any) [f x -> f x] ; p [+ 1] 2
+\p : (A any (A any -> A any) -> A any) [f x -> f x] ; p [+ 1] 2
 \r : (A num -> A any) [n -> if < n 1 [0] [r - n 1]] ; \s [r 3] ; + s 1
 [k -> \a : (A any -> A) [drop] ; \b [x -> a x a k b x] ; b]
 ''',
@@ -246,7 +246,7 @@ iter #[10 20 30] ; done iter #[] ; done iter #{1 2} ; next iter #[10 20] ; next 
 \c iter #[1 2] ; next c ; \k ; \v ; \r ; done r ; next r
 \sum [c acc -> if done c [acc] [next c ; \k ; \v ; \r ; sum r + acc v]] ; sum iter #[1 2 3] 0 ; sum iter #{"a" 5} 0
 \each [f c -> if done c [] [next c ; \k ; \v ; \r ; call f k v ; each f r]] ; each [k v -> print "%s=%d" k v] iter #{"b" 1 "a" 2}
-\fold [f : (A 'acc 'k 'v -> A 'acc) acc c -> if done c [acc] [next c ; \k ; \v ; \r ; fold [f] (f acc k v) r]] ; fold [acc k v -> + acc v] 0 iter #[1 2 3]
+\fold [f : (A 'v 'k 'acc -> A 'acc) acc c -> if done c [acc] [next c ; \k ; \v ; \r ; fold [f] (f acc k v) r]] ; fold [acc k v -> + acc v] 0 iter #[1 2 3]
 \keys [c m -> if done c [m] [next c | {k v r -> keys r m.put k #t}]] ; keys iter #{1 "a"} #{}
 \it [v -> iter v] ; it #[1] ; it #[2 3]
 \it [v : (vec 'a) -> iter v] ; it #[1] ; it #["a"]

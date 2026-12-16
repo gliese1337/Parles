@@ -505,16 +505,14 @@ struct FuncFrame {
     input: Option<StackType>,
     /// the row variable of the stack being read
     row: String,
-    /// its items so far, as written: top first
+    /// its items so far, as written: the top one last
     items: Vec<Type>,
 }
 
 impl FuncFrame {
     /// Ends the stack being read.
     fn stack(&mut self) -> StackType {
-        let mut items = std::mem::take(&mut self.items);
-        items.reverse();
-        StackType::new(&self.row, items)
+        StackType::new(&self.row, std::mem::take(&mut self.items))
     }
 }
 
@@ -596,8 +594,9 @@ impl Parser {
     // starts like a function type, and is told from one when the bracket
     // closes with no `->` before it.
     //
-    // A stack is written top first, like the arguments of a call, and stored
-    // bottom first (see types.rs).  A name beginning with ' is a value type
+    // A stack is written as it is stored (see types.rs): its row variable,
+    // which is what lies under the rest, then its items from the bottom one
+    // to the top one.  A name beginning with ' is a value type
     // variable; `any` is an anonymous one.  Both are left as atoms here and
     // given their meaning by the type checker, which knows their scope.
 

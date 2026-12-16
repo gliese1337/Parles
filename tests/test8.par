@@ -1,6 +1,6 @@
 \inc [+ 1];
 \sw [a b -> b a];
-\myif : (A bool (A -> B) (A -> B) -> B) [if];
+\myif : (A (A -> B) (A -> B) bool -> B) [if];
 \twice [f : (A -> A) -> f f];
 \add2 [inc inc];
 print sw 1 "bound words are polymorphic";
