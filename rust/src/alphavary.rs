@@ -20,12 +20,21 @@
 //! `Build`; that becomes a block which binds the values and calls the
 //! constructor with them in the order of its declaration.
 //!
+//! A word whose type is declared with `#type name : type` is in scope in
+//! the whole program, from its first statement: it has its new name before
+//! anything else is renamed, and its definition, which must be one of the
+//! statements outside all brackets, takes the declared type as its own.
+//!
+//! The parser's call of `main` (`ast::ENTRY`) is given the name that `main`
+//! has where the program ends, if it has one.
+//!
 //! The names in scope are kept in one table that is changed on entering a
 //! scope and restored on leaving it, so that looking a name up takes the same
 //! time however many scopes are open.
 
 use crate::ast::{
     flat, islet, letchain, node_id, Arm, Build, Match, Node, Scope, ScopeKind, SeqKind, Word,
+    WordDecl, ENTRY,
 };
 use crate::data::Data;
 use crate::types::Type;
@@ -56,6 +65,11 @@ struct Names<'d> {
     /// names chosen in advance for the words of a group of definitions, by
     /// the identity of the binder
     prenamed: HashMap<usize, String>,
+    /// the binders whose group has been brought into scope
+    grouped: HashSet<usize>,
+    /// the types declared with `#type` for words, by the identity of the
+    /// binder that defines the word
+    declared: HashMap<usize, &'d Type>,
     /// the names in scope: for each source name, the new names of the
     /// variables that have it, innermost last
     bound: HashMap<String, Vec<String>>,
@@ -76,6 +90,8 @@ impl<'d> Names<'d> {
             data,
             counts: HashMap::new(),
             prenamed: HashMap::new(),
+            grouped: HashSet::new(),
+            declared: HashMap::new(),
             bound: HashMap::new(),
             trail: Vec::new(),
             words: HashSet::new(),
@@ -180,7 +196,12 @@ impl<'d> Names<'d> {
                 Some(name) if i == 0 => name.clone(),
                 _ => self.genvar(&a.val),
             };
-            args.push(Word { val: name, ty: a.ty.clone() });
+            // the type declared for the word with `#type` is its signature
+            let ty = match self.declared.get(&node_id(node)) {
+                Some(ty) if i == 0 => Some((*ty).clone()),
+                _ => a.ty.clone(),
+            };
+            args.push(Word { val: name, ty });
         }
         Ok(args)
     }
@@ -209,9 +230,13 @@ impl<'d> Names<'d> {
     fn enter_group(&mut self, quote: &Scope, binder: &Scope) {
         let group = letchain(quote, binder);
         for (_, b) in &group {
-            let name = self.genvar(&b.args[0].val);
-            self.words.insert(name.clone());
-            self.prenamed.insert(node_id(b), name);
+            // (a word with a declared type has its name already)
+            if !self.prenamed.contains_key(&node_id(b)) {
+                let name = self.genvar(&b.args[0].val);
+                self.words.insert(name.clone());
+                self.prenamed.insert(node_id(b), name);
+            }
+            self.grouped.insert(node_id(b));
         }
         for (_, b) in &group {
             let name = self.prenamed[&node_id(b)].clone();
@@ -298,12 +323,12 @@ fn next_arm<'a>(
     }
 }
 
-fn rename(word: &Word, names: &Names) -> Node {
-    // the words that the name could mean: the definitions in scope, from
-    // the innermost out to the first variable that is not one, which hides
-    // the rest; and if there is none, what the name means everywhere
-    if let Some(chain) = names.bound.get(&word.val) {
-        let mut cands: Vec<String> = Vec::new();
+/// The words that a name could mean: the definitions in scope, from the
+/// innermost out to the first variable that is not one, which hides the
+/// rest; and if there is none, what the name means everywhere.
+fn candidates(name: &str, names: &Names) -> Vec<String> {
+    let mut cands: Vec<String> = Vec::new();
+    if let Some(chain) = names.bound.get(name) {
         let mut hidden = false;
         for n in chain.iter().rev() {
             if cands.contains(n) {
@@ -316,20 +341,42 @@ fn rename(word: &Word, names: &Names) -> Node {
             cands.push(n.clone());
         }
         if !cands.is_empty() && !hidden {
-            let global = names.builtins.contains(&word.val)
-                || names.data.ctor(&word.val).is_some()
-                || names.data.accessor(&word.val).is_some();
+            let global = names.builtins.contains(name)
+                || names.data.ctor(name).is_some()
+                || names.data.accessor(name).is_some();
             if global {
-                cands.push(word.val.clone());
+                cands.push(name.to_string());
             }
         }
-        if cands.len() >= 2 && std::env::var_os("PARLES_NO_OVERLOAD").is_none() {
-            let k = names.overloads.get();
-            names.overloads.set(k + 1);
-            let name = format!("{}::{}", word.val, k);
-            OVERLOADS.with(|o| o.borrow_mut().insert(name.clone(), cands));
-            return Node::Word(Word { val: name, ty: word.ty.clone() });
+    }
+    cands
+}
+
+fn rename(word: &Word, names: &Names) -> Node {
+    if word.val == ENTRY {
+        // the call of `main`: of the words called `main` that are in scope
+        // where the program ends, the innermost first, among which the
+        // type checker chooses; or of the one thing that the name means
+        // there, if that is not a word
+        let mut cands = candidates("main", names);
+        if std::env::var_os("PARLES_NO_OVERLOAD").is_some() {
+            cands.truncate(1);
         }
+        if cands.is_empty() {
+            cands.extend(names.get("main").cloned());
+        }
+        return match cands.is_empty() {
+            false => Node::word(&format!("{} {}", ENTRY, cands.join(" "))),
+            true => Node::Word(word.clone()),
+        };
+    }
+    let cands = candidates(&word.val, names);
+    if cands.len() >= 2 && std::env::var_os("PARLES_NO_OVERLOAD").is_none() {
+        let k = names.overloads.get();
+        names.overloads.set(k + 1);
+        let name = format!("{}::{}", word.val, k);
+        OVERLOADS.with(|o| o.borrow_mut().insert(name.clone(), cands));
+        return Node::Word(Word { val: name, ty: word.ty.clone() });
     }
     Node::Word(match names.get(&word.val) {
         Some(name) => Word { val: name.clone(), ty: word.ty.clone() },
@@ -384,7 +431,7 @@ fn resume<'a>(
                     None => None,
                 };
                 if let Some((quote, binder)) = pair {
-                    if !names.prenamed.contains_key(&node_id(binder)) {
+                    if !names.grouped.contains(&node_id(binder)) {
                         names.enter_group(quote, binder);
                     }
                     let args = names.name_args(binder)?;
@@ -461,8 +508,89 @@ fn vary(node: Option<&Node>, names: &mut Names) -> Result<Option<Node>> {
     }
 }
 
-pub fn alphavary(node: &Node, data: &Data) -> Result<Node> {
+/// The definitions of words among the statements outside all brackets:
+/// for each name, the binders, in order.  (A statement that binds a name is
+/// a block which holds the statements after it, so the program's own line
+/// is the code that runs last at each level.)
+fn definitions(node: &Node) -> HashMap<&str, Vec<&Scope>> {
+    let mut found: HashMap<&str, Vec<&Scope>> = HashMap::new();
+    let mut level = Some(node);
+    while let Some(node) = level.take() {
+        let items = flat(node);
+        for pair in items.windows(2) {
+            if let Some((_, binder)) = islet(pair[0], pair[1]) {
+                found.entry(binder.args[0].val.as_str()).or_default().push(binder);
+            }
+        }
+        if let Some(Node::Scope(last)) = items.last() {
+            if last.kind == ScopeKind::Block {
+                level = last.body.as_deref();
+            }
+        }
+    }
+    found
+}
+
+/// Brings the words that have a type declared with `#type` into scope for
+/// the whole program.  Each must be defined exactly once outside all
+/// brackets, by a definition that declares no type of its own.
+///
+/// (One declaration for each name, for now.  When words of one name and
+/// different types can stand side by side, a name will be declared once for
+/// each of them, and a definition will say which declaration is its own
+/// with a signature.)
+fn declare<'d>(node: &'d Node, words: &'d [WordDecl], names: &mut Names<'d>) -> Result<Vec<(String, Type)>> {
+    let error = |msg: String| Err(Error::Type(msg));
+    let mut forward = Vec::with_capacity(words.len());
+    if words.is_empty() {
+        return Ok(forward);
+    }
+    let mut seen = HashSet::new();
+    for word in words {
+        if !seen.insert(&word.name) {
+            return error(format!("The type of the word {} is declared twice", word.name));
+        }
+    }
+    let defined = definitions(node);
+    for word in words {
+        let binder = match defined.get(word.name.as_str()).map(|binders| binders.as_slice()) {
+            None | Some([]) => {
+                return error(format!(
+                    "The word {} has a declared type but no definition outside all brackets",
+                    word.name
+                ))
+            }
+            Some([binder]) => *binder,
+            Some(_) => {
+                return error(format!(
+                    "The word {} has a declared type and is defined more than once",
+                    word.name
+                ))
+            }
+        };
+        if binder.args[0].ty.is_some() {
+            return error(format!(
+                "The word {} has a type declared with #type; its definition cannot declare another",
+                word.name
+            ));
+        }
+        let name = names.genvar(&word.name);
+        names.words.insert(name.clone());
+        names.prenamed.insert(node_id(binder), name.clone());
+        names.declared.insert(node_id(binder), &word.ty);
+        names.bind(&word.name, name.clone());
+        forward.push((name, word.ty.clone()));
+    }
+    Ok(forward)
+}
+
+/// Renames the program `node`.  `words` are the types declared for words;
+/// returned with the code are the new names of those words, each with its
+/// declared type.
+pub fn alphavary(node: &Node, data: &Data, words: &[WordDecl]) -> Result<(Node, Vec<(String, Type)>)> {
     OVERLOADS.with(|o| o.borrow_mut().clear());
-    let renamed = vary(Some(node), &mut Names::new(data))?;
-    Ok(renamed.expect("code stays code"))
+    let mut names = Names::new(data);
+    let forward = declare(node, words, &mut names)?;
+    let renamed = vary(Some(node), &mut names)?;
+    Ok((renamed.expect("code stays code"), forward))
 }

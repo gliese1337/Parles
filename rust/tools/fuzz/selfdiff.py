@@ -1,0 +1,55 @@
+"""Runs the compiler and the compiler written in Parles on every program of the files given (one
+program per line) and reports the programs on which they differ: in what they print, or in the
+message they stop with.
+
+    python3 selfdiff.py PARLESC PARLESVM PARLESC_CODE [--fragment] FILE...
+
+PARLESC_CODE is selfhost/parlesc.par compiled (`parlesc ../selfhost/parlesc.par > parlesc.code`).
+With --fragment the lines are fragments and not programs.  A program on which the compiler in
+Parles takes more than a minute is counted as a timeout and not as a difference.  Exits with
+status 1 if any program differs.
+
+The compiler in Parles does not yet have words of one name and different types that do not hide
+each other, so PARLESC is run with PARLES_NO_OVERLOAD set, which turns them off there."""
+import collections, os, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+args = sys.argv[1:]
+fragment = '--fragment' in args
+if fragment: args.remove('--fragment')
+if len(args) < 4: sys.exit(__doc__)
+parlesc, vm, code, paths = args[0], args[1], args[2], args[3:]
+flag = ['--fragment'] if fragment else []
+
+def both(src):
+    a = subprocess.run([parlesc] + flag, input=src.encode(), capture_output=True,
+                       env=dict(os.environ, PARLES_NO_OVERLOAD='1'))
+    with tempfile.NamedTemporaryFile('w', suffix='.par', delete=False, encoding='utf-8') as f:
+        f.write(src)
+    try:
+        b = subprocess.run([vm, code, f.name] + flag, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return src, 'timeout', None, None
+    finally:
+        os.unlink(f.name)
+    native = (a.returncode, a.stdout, a.stderr)
+    hosted = (b.returncode, b.stdout, b.stderr)
+    kind = 'compiles' if a.returncode == 0 else a.stderr.decode(errors='replace').split(':')[0]
+    return src, kind, native, hosted
+
+differ = 0
+for path in paths:
+    srcs = [line.rstrip('\n') for line in open(path, encoding='utf-8', errors='replace')]
+    kinds = collections.Counter(); shown = []; count = same = 0
+    with ThreadPoolExecutor(4) as pool:
+        for src, kind, native, hosted in pool.map(both, srcs):
+            count += 1; kinds[kind] += 1
+            if kind == 'timeout' or native == hosted: same += 1
+            elif len(shown) < 10: shown.append((src, native, hosted))
+    differ += count - same
+    print('%s: %d programs, %d identical, %d different; outcomes: %s' % (path, count, same, count - same, dict(kinds)))
+    for src, native, hosted in shown:
+        print('  ', src)
+        for name, (status, out, err) in (('parlesc', native), ('in Parles', hosted)):
+            print('     %s: %s %s' % (name, status, (err or out[:80]).decode(errors='replace').strip()[:300]))
+sys.exit(1 if differ else 0)

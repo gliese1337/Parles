@@ -1,0 +1,5 @@
+#; "Printing is for main and what it calls: a statement outside all brackets that prints is
+    stopped when it runs."
+\greet [print "hello"];
+\ready {greet; #t};
+\main [argv argc -> print "not reached"; 0]

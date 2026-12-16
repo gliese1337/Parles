@@ -99,7 +99,7 @@ def compile_once(exe, path, stack, timeout):
     """Returns (status, seconds, peak MiB or None, last pass finished, first line of the error)."""
     start = time.time()
     with tempfile.TemporaryFile() as err:
-        child = subprocess.Popen([exe, path], stdout=subprocess.DEVNULL, stderr=err,
+        child = subprocess.Popen(exe.split() + [path], stdout=subprocess.DEVNULL, stderr=err,
                                  env=dict(os.environ, PARLES_TIME='1'), preexec_fn=limit_stack(stack))
         peak = None
         try:

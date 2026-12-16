@@ -20,7 +20,7 @@
 
 use crate::ast::{
     Arm, Build, Field, Lit, Literal, Match, Node, Program, Scope, ScopeKind, SeqKind, TypeDecl,
-    Variant, Word,
+    Variant, Word, WordDecl, ENTRY, START, TOP,
 };
 use crate::data::RESERVED;
 use crate::format::{self, Piece};
@@ -302,6 +302,8 @@ fn skip_node(toks: &[Tok], i: usize) -> std::result::Result<usize, String> {
             };
             match named {
                 Some(j) if toks.get(j) == Some(&Tok::OpenBlock) => skip_group(toks, j)?,
+                // `#type name : type`: the type goes too, below
+                Some(j) if w == "#type" && toks.get(j) == Some(&Tok::Type) => j,
                 _ => i + 1,
             }
         }
@@ -446,11 +448,14 @@ struct LineState {
     /// binding or the right-hand side of a `|` directly in one?  Such a line
     /// also ends at the name of the next field (a word followed by `:`).
     field: bool,
+    /// how many of the pending statements were there when the last statement
+    /// of the program's own line ended (see `Parser::statement_end`)
+    since: usize,
 }
 
 impl LineState {
     fn new(stops: Stops) -> LineState {
-        LineState { pending: Vec::new(), stops, items: Vec::new(), field: false }
+        LineState { pending: Vec::new(), stops, items: Vec::new(), field: false, since: 0 }
     }
 
     /// A line inside `self` that is not in brackets of its own.
@@ -567,6 +572,32 @@ struct Parser {
     pos: usize,
     /// the type declarations read so far
     decls: Vec<TypeDecl>,
+    /// the types declared for words so far
+    words: Vec<WordDecl>,
+    /// Is this a whole program (see `Mode`)?
+    program: bool,
+    /// Was the last statement of the program's own line the definition of
+    /// a word (see `statement_end`)?
+    defined: bool,
+}
+
+/// What a `#type` declares.
+enum Decl {
+    Data(TypeDecl),
+    Word(WordDecl),
+}
+
+/// What is being parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// A program.  The statements outside all brackets may only bind names:
+    /// each is followed by a mark (`ast::TOP`) at which the type checker
+    /// sees to it that the stack is empty, and the last is followed by the
+    /// call of `main` (`ast::ENTRY`).
+    Program,
+    /// Code that may take from the stack and leave things on it, like the
+    /// contents of a bracket: nothing is added to it.
+    Fragment,
 }
 
 impl Parser {
@@ -717,6 +748,7 @@ impl Parser {
     // Type declarations
     //
     //   decl    := '#type' head '{' variant ('|' variant)* '}'
+    //            | '#type' name ':' functype
     //   head    := name | '(' name var* ')'
     //   variant := [name] field*
     //   field   := name ':' type | type
@@ -725,8 +757,9 @@ impl Parser {
     // `:` follows it: then it is the name of a field, and the constructor,
     // which must be the only one, has the name of the type.
 
-    /// A type declaration, after `#type`.
-    fn parse_decl(&mut self) -> Result<TypeDecl> {
+    /// A declaration, after `#type`: of a type or, if a `:` follows the
+    /// name, of the type of a word that is defined elsewhere.
+    fn parse_decl(&mut self) -> Result<Decl> {
         let mut params = Vec::new();
         let name = match self.next()? {
             Tok::OpenParen => {
@@ -746,7 +779,22 @@ impl Parser {
                 }
                 name
             }
-            tok => plain_name(tok, "the name of a type")?,
+            tok => {
+                let name = plain_name(tok, "the name of a type")?;
+                if self.colon_next() {
+                    self.pos += 1;
+                    let ty = self.parse_type()?;
+                    if !matches!(ty, Type::Func(_) | Type::Forall(_)) {
+                        return syntax(format!(
+                            "Invalid #type declaration: the type declared for the word {} must \
+                             be a function type",
+                            name
+                        ));
+                    }
+                    return Ok(Decl::Word(WordDecl { name, ty }));
+                }
+                name
+            }
         };
         match self.next()? {
             Tok::OpenBlock => {}
@@ -800,7 +848,7 @@ impl Parser {
             };
             variants.push(Variant { name: ctor, fields });
             if last {
-                return Ok(TypeDecl { name, params, variants });
+                return Ok(Decl::Data(TypeDecl { name, params, variants }));
             }
         }
     }
@@ -838,9 +886,57 @@ impl Parser {
     /// waiting for the one inside it to end.  A line starts at the top of the
     /// program, after an opening bracket, after the `->` of an argument list,
     /// after the name of a `\name` binding and after a `|`.
+    /// A statement of the program's own line, the one outside all brackets,
+    /// has ended: the statements pending since the one before it are its
+    /// parts.  It is followed by a mark that names what it binds, unless it
+    /// is nothing at all or just the definition of a word, `\name [...]`,
+    /// which leaves the stack as it was whatever the quote is (and after
+    /// which a mark would keep the next definition from being in its group).
+    ///
+    /// The statements after a definition are in the block that binds the
+    /// word, where the type checker starts afresh: so that it knows that
+    /// the stack is empty there too, the first statement after a definition
+    /// that is not one itself has the word that a program starts with
+    /// before it.
+    fn statement_end(&mut self, line: &mut LineState) {
+        if !self.program {
+            return;
+        }
+        let parts = &line.pending[line.since..];
+        let definition = match parts {
+            [Pending::Lambda { prefline: None, arg, value: Some(Node::Scope(quote)) }] => {
+                quote.kind == ScopeKind::Quote
+                    && matches!(arg.ty, None | Some(Type::Func(_)) | Some(Type::Forall(..)))
+            }
+            _ => false,
+        };
+        let nothing = parts.iter().all(|part| matches!(part, Pending::Seq(None)));
+        if definition {
+            self.defined = true;
+        } else if !nothing {
+            let mut mark = String::from(TOP);
+            for part in parts {
+                if let Pending::Lambda { arg, .. } = part {
+                    mark.push(' ');
+                    mark.push_str(&arg.val);
+                }
+            }
+            line.pending.push(Pending::Seq(Some(Node::word(&mark))));
+            if std::mem::take(&mut self.defined) {
+                line.pending.insert(line.since, Pending::Seq(Some(Node::word(START))));
+            }
+        }
+        line.since = line.pending.len();
+    }
+
     fn parse_program(&mut self) -> Result<Option<Node>> {
         let mut outer: Vec<Suspended> = Vec::new();
         let mut line = LineState::new(Stops::Nothing);
+        if self.program {
+            // the stack that the program starts with is the empty one
+            line.pending.push(Pending::Seq(Some(Node::word(START))));
+            line.since = 1;
+        }
         let mut tok = self.next()?;
         loop {
             // does the token end the line?
@@ -859,6 +955,16 @@ impl Parser {
                         (std::mem::replace(&mut line, waiting), wait)
                     }
                     None => {
+                        if self.program && tok == Tok::Eof {
+                            // the last statement, and after it the call of
+                            // `main`
+                            let last = nodeify(std::mem::take(&mut line.items));
+                            if last.is_some() {
+                                line.pending.push(Pending::Seq(last));
+                            }
+                            self.statement_end(&mut line);
+                            line.items.push(Node::word(ENTRY));
+                        }
                         let program = line.end(&tok).code()?;
                         // the line ends at the end of input or at a closing
                         // bracket; here no bracket is open
@@ -891,6 +997,9 @@ impl Parser {
                             // `arg` takes what is on top of the stack by then
                             line.pending.push(Pending::Lambda { prefline: before, arg, value: None });
                             if tok == Tok::Seq && !line.stops.has(&tok) {
+                                if outer.is_empty() {
+                                    self.statement_end(&mut line);
+                                }
                                 tok = self.next()?;
                             }
                         }
@@ -930,6 +1039,9 @@ impl Parser {
                             // too, and the lines that follow the semicolon
                             // are read by the line of the scope
                             continue;
+                        }
+                        if outer.is_empty() {
+                            self.statement_end(&mut line);
                         }
                     }
                     (Wait::Pipe, right) => {
@@ -998,8 +1110,10 @@ impl Parser {
                              brackets",
                         );
                     }
-                    let decl = self.parse_decl()?;
-                    self.decls.push(decl);
+                    match self.parse_decl()? {
+                        Decl::Data(decl) => self.decls.push(decl),
+                        Decl::Word(decl) => self.words.push(decl),
+                    }
                 }
                 Tok::Word(w) if w == "#match" => {
                     match self.next()? {
@@ -1089,6 +1203,9 @@ impl Parser {
                     let statement = nodeify(std::mem::take(&mut line.items));
                     line.pending.push(Pending::Seq(statement));
                     line.stops = Stops::Nothing;
+                    if outer.is_empty() {
+                        self.statement_end(&mut line);
+                    }
                 }
                 Tok::Pipe => {
                     let right = line.inner(Stops::SeqOrPipe);
@@ -1197,14 +1314,26 @@ fn shown(ctor: &Option<String>) -> &str {
     ctor.as_deref().unwrap_or("#else")
 }
 
-/// Parses a program: its type declarations and its code.
-pub fn parse_program(input: &str) -> Result<Program> {
-    let mut parser = Parser { toks: strip_comments(tokenize(input)), pos: 0, decls: Vec::new() };
+/// Parses a program or a fragment: its declarations and its code.
+pub fn parse_as(input: &str, mode: Mode) -> Result<Program> {
+    let mut parser = Parser {
+        toks: strip_comments(tokenize(input)),
+        pos: 0,
+        decls: Vec::new(),
+        words: Vec::new(),
+        program: mode == Mode::Program,
+        defined: false,
+    };
     let code = parser.parse_program()?;
-    Ok(Program { types: parser.decls, code })
+    Ok(Program { types: parser.decls, words: parser.words, code })
 }
 
-/// Parses the code of a program.  An empty program is `None`.
+/// Parses a program: its declarations and its code.
+pub fn parse_program(input: &str) -> Result<Program> {
+    parse_as(input, Mode::Program)
+}
+
+/// Parses the code of a fragment.  An empty one is `None`.
 pub fn parse(input: &str) -> Result<Option<Node>> {
-    Ok(parse_program(input)?.code)
+    Ok(parse_as(input, Mode::Fragment)?.code)
 }

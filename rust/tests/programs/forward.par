@@ -1,0 +1,36 @@
+#; "Types declared for words.  A word whose type is declared with #type can be used by the
+    definitions before its own, whatever is written between them, so even and odd need not be
+    defined one straight after the other, and the declaration may come after the definition."
+
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type even : (A num -> A bool);
+
+\odd [n -> if = n 0 [#f] [even - n 1]];
+
+\limit 10;
+\numbers cons 1 cons 2 cons 3 nil;
+
+\even [n -> if = n 0 [#t] [odd - n 1]];
+
+#; "total is used by show-all before it is defined, with a value bound in between: without
+    its declaration, which may as well come after the definition, it would not be in scope"
+\count [#match {nil [0] | cons [h t -> + 1 count t]}];
+\show-all [xs -> print "%d numbers, which add up to %d" (count xs) total xs];
+\names #{1 "one" 2 "two" 3 "three"};
+\total [#match {nil [0] | cons [h t -> + h total t]}];
+#type total : (A (list num) -> A num);
+
+#; "a polymorphic word, used at two types before its definition"
+#type twice : (forall A 'x . A 'x -> A 'x 'x);
+\pair [n -> "%d and %d" twice n];
+\echo [s -> "%s, %s" twice s];
+\gap 0;
+\twice [x -> x x];
+
+\main [argv argc ->
+    print if even limit ["%d is even"] ["%d is odd"] limit;
+    print if even 7 ["%d is even"] ["%d is odd"] 7;
+    show-all numbers;
+    print pair 2;
+    print echo names.get 3;
+    0]

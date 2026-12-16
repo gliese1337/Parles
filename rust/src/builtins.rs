@@ -1,6 +1,6 @@
 //! The built-in words: the code each one expands to and its type.
 
-use crate::ast::Lit;
+use crate::ast::{Lit, ARGS, EXIT};
 use crate::program::{Arg, Dest, Instr, Op};
 use crate::types::{FuncType, StackType, Type};
 
@@ -89,6 +89,10 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         "done" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Done, 0)],
         // the instruction leaves the cursor, the value and the key itself
         "next" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Next, 0)],
+        // the call of `main` (see `ast::ENTRY`): the instruction pushes the
+        // number of arguments and the arguments itself
+        ARGS => vec![Instr::new(Dest::None, Op::Args, Arg::Unused, Arg::Unused)],
+        EXIT => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Exit, 0)],
         _ => {
             let at = item_word(name)?;
             let position = offset(at as i64);

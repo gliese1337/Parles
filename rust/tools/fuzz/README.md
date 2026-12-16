@@ -6,6 +6,13 @@ recursive words, for speed). Each time the requirement was that programs compile
 text and are rejected with the same messages as before. These are the tools that checked it.
 They need Python 3 and nothing else.
 
+All of them but `gen_program.py`, `run_programs.py`, `selfdiff.py` and the group `structure` of
+`gen_mutate.py` work on _fragments_: code that leaves what it works out on the stack, which is
+what there is to compare and to look at. Where a tool is given a compiler or a machine, the
+command may have arguments, and for fragments it has one: `"target/release/parlesc --fragment"`,
+`"target/release/parlesvm --fragment"`. A build from before there were programs takes no such
+argument, and compiles what is now called a fragment.
+
 The method:
 
 1. Keep a release build of the compiler from before the change (`cp target/release/parlesc
@@ -21,8 +28,8 @@ The method:
 cargo build --release && cargo build
 python3 tools/fuzz/gen_typed.py 9000 1 0.8 | sort -u > typed.txt
 python3 tools/fuzz/gen_mutate.py 12000 1   | sort -u > mutated.txt
-python3 tools/fuzz/diff.py /somewhere/old-parlesc target/release/parlesc typed.txt mutated.txt
-python3 tools/fuzz/crashes.py target/debug/parlesc typed.txt mutated.txt
+python3 tools/fuzz/diff.py "/somewhere/old-parlesc --fragment" "target/release/parlesc --fragment" typed.txt mutated.txt
+python3 tools/fuzz/crashes.py "target/debug/parlesc --fragment" typed.txt mutated.txt
 ```
 
 About 10,000 programs take a minute or two to compare.
@@ -35,7 +42,8 @@ Each writes one program per line and is repeatable from its seed.
 |---|---|---|
 | `gen_typed.py COUNT SEED [RECURSIVE]` | well-typed programs in which every expression is a number: closures capturing variables from several levels out, words with arguments, curried functions, blocks, polymorphic words used at two types, recursive words with further words defined inside | 60% |
 | `gen_loose.py COUNT SEED` | the same kinds of thing put together without regard to types, with type declarations | 9% |
-| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared`, `apart`, `literals`, `collections`, `cursors`, `stacks`, `bindings` and `growing` are built in; an old compiler needs a memory limit for `growing`: `ulimit -v`) | 10% |
+| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared`, `apart`, `literals`, `collections`, `cursors`, `stacks`, `bindings` and `growing` are built in; an old compiler needs a memory limit for `growing`: `ulimit -v`). The group `structure`, which has to be asked for, is of programs: statements outside all brackets, `main`, types declared for words | 10% |
+| `gen_program.py FILE SEED` | a program for each fragment of a file: the fragment with the value of its last statement bound and printed by a `main`, or as the body of a word, or as it is | a quarter of `gen_typed.py`'s |
 | `gen_apart.py COUNT SEED [DEPTH]` | well-typed programs of recursive words inside recursive words, DEPTH deep (default 5), whose inner words use the arguments, values and words of the ones around them and call them: what the types kept for such words are tested with. Keep DEPTH under 8 for a compiler from before those | 50–70% |
 | `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the type test cases and the programs in `../tests`; reads them from the Python implementation's directory | 8% |
 | `gen_comments.py PROGRAMS SEED` | the programs of a file with `#;`, operators and brackets put in at random | 6% |
@@ -61,6 +69,8 @@ nothing.
 | `vmdiff.py PARLESC OLD_VM NEW_VM FILE...` | compiled programs on which two builds of `parlesvm` differ |
 | `comment_model.py REFERENCE PARLESC FILE` | `#;` comments against a model of them written independently, in Python |
 | `reduce.py crash PARLESC FILE`, `reduce.py differ OLD NEW FILE` | the first failing program of a file, cut down to a small one that still fails |
+| `selfdiff.py PARLESC PARLESVM PARLESC_CODE [--fragment] FILE...` | the programs (or fragments) on which the compiler and the compiler in Parles differ, in the text or in the message |
+| `run_programs.py PARLESC PARLESVM FILE...` | `sound.py` for programs: the accepted programs that go wrong when run. Printing before `main` and calling a declared word before its definition are not counted: types do not rule them out |
 | `sound.py TYPEOF PARLESVM FILE` | the accepted programs that go wrong when run: stopped by the VM for a reason that types should rule out (a number where a function was expected, a missing field, and so on) |
 | `typeof.rs` | an example program that prints the type and the compiled form of each program, for `sound.py` (instructions inside) |
 | `dump.rs` | an example program that prints syntax trees, for comparing two parsers on `gen_soup.py`'s output (instructions inside) |
@@ -81,8 +91,18 @@ mkdir -p examples && cp tools/fuzz/typeof.rs examples/ && cargo build --example 
 cargo build --release
 python3 tools/fuzz/gen_data.py 6000 1 typed  > typed.txt
 python3 tools/fuzz/gen_data.py 8000 2 fields > fields.txt
-python3 tools/fuzz/sound.py target/debug/examples/typeof target/release/parlesvm typed.txt
-python3 tools/fuzz/sound.py target/debug/examples/typeof target/release/parlesvm fields.txt
+python3 tools/fuzz/sound.py target/debug/examples/typeof "target/release/parlesvm --fragment" typed.txt
+python3 tools/fuzz/sound.py target/debug/examples/typeof "target/release/parlesvm --fragment" fields.txt
+```
+
+For programs:
+
+```
+target/release/parlesc ../selfhost/parlesc.par > parlesc.code
+python3 tools/fuzz/gen_mutate.py 9000 1 structure | sort -u > structure.txt
+python3 tools/fuzz/gen_program.py typed.txt 2 > programs.txt
+python3 tools/fuzz/run_programs.py target/debug/parlesc target/release/parlesvm structure.txt programs.txt
+python3 tools/fuzz/selfdiff.py target/release/parlesc target/release/parlesvm parlesc.code structure.txt programs.txt
 ```
 
 For tuples, vectors and maps the programs are `gen_mutate.py COUNT SEED literals` and, for the

@@ -3,7 +3,7 @@
 use crate::builtins::typetable;
 use crate::codegen::codegen;
 use crate::data::Data;
-use crate::parser::parse_program;
+use crate::parser::{parse_as, Mode};
 use crate::program::{Arg, CtorDef, Op, Quotation};
 use crate::alphavary::alphavary;
 use crate::simplify::{flatten, merge};
@@ -21,6 +21,8 @@ pub struct Compiled {
     pub entry: usize,
     /// The constructors of the types the program declares, by number.
     pub ctors: Vec<CtorDef>,
+    /// Does the program end by calling its `main`?
+    pub main: bool,
 }
 
 impl Compiled {
@@ -56,23 +58,53 @@ impl Timer {
     }
 }
 
+/// Compiles a program.
+///
+/// The statements of a program that are outside all brackets take nothing
+/// from the stack and leave nothing on it: they bind names.  When they have
+/// run, the word `main` is called, if there is one that takes the number of
+/// arguments and the arguments and leaves a number (see the README).
 pub fn compile(source: &str) -> Result<Compiled, Error> {
+    compile_as(source, Mode::Program)
+}
+
+/// Compiles a fragment: code that may leave things on the stack, as the
+/// contents of a bracket may.  Nothing is called when it has run; the VM
+/// returns the stack it leaves.  (This is what a program was before it had
+/// a `main`; the tests of the language and the tools in `tools/fuzz` work
+/// on fragments.)
+pub fn compile_fragment(source: &str) -> Result<Compiled, Error> {
+    compile_as(source, Mode::Fragment)
+}
+
+pub fn compile_as(source: &str, mode: Mode) -> Result<Compiled, Error> {
     let mut timer = Timer::new();
-    let parsed = parse_program(source)?;
+    let parsed = parse_as(source, mode)?;
     let data = Data::new(&parsed.types)?;
     timer.pass("parse");
+    let mut forward = Vec::new();
     let mut ast = match parsed.code {
         Some(node) => {
-            let renamed = alphavary(&node, &data)?;
+            let (renamed, declared) = alphavary(&node, &data, &parsed.words)?;
+            forward = declared;
             drop(node);
             timer.pass("alphavary");
             let merged = merge(renamed);
             timer.pass("merge");
             Some(merged)
         }
-        None => None,
+        None => {
+            // (a fragment with no code: nothing defines a declared word)
+            if let Some(word) = parsed.words.first() {
+                return Err(Error::Type(format!(
+                    "The word {} has a declared type but no definition outside all brackets",
+                    word.name
+                )));
+            }
+            None
+        }
     };
-    let ty = typecheck(&mut ast, &builtin_env(typetable()), &data)?;
+    let (ty, main) = typecheck(&mut ast, &builtin_env(typetable()), &data, &forward)?;
     timer.pass("typecheck");
     let func = flatten(ast.as_ref());
     timer.pass("flatten");
@@ -80,7 +112,7 @@ pub fn compile(source: &str) -> Result<Compiled, Error> {
     timer.pass("codegen");
     let (prog, entry) = link(quots)?;
     timer.pass("link");
-    Ok(Compiled { ty, prog, entry, ctors: data.defs() })
+    Ok(Compiled { ty, prog, entry, ctors: data.defs(), main })
 }
 
 /// Replaces the quotation ids in `clos` instructions with positions in the

@@ -15,7 +15,7 @@ for path in paths:
     for line in open(path):
         count += 1
         try:
-            p = subprocess.run([exe], input=line.encode(), capture_output=True, timeout=60)
+            p = subprocess.run(exe.split(), input=line.encode(), capture_output=True, timeout=60)
             status, err = p.returncode, p.stderr.decode(errors='replace')
         except subprocess.TimeoutExpired:
             status, err = 'timeout', ''

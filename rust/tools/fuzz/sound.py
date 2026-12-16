@@ -14,7 +14,7 @@ ran out of memory: unbounded recursion, which types do not rule out.)  With -v, 
 frequent compile errors too.  Exits with status 1 if anything is reported."""
 import subprocess, sys, collections, tempfile, os
 ty, vm, path = sys.argv[1:4]
-p = subprocess.run([ty], stdin=open(path, 'rb'), capture_output=True)
+p = subprocess.run(ty.split(), stdin=open(path, 'rb'), capture_output=True)
 lines = p.stdout.decode(errors='replace').split('\n')
 srcs = open(path, encoding='utf-8', errors='replace').read().split('\n')
 kinds = collections.Counter(); msgs = collections.Counter()
@@ -30,7 +30,7 @@ for i, line in enumerate(lines):
     kinds['accepted'] += 1
     if not f[1].startswith('(R -> '): kinds['takes-input'] += 1; continue
     try:
-        q = subprocess.run([vm], input=f[2].replace('\\n', '\n').encode(), capture_output=True, timeout=10)
+        q = subprocess.run(vm.split(), input=f[2].replace('\\n', '\n').encode(), capture_output=True, timeout=10)
     except subprocess.TimeoutExpired:
         kinds['timeout'] += 1; continue
     err = q.stderr.decode(errors='replace').strip()

@@ -1,0 +1,6 @@
+left    |   right|
+  4 squared is    16 (hex 0x10)
+  8 squared is    64 (hex 0x40)
+ 12 squared is   144 (hex 0x90)
+100% done, "quoted"	and tabbed
+Final Stack: ['list has 3 items']

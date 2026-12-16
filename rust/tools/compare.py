@@ -40,7 +40,7 @@ def py_compile(src):
         return 'crash', "%s: %s" % (type(e).__name__, str(e)[:40])
 
 def rs_compile(src):
-    p = subprocess.run([os.path.join(bindir, 'parlesc')], input=src.encode('utf-8'),
+    p = subprocess.run([os.path.join(bindir, 'parlesc'), '--fragment'], input=src.encode('utf-8'),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = p.stdout.decode('utf-8'), p.stderr.decode('utf-8')
     if p.returncode == 0:
@@ -90,7 +90,7 @@ def limits():
 
 def rs_run(text):
     try:
-        p = subprocess.run([os.path.join(bindir, 'parlesvm')], input=text.encode('utf-8'),
+        p = subprocess.run([os.path.join(bindir, 'parlesvm'), '--fragment'], input=text.encode('utf-8'),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
                            preexec_fn=limits)
     except subprocess.TimeoutExpired:

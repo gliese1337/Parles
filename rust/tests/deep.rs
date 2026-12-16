@@ -13,7 +13,7 @@
 use parles::ast::{Lit, Node};
 use parles::parser::parse;
 use parles::vm::{format_stack, load_program, run, run_program};
-use parles::{compile, Error};
+use parles::{compile_fragment as compile, Error};
 
 const N: usize = 10_000;
 const STACK: usize = 512 * 1024;

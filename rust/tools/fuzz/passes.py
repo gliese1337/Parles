@@ -9,7 +9,7 @@ program, builds = sys.argv[1], sys.argv[2:]
 for exe in builds:
     best = {}
     for _ in range(7):
-        p = subprocess.run([exe, program], capture_output=True, env=dict(os.environ, PARLES_TIME='1'))
+        p = subprocess.run(exe.split() + [program], capture_output=True, env=dict(os.environ, PARLES_TIME='1'))
         if p.returncode:
             print(exe, 'failed:', p.stderr.decode(errors='replace')[-200:]); break
         for line in p.stderr.decode().splitlines():

@@ -1,0 +1,4 @@
+#; "A main that does not take the arguments and leave a number is a word like any other, and
+    is not called: this program works out a value and ends."
+\main [print "this main takes nothing and leaves nothing"];
+\x * 6 7;

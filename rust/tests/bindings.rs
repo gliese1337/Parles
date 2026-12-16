@@ -9,7 +9,7 @@
 //! the compiler reports.
 
 use parles::typechecker::show;
-use parles::compile;
+use parles::compile_fragment as compile;
 use parles::vm::{format_stack, load_program, run_program};
 
 enum Want {

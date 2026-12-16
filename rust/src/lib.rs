@@ -14,6 +14,12 @@
 //! ```text
 //! parlesc < program.par | parlesvm
 //! ```
+//!
+//! What is compiled is a program ([`compile`]), whose statements outside all
+//! brackets only bind names and whose `main` the machine calls with the
+//! program's arguments ([`vm::run_main`]), or a fragment
+//! ([`compile_fragment`]), which is code that may leave things on the
+//! stack, the stack being what the machine returns ([`vm::run_with`]).
 
 pub mod alphavary;
 pub mod ast;
@@ -55,4 +61,4 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-pub use compiler::{compile, serialize, Compiled};
+pub use compiler::{compile, compile_fragment, serialize, Compiled};

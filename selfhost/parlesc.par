@@ -4,12 +4,13 @@
     same text that parlesc writes, or stops with the same message.
 
         parlesc parlesc.par > parlesc.code
-        parlesvm parlesc.code < program.par > program.code
+        parlesvm parlesc.code program.par > program.code
+        parlesvm parlesc.code fragment.par --fragment > fragment.code
 
     The passes are those of the compiler in rust/, in the same order, and each
     part here says which file it follows.  A pass is a set of words that call
     each other; after the tables just below there is nothing here but
-    definitions until the last line."
+    definitions, the last of which is main."
 
 #type (list 'a) {nil | cons 'a (list 'a)};
 #type (opt 'a) {none | some 'a};
@@ -258,7 +259,9 @@
             if or = w "#type" = w "#struct" [
                 #match {
                     cons [t2 rest2 ->
-                        if is-word t2 [skip-braces rest2 rest]
+                        if is-word t2 [
+                            #; "#type name : type: the type goes too"
+                            if and = w "#type" head-is t-colon rest2 [skip-typed rest2] [skip-braces rest2 rest]]
                         [if and = t2 t-op = w "#type" [
                             #match {ok [after -> skip-braces after rest] | err [m -> err m]}
                             skip-open rest
@@ -331,6 +334,8 @@
 #type fdecl {fdecl (opt str) ty};
 #type variant {variant str (list fdecl)};
 #type decl {decl str (list str) (list variant)};
+#; "#type name : type: the type of a word that is defined elsewhere"
+#type wdecl {wdecl str ty};
 
 \nothing [n-scope 2 nil none];
 \is-literal [kind -> > kind 3];
@@ -386,9 +391,20 @@
     A line is the statements before the one being read, the tokens that end
     it (0 none, 1 a semicolon, 2 a semicolon or a pipe), the items of the
     statement being read, and whether it is the value of a field of a
-    #struct.  Lists that grow are kept with the last thing first."
+    #struct.  Lists that grow are kept with the last thing first.
 
-#type pending {p-seq (opt node) | p-lam (opt node) bnd (opt node) | p-pipe (opt node) (list pending)};
+    Among the pending statements of a program's own line, the one outside
+    all brackets, p-stop and p-def are where a statement ended, p-def if it
+    was the definition of a word: the ones after it, up to the next, are
+    the parts of one statement (see stmt-end).
+
+    What is known besides the code (ps): the declarations of types and of
+    the types of words, and whether a program is being read or a fragment."
+
+#type pending {
+    p-seq (opt node) | p-lam (opt node) bnd (opt node) | p-pipe (opt node) (list pending)
+  | p-stop | p-def};
+#type pst {ps-decls : (list decl)  ps-words : (list wdecl)  ps-prog : bool};
 #type line {l-pend : (list pending)  l-stops : num  l-items : (list node)  l-fld : bool};
 #type wait {
     w-scope num (opt (list node))
@@ -502,14 +518,26 @@
     shift toks; \t; \rest;
     if = t t-ob [decl-variants name params nil rest]
        [syntax "Invalid #type declaration: expected '{' after %s, saw '%s'" name tok-show t]];
-\parse-decl [toks ->
+#; "a declaration, after #type: of a type or, if a colon follows the name,
+    of the type of a word"
+\parse-decl [ps toks ->
     shift toks; \t; \rest;
     if = t t-op [
         shift rest; \t2; \rest2;
         \name plain-name t2 "the name of a type";
         decl-params nil rest2; \params; \rest3;
-        decl-body name params rest3
-    ] [decl-body (plain-name t "the name of a type") nil rest]];
+        decl-body name params rest3; \d; \rest4;
+        (pst (cons d ps.ps-decls) ps.ps-words ps.ps-prog) rest4
+    ] [
+        \name plain-name t "the name of a type";
+        if head-is t-colon rest [
+            parse-type tail rest; \type; \rest2;
+            if is-func-type some type
+                [(pst ps.ps-decls (cons (wdecl name type) ps.ps-words) ps.ps-prog) rest2]
+                [syntax "Invalid #type declaration: the type declared for the word %s must be a function type" name]
+        ] [
+            decl-body name nil rest; \d; \rest2;
+            (pst (cons d ps.ps-decls) ps.ps-words ps.ps-prog) rest2]]];
 
 #; "the node for the items of a line: they apply right to left, so the last
     one written runs first"
@@ -529,6 +557,8 @@
       | p-pipe [left inner -> \right finish rest inner; #match {
             none [right]
           | some [l -> some #match {none [l] | some [r -> n-seq 1 l r]} right]} left]
+      | p-stop [rest]
+      | p-def [rest]
     } p) t]}];
 \line-code [ln tok ->
     if = tok t-arrow [syntax "Unexpected '->'"] [finish (nodeify ln.l-items) ln.l-pend]];
@@ -555,6 +585,58 @@
 \push-item [item ln -> line ln.l-pend ln.l-stops (cons item ln.l-items) ln.l-fld];
 \new-line [line nil 0 nil #f];
 
+#; "A statement of a program's own line has ended.  It is followed by a
+    word that names what it binds, at which the stack must be empty (see
+    own-word), unless it is nothing at all or just the definition of a
+    word, \\ name [ ... ], which leaves the stack as it was whatever the
+    quote is (and after which such a word would keep the next definition
+    from being in its group).
+
+    The statements after a definition are in the block that binds the
+    word, where inference starts afresh: so that it knows that the stack
+    is empty there too, the first statement after a definition that is not
+    one itself has the word that a program starts with before it."
+#; "the parts of the statement that has ended, the first first, and under
+    them the statements before it"
+\stmt-parts [acc pend -> #match {
+    nil [acc pend]
+  | cons [p t -> #match {
+        p-stop [acc pend]
+      | p-def [acc pend]
+      | #else [x -> stmt-parts (cons x acc) t]} p]} pend];
+\after-def [#match {nil [#f] | cons [p t -> #match {p-def [#t] | #else [x -> #f]} p]}];
+\is-definition [#match {
+    nil [#f]
+  | cons [p t -> if empty t [#match {
+        p-lam [pref arg value ->
+            if is-none pref [
+                if (#match {some [v -> is-quote v] | none [#f]} value)
+                    [or is-none bnd-type arg is-func-type bnd-type arg] [#f]
+            ] [#f]]
+      | #else [x -> #f]} p] [#f]]}];
+\all-empty [#match {
+    nil [#t]
+  | cons [p t -> #match {p-seq [s -> if is-none s [all-empty t] [#f]] | #else [x -> #f]} p]}];
+\mark-names [#match {
+    nil [""]
+  | cons [p t -> cat (#match {
+        p-lam [pref arg value -> " %s" bnd-name arg]
+      #; "(the statements of the right-hand side of a pipe, the last first)"
+      | p-pipe [left inner -> mark-names rev inner]
+      | #else [x -> ""]} p) mark-names t]}];
+\stmt-end [ps ln ->
+    if ps.ps-prog [
+        stmt-parts nil ln.l-pend; \parts; \before;
+        \pend if is-definition parts [cons p-def ln.l-pend]
+            [if all-empty parts [cons (if after-def before [p-def] [p-stop]) ln.l-pend] [
+                cons p-stop cons (p-seq some n-word (cat ":;" mark-names parts) none)
+                    if after-def before
+                        [rev-onto (cons (p-seq some n-word ":^" none) before) parts]
+                        [ln.l-pend]]];
+        line pend ln.l-stops ln.l-items ln.l-fld
+    ] [ln]];
+\top-end [outer ps ln -> if empty outer [stmt-end ps ln] [ln]];
+
 \arm-header [arms toks ->
     if (#match {nil [#f] | cons [a t -> #match {arm [c b body -> is-none c]} a]} arms)
         [syntax "#else must be the last arm of a #match"] [
@@ -576,31 +658,40 @@
        [syntax "Expected ':' after the field %s, saw '%s'" field tok-show t2]];
 
 #; "outer are the lines that wait for the one being read, ln, to end"
-\p-next [outer ln toks decls -> shift toks; \tok; \rest; p-loop outer ln tok rest decls];
+\p-next [outer ln toks ps -> shift toks; \tok; \rest; p-loop outer ln tok rest ps];
 \ends-line [ln tok toks -> #match {
     t-cq [#t] | t-cb [#t] | t-cp [#t] | t-eof [#t] | t-arrow [#t]
   | t-word [w -> if ln.l-fld [head-is t-colon toks] [#f]]
   | t-seq [> ln.l-stops 0]
   | t-pipe [= ln.l-stops 2]
   | #else [t -> #f]} tok];
-\p-loop [outer ln tok toks decls ->
-    if ends-line ln tok toks [p-end outer ln tok toks decls] [p-item outer ln tok toks decls]];
-\p-end [outer ln tok toks decls ->
+\p-loop [outer ln tok toks ps ->
+    if ends-line ln tok toks [p-end outer ln tok toks ps] [p-item outer ln tok toks ps]];
+\p-end [outer ln tok toks ps ->
     if and = tok t-arrow not empty ln.l-pend [syntax "Unexpected '->'"] [
         #match {
             nil [
-                \program line-code ln tok;
-                if = tok t-eof [program rev decls] [syntax "Unmatched '%s'" tok-show tok]]
+                if = tok t-eof [
+                    #; "the last statement of a program, and after it the call of main"
+                    \ln2 if ps.ps-prog [
+                        \ln1 stmt-end ps #match {
+                            none [ln]
+                          | some [n -> line (cons (p-seq some n) ln.l-pend) ln.l-stops nil ln.l-fld]
+                        } nodeify ln.l-items;
+                        line ln1.l-pend ln1.l-stops (cons (n-word ":main" none) nil) ln1.l-fld
+                    ] [ln];
+                    (line-code ln2 tok) (rev ps.ps-words) rev ps.ps-decls
+                ] [line-code ln tok; \program; syntax "Unmatched '%s'" tok-show tok]]
           | cons [s rest-outer -> #match {susp [waiting wait ->
-                p-resume rest-outer waiting wait ln tok toks decls]} s]
+                p-resume rest-outer waiting wait ln tok toks ps]} s]
         } outer]];
-\p-resume [outer ln wait ended tok toks decls -> #match {
+\p-resume [outer ln wait ended tok toks ps -> #match {
     w-scope [kind args ->
         if and = tok t-arrow is-none args [
             if is-literal kind
                 [syntax "Unexpected '->': %s is a literal and has no arguments" brackets kind]
-                [p-next (cons (susp ln w-scope kind some ended.l-items) outer) new-line toks decls]
-        ] [p-next outer (push-item (make-scope kind (or-nil args) ended tok) ln) toks decls]]
+                [p-next (cons (susp ln w-scope kind some ended.l-items) outer) new-line toks ps]
+        ] [p-next outer (push-item (make-scope kind (or-nil args) ended tok) ln) toks ps]]
   | w-lambda [arg ->
         \pend if empty ended.l-pend [
             \value #match {none [nothing] | some [v -> v]} line-code ended tok;
@@ -614,18 +705,18 @@
         #; "a line that is itself a value or the right-hand side of a pipe ends at the
             same token"
         if and = tok t-seq = ln.l-stops 0
-            [p-next outer (line pend 0 nil ln.l-fld) toks decls]
-            [p-loop outer (line pend ln.l-stops nil ln.l-fld) tok toks decls]]
+            [p-next outer (top-end outer ps line pend 0 nil ln.l-fld) toks ps]
+            [p-loop outer (line pend ln.l-stops nil ln.l-fld) tok toks ps]]
   | w-pipe [
         if empty ended.l-pend [
             \items join-pipe (nodeify ln.l-items) line-code ended tok;
-            p-loop outer (line ln.l-pend ln.l-stops items ln.l-fld) tok toks decls
+            p-loop outer (line ln.l-pend ln.l-stops items ln.l-fld) tok toks ps
         ] [
             \pend cons (p-pipe (nodeify ln.l-items) ended.l-pend) ln.l-pend;
-            p-loop outer (line pend ln.l-stops nil ln.l-fld) tok toks decls]]
+            p-loop outer (line pend ln.l-stops nil ln.l-fld) tok toks ps]]
   | w-arm [arms ctor args ->
         if and = tok t-arrow is-none args [
-            p-next (cons (susp ln w-arm arms ctor some ended.l-items) outer) new-line toks decls
+            p-next (cons (susp ln w-arm arms ctor some ended.l-items) outer) new-line toks ps
         ] [
             #match {
                 n-scope [k bnds body ->
@@ -634,8 +725,8 @@
                     #match {
                         t-pipe [
                             arm-header arms2 rest; \ctor2; \rest2;
-                            p-next (cons (susp ln w-arm arms2 ctor2 none) outer) new-line rest2 decls]
-                      | t-cb [p-next outer (push-item (n-match rev arms2) ln) rest decls]
+                            p-next (cons (susp ln w-arm arms2 ctor2 none) outer) new-line rest2 ps]
+                      | t-cb [p-next outer (push-item (n-match rev arms2) ln) rest ps]
                       | #else [t -> syntax
                             "Expected '|' or '}' after an arm of a #match, saw '%s'" tok-show t]
                     } t2]
@@ -649,14 +740,14 @@
         \values2 cons (n-scope 3 nil some value) values;
         \names2 cons field names;
         #match {
-            t-cb [p-next outer (push-item (build-chain (n-build ctor rev names2) values2) ln) toks decls]
+            t-cb [p-next outer (push-item (build-chain (n-build ctor rev names2) values2) ln) toks ps]
           | t-word [w ->
                 field-header tok toks; \f2; \rest;
-                p-next (cons (susp ln w-field ctor values2 names2 f2) outer) (line nil 0 nil #t) rest decls]
+                p-next (cons (susp ln w-field ctor values2 names2 f2) outer) (line nil 0 nil #t) rest ps]
           | #else [t -> syntax "Expected '}', saw '%s'" tok-show t]
         } tok]
   } wait];
-\p-bind [outer ln toks decls ->
+\p-bind [outer ln toks ps ->
     shift toks; \t; \rest;
     \name #match {
         t-word [w -> if reserved w [syntax "%s is a reserved word and cannot be bound" w] [w]]
@@ -666,21 +757,21 @@
     if = t2 t-colon [
         parse-type rest2; \type; \rest3;
         shift rest3; \t3; \rest4;
-        p-loop (cons (susp ln w-lambda bnd name some type) outer) value t3 rest4 decls
-    ] [p-loop (cons (susp ln w-lambda bnd name none) outer) value t2 rest2 decls]];
-\p-open [kind outer ln toks decls -> p-next (cons (susp ln w-scope kind none) outer) new-line toks decls];
-\p-item [outer ln tok toks decls -> #match {
+        p-loop (cons (susp ln w-lambda bnd name some type) outer) value t3 rest4 ps
+    ] [p-loop (cons (susp ln w-lambda bnd name none) outer) value t2 rest2 ps]];
+\p-open [kind outer ln toks ps -> p-next (cons (susp ln w-scope kind none) outer) new-line toks ps];
+\p-item [outer ln tok toks ps -> #match {
     t-word [w ->
         if = w "#type" [
             if or not empty outer not empty ln.l-items
                 [syntax "A #type declaration must be a statement of its own, outside all brackets"] [
-                parse-decl toks; \d; \rest;
-                p-next outer ln rest cons d decls]
+                parse-decl ps toks; \ps2; \rest;
+                p-next outer ln rest ps2]
         ] [if = w "#match" [
             shift toks; \t; \rest;
             if = t t-ob [
                 arm-header nil rest; \ctor; \rest2;
-                p-next (cons (susp ln w-arm nil ctor none) outer) new-line rest2 decls
+                p-next (cons (susp ln w-arm nil ctor none) outer) new-line rest2 ps
             ] [syntax "Expected '{' after #match, saw '%s'" tok-show t]
         ] [if = w "#struct" [
             shift toks; \t; \rest;
@@ -688,30 +779,30 @@
             shift rest; \t2; \rest2;
             if = t2 t-ob [
                 shift rest2; \t3; \rest3;
-                if = t3 t-cb [p-next outer (push-item (n-build ctor nil) ln) rest3 decls] [
+                if = t3 t-cb [p-next outer (push-item (n-build ctor nil) ln) rest3 ps] [
                     field-header t3 rest3; \field; \rest4;
-                    p-next (cons (susp ln w-field ctor nil nil field) outer) (line nil 0 nil #t) rest4 decls]
+                    p-next (cons (susp ln w-field ctor nil nil field) outer) (line nil 0 nil #t) rest4 ps]
             ] [syntax "Expected '{' after #struct %s, saw '%s'" ctor tok-show t2]
         ] [if = w "#else" [syntax "#else can only begin the last arm of a #match"]
-            [p-next outer (push-item (n-word w none) ln) toks decls]]]]]
-  | t-num [v -> p-next outer (push-item (n-num v none) ln) toks decls]
-  | t-str [s -> p-next outer (push-item (string-node s) ln) toks decls]
-  | t-oq [p-open 0 outer ln toks decls]
-  | t-op [p-open 1 outer ln toks decls]
-  | t-ob [p-open 2 outer ln toks decls]
-  | t-ot [p-open 4 outer ln toks decls]
-  | t-ov [p-open 5 outer ln toks decls]
-  | t-om [p-open 6 outer ln toks decls]
+            [p-next outer (push-item (n-word w none) ln) toks ps]]]]]
+  | t-num [v -> p-next outer (push-item (n-num v none) ln) toks ps]
+  | t-str [s -> p-next outer (push-item (string-node s) ln) toks ps]
+  | t-oq [p-open 0 outer ln toks ps]
+  | t-op [p-open 1 outer ln toks ps]
+  | t-ob [p-open 2 outer ln toks ps]
+  | t-ot [p-open 4 outer ln toks ps]
+  | t-ov [p-open 5 outer ln toks ps]
+  | t-om [p-open 6 outer ln toks ps]
   | t-colon [#match {
         nil [syntax "Nothing to type"]
       | cons [item items ->
             parse-type toks; \type; \rest;
-            p-next outer (line ln.l-pend ln.l-stops (cons (typed-item item type) items) ln.l-fld) rest decls]
+            p-next outer (line ln.l-pend ln.l-stops (cons (typed-item item type) items) ln.l-fld) rest ps]
     } ln.l-items]
-  | t-lam [p-bind outer ln toks decls]
-  | t-bind [p-bind outer ln toks decls]
-  | t-seq [p-next outer (line (cons (p-seq nodeify ln.l-items) ln.l-pend) 0 nil ln.l-fld) toks decls]
-  | t-pipe [p-next (cons (susp ln w-pipe) outer) (line nil 2 nil ln.l-fld) toks decls]
+  | t-lam [p-bind outer ln toks ps]
+  | t-bind [p-bind outer ln toks ps]
+  | t-seq [p-next outer (top-end outer ps line (cons (p-seq nodeify ln.l-items) ln.l-pend) 0 nil ln.l-fld) toks ps]
+  | t-pipe [p-next (cons (susp ln w-pipe) outer) (line nil 2 nil ln.l-fld) toks ps]
   | t-dot [#match {
         nil [syntax "Missing method receiver"]
       | cons [receiver items ->
@@ -719,13 +810,19 @@
             \name #match {
                 t-word [w -> if reserved w [syntax "%s is a reserved word and cannot be called" w] [w]]
               | #else [x -> syntax "Missing method name"]} t;
-            p-next outer (line ln.l-pend ln.l-stops (cons (n-seq 2 receiver n-word name none) items) ln.l-fld) rest decls]
+            p-next outer (line ln.l-pend ln.l-stops (cons (n-seq 2 receiver n-word name none) items) ln.l-fld) rest ps]
     } ln.l-items]
   | #else [t -> internal "a token that ends a line"]
   } tok];
 
-#; "the code of a program, if it has any, and under it the declarations"
-\parse [src -> p-next nil new-line (strip-comments tokenize src) nil];
+#; "The code, if there is any, and under it the types declared for words
+    and the declarations of types.  A program (prog) starts with a word at
+    which the stack is the empty one; a fragment is the code as it is
+    written."
+\parse [src prog ->
+    p-next nil
+        (if prog [line (cons p-stop cons (p-seq some n-word ":^" none) nil) 0 nil #f] [new-line])
+        (strip-comments tokenize src) pst nil nil prog];
 
 #; "---------------------------------------------------------------- declared types
     (data.rs)
@@ -937,7 +1034,103 @@
         (n-scope 2 (map [n -> bnd n none] args) some build-body (n-word ctor none) given args declared) c2]
   } find ctor d.d-ctors];
 
-\rename [w bound -> get-or w w bound];
+#; "(the parser's call of main is given the name that main has there)"
+#; "Words with a declared type (#type name : type).  Such a word is in
+    scope in the whole program, from its first statement, and its
+    definition, which must be one of the statements outside all brackets,
+    takes the declared type as its own.
+
+    Before anything is renamed, the binder of that definition is given the
+    name name:d (no variable has a colon in its name) and the declared
+    type; the new name that such a binder will get is name:d:0, and the
+    program starts with the word's name standing for it.  Where the binder
+    comes into scope, the name as it was written stands for the new name
+    too (bind-word).
+
+    The statements outside all brackets: a statement that binds a name is
+    a block that holds the statements after it, so the program's own line
+    is the code that runs last at each level.  found is, for each declared
+    name, whether each of its definitions there declares a type."
+\wd-name [#match {wdecl [name type -> name]}];
+\wd-type [#match {wdecl [name type -> type]}];
+\declared-name ["%s:d"];
+\new-declared ["%s:d:0"];
+\src-of [s -> \n s.length; if > n 2 [if = 58 s.char-at (- n 2) [s.slice 0 - n 2] [s]] [s]];
+\bind-word [bound s n ->
+    \plain src-of s;
+    if = plain.length s.length [bound.put s n] [(bound.put s n).put plain n]];
+\bind-group [bound names -> #match {
+    nil [bound]
+  | cons [s t -> bind-group (bind-word bound s nth 0 names) (tail names) t]}];
+\top-binder [binder wd found -> #match {
+    n-scope [bk bargs bbody ->
+        \name bnd-name nth 0 bargs;
+        if wd.has name [
+            (n-scope bk (cons (bnd (declared-name name) some wd.get name) tail bargs) bbody)
+            found.put name cons (is-some bnd-type nth 0 bargs) get-or name nil found
+        ] [binder found]]
+  | #else [x -> internal "a binder is a scope"]} binder];
+\top-items [wd found -> #match {
+    nil [nil found]
+  | cons [item rest -> #match {
+        some [binder ->
+            top-binder binder wd found; \b2; \found2;
+            top-items wd found2 tail rest; \more; \found3;
+            (cons item cons b2 more) found3]
+      | none [top-items wd found rest; \more; \found2; (cons item more) found2]
+    } let-binder item rest]}];
+\top-last [wd found -> #match {
+    nil [nil found]
+  | cons [item rest ->
+        if empty rest [
+            #match {
+                n-scope [kind args body ->
+                    if = kind 2 [#match {
+                        none [(cons item nil) found]
+                      | some [b ->
+                            top-words b wd found; \b2; \found2;
+                            (cons (n-scope kind args some b2) nil) found2]
+                    } body] [(cons item nil) found]]
+              | #else [x -> (cons item nil) found]} item
+        ] [top-last wd found rest; \more; \found2; (cons item more) found2]]}];
+\top-words [node wd found ->
+    top-items wd found flat node; \items; \found2;
+    top-last wd found2 items; \items2; \found3;
+    (chain items2) found3];
+\wd-dup [seen -> #match {
+    nil []
+  | cons [w t ->
+        if seen.has wd-name w [type-error "The type of the word %s is declared twice" wd-name w]
+                              [wd-dup (seen.put (wd-name w) #t) t]]}];
+\wd-table [m -> #match {nil [m] | cons [w t -> wd-table (m.put (wd-name w) wd-type w) t]}];
+\wd-check [found -> #match {
+    nil []
+  | cons [w t ->
+        \name wd-name w;
+        \defs get-or name nil found;
+        if empty defs [type-error "The word %s has a declared type but no definition outside all brackets" name]
+        [if > len defs 1 [type-error "The word %s has a declared type and is defined more than once" name]
+        [if nth 0 defs [type-error "The word %s has a type declared with #type; its definition cannot declare another" name]
+        [wd-check found t]]]]}];
+\wd-forward [#match {
+    nil [nil]
+  | cons [w t -> cons (wdecl (new-declared wd-name w) wd-type w) wd-forward t]}];
+\wd-bound [bound -> #match {
+    nil [bound]
+  | cons [w t -> wd-bound (bound.put (wd-name w) new-declared wd-name w) t]}];
+#; "the program with the definitions of the declared words marked, the
+    new names of those words, each with its declared type, and the names
+    that the program starts with"
+\declare-words [node words ->
+    if empty words [node nil #{}] [
+        wd-dup #{} words;
+        top-words node (wd-table #{} words) #{}; \node2; \found;
+        wd-check found words;
+        node2 (wd-forward words) wd-bound #{} words]];
+
+\rename [w bound ->
+    if bound.has w [bound.get w]
+    [if = w ":main" [#match {some [n -> "%s %s" w n] | none [w]} find "main" bound] [w]]];
 \vary [node d bound pre counts -> #match {
     n-word [w type -> (n-word (rename w bound) type) counts]
   | n-seq [kind l r ->
@@ -978,7 +1171,7 @@
     } let-binder item rest]} items];
 \enter-group [srcs bound counts ->
     gen-all counts srcs; \names; \c2;
-    names (bind-all bound names srcs) c2];
+    names (bind-group bound names srcs) c2];
 \vary-let [quote binder rest d bound pre out counts ->
     #match {n-scope [bk bargs bbody ->
     #match {n-scope [qk qargs qbody ->
@@ -987,7 +1180,7 @@
         \names; \group; \c1;
         \own nth 0 names;
         name-args bargs #{} (some own) c1; \bargs2; \c2;
-        vary-scope 0 qargs qbody d (group.put src own) c2; \q2; \c3;
+        vary-scope 0 qargs qbody d (bind-word group src own) c2; \q2; \c3;
         vary-body bbody d (bind-args (tail bargs) (tail bargs2) group) (tail names) c3; \body2; \c4;
         vary-items rest d bound nil (cons (n-scope bk bargs2 body2) cons q2 out) c4]
       | #else [x -> internal "a definition is a quote"]} quote]
@@ -1089,7 +1282,14 @@
 #type tc {
     tc-count : num  tc-vsub : (map num typ)  tc-rsub : (map num cstk)
     tc-used : (map num bool)  tc-pending : (list pend)  tc-solved : (map str (opt binding))
-    tc-guess : guess  tc-age : age};
+    tc-guess : guess  tc-age : age  tc-top : top};
+#; "The program's own line (see own-word): the stack that a program starts
+    with (below zero before its first word has been met), the stack that
+    each statement outside all brackets left with the names that the
+    statement binds, the latest first, and the new name of main, if the
+    program has one to call."
+#type top {tp-ground : num  tp-marks : (list mk)  tp-entry : (opt str)};
+#type mk {mk num str};
 #; "The recursive words that are being inferred with a guess that a pass
     came up with (their names; none: the empty string), how many types one
     type may be made of meanwhile, and how many steps the matching of two
@@ -1120,14 +1320,15 @@
 
 \tc-fresh [st ->
     \n + st.tc-count 1;
-    n tc n st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age];
-\bind-var [v t st -> tc st.tc-count (st.tc-vsub.put v t) st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age];
-\bind-row [r s st -> tc st.tc-count st.tc-vsub (st.tc-rsub.put r s) st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age];
-\set-pending [p st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used p st.tc-solved st.tc-guess st.tc-age];
-\set-solved [s st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending s st.tc-guess st.tc-age];
-\set-used [id st -> tc st.tc-count st.tc-vsub st.tc-rsub (st.tc-used.put id #t) st.tc-pending st.tc-solved st.tc-guess st.tc-age];
-\set-guess [g st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved g st.tc-age];
-\set-age [a st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess a];
+    n tc n st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
+\bind-var [v t st -> tc st.tc-count (st.tc-vsub.put v t) st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
+\bind-row [r s st -> tc st.tc-count st.tc-vsub (st.tc-rsub.put r s) st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
+\set-pending [p st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used p st.tc-solved st.tc-guess st.tc-age st.tc-top];
+\set-solved [s st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending s st.tc-guess st.tc-age st.tc-top];
+\set-used [id st -> tc st.tc-count st.tc-vsub st.tc-rsub (st.tc-used.put id #t) st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
+\set-guess [g st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved g st.tc-age st.tc-top];
+\set-top [t st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age t];
+\set-age [a st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess a st.tc-top];
 #; "the variable x is given a value whose free variables are free"
 \given [x free st ->
     if < x st.tc-age.a-oldest [if any-above x iter free [set-age (age x st.tc-age.a-since) st] [st]] [st]];
@@ -1844,6 +2045,111 @@
     tc-fresh st1; \from; \st2;
     (eff (cstk r cons (c-var from) nil) (cstk r cons to nil)) #t
     set-pending (append st2.tc-pending cons (pend what (c-var from) to) nil) st2];
+#; "The program's own line.  The statements of a program that are outside
+    all brackets may bind names and do nothing else: each takes nothing
+    from the stack and leaves nothing on it.  The parser puts a word of its
+    own after each of them, and one before the first.
+
+    The stack that the program starts with is a row variable, the ground.
+    The word after a statement takes whatever stack there is, which is
+    noted, and leaves the ground: the next statement starts from the empty
+    stack whatever the one before it did.  A statement that takes
+    something from the stack gives the ground items, which is found at the
+    word after it.  What a statement left is looked at when the whole
+    program has been inferred (grounded): a statement that binds names is
+    its value and then a block that holds the statements after it, and
+    what the value leaves under the names is only known once the block has
+    been inferred."
+\statement [names -> if = names "" ["A top-level expression"] ["The top-level binding of%s" names]];
+\plural [n -> if = n 1 [""] ["s"]];
+#; "Is name a word that can be called as main is: on the empty stack, with
+    the number of arguments and, on top of it, the arguments, to leave a
+    number and nothing else?  If so it is the program's main; if not it is
+    a word like any other.  The call is inferred as any other call is, so
+    a main whose type is not as general as (U num (vec str) -> U num) but
+    can be made to fit where it is called is called.  (When words of one
+    name and different types can stand side by side, it is this call that
+    will choose among the words called main.)"
+\main-fits [ground out st -> #match {
+    s-ok [st2 ->
+        #; "(a word that takes more than it is given would take it from
+            the empty stack)"
+        if empty stack-items sprune (cstk ground nil) st2 [some st2] [none]]
+  | s-err [msg st2 -> none]
+  } solve (cons (j-stacks out (cstk ground cons (c-atom "num") nil) #t) nil) first-step st];
+\find-main [name en st -> #match {
+    none [st]
+  | some [b -> #match {binding [type word qs varies id ->
+        if word [
+            \ground st.tc-top.tp-ground;
+            instantiate qs st; \m; \st1;
+            #match {
+                c-func [a b ->
+                    \given cstk ground cons (c-app "vec" cons (c-atom "str") nil) cons (c-atom "num") nil;
+                    #match {
+                        some [st3 -> \t st3.tc-top; set-top (top t.tp-ground t.tp-marks some name) st3]
+                      | none [st1]
+                    } #match {
+                        s-ok [st2 -> main-fits ground b st2]
+                      | s-err [msg st2 -> none]
+                    } solve (cons (j-stacks given a #t) nil) first-step st1]
+              | #else [x -> st]
+            } if empty qs [type] [copy (fits type st1) m st1]
+        ] [st]]} b]
+  } find name en.e-table];
+\own-word [w en st ->
+    \t st.tc-top;
+    \kind w.char-at 1;
+    if = kind 94 [
+        #; "(also what the first statement after a definition starts with:
+            there the ground is known already)"
+        tc-fresh st; \any; \st1;
+        if < t.tp-ground 0 [
+            tc-fresh st1; \ground; \st2;
+            (eff (cstk any nil) (cstk ground nil)) #t set-top (top ground t.tp-marks t.tp-entry) st2
+        ] [(eff (cstk any nil) (cstk t.tp-ground nil)) #t st1]
+    ] [if = kind 59 [
+        \names w.slice 2 w.length;
+        if not empty stack-items sprune (cstk t.tp-ground nil) st
+            [type-error "%s takes values from the stack, which is empty there" statement names] [
+            tc-fresh st; \left; \st1;
+            (eff (cstk left nil) (cstk t.tp-ground nil)) #t
+            set-top (top t.tp-ground (cons (mk left names) t.tp-marks) t.tp-entry) st1]
+    ] [
+        \st1 if > w.length 6 [find-main (w.slice 6 w.length) en st] [st];
+        identity st1; \e; \st2;
+        e #t st2]]];
+#; "Every statement outside all brackets left the stack as empty as the
+    program found it.  This is looked at twice.  The first time, before
+    what is still unsettled at the end of the program is settled, a stack
+    of which nothing is known yet is passed over: it may be about to become
+    known.  The last time such a stack is made the empty one, as that of a
+    statement that never returns can be."
+\grounded-marks [last ground st -> #match {
+    nil [st]
+  | cons [m t -> #match {mk [left names ->
+        \l sprune (cstk left nil) st;
+        \g sprune (cstk ground nil) st;
+        if = stack-row l stack-row g [
+            \has len stack-items l;
+            \wants len stack-items g;
+            if > has wants [
+                type-error "%s leaves %d value%s on the stack; top-level code can only bind names"
+                    (statement names) (- has wants) plural - has wants]
+            [if < has wants [
+                type-error "%s is %d value%s short" (statement names) (- wants has) plural - wants has]
+            [grounded-marks last ground st t]]
+        ] [if last [#match {
+            s-ok [st2 -> grounded-marks last ground st2 t]
+          | s-err [msg st2 -> type-error "%s does not leave the stack empty (%s)" (statement names) msg]
+        } solve (cons (j-stacks l g #f) nil) first-step st] [grounded-marks last ground st t]]]} m]}];
+\grounded [last st ->
+    \ground st.tc-top.tp-ground;
+    if < ground 0 [st] [
+        \st2 grounded-marks last ground st rev st.tc-top.tp-marks;
+        if not empty stack-items sprune (cstk ground nil) st2
+            [type-error "Top-level code takes values from the stack, which is empty there"] [st2]]];
+
 #; "a reference to a word: its effect, whether it runs, and what is known"
 \leaf-word [w en st ->
     if en.e-di.di-shared.has w [
@@ -1851,6 +2157,8 @@
         takes (tk-field w) (c-var to) st1
     ] [#match {
         none [
+            #; "(a word that the parser put into the program)"
+            if starts-with 58 w [own-word w en st] [
             #; "the built-in words that have no one type: a variable, a
                 constructor or a field of the same name is found first"
             if = w "size" [takes tk-size (c-atom "num") st]
@@ -1864,7 +2172,7 @@
                     some [p -> #match {partial [ctor number ->
                         type-error "Unbound word: %s (a field of %s, but not of every constructor of %s with the same type; use #match)"
                             w ctor dt-name type-of number en.e-di]} p]
-                  | none [type-error "Unbound word: %s" w]} find w en.e-di.di-partial]} item-word w]]]
+                  | none [type-error "Unbound word: %s" w]} find w en.e-di.di-partial]} item-word w]]]]
       | some [b -> #match {binding [type word qs varies id ->
             \st1 if > id 0 [set-used id st] [st];
             instantiate qs st1; \m; \st2;
@@ -2289,7 +2597,7 @@
         (tc st.tc-count entry.tc-vsub entry.tc-rsub st.tc-used
             (take (len entry.tc-pending) st.tc-pending) st.tc-solved
             (if = passes 0 [entry.tc-guess] [guess (join ", " stuck ms assumed) entry.tc-guess.g-most 0])
-            st.tc-age);
+            st.tc-age st.tc-top);
     \recs; \st1;
     infer-quotes ms (bind-recs ms recs en) st1; \types; \st2;
     settle-all types assumed recs #t en settle-fields (len entry.tc-pending) #f en.e-di st2;
@@ -2336,13 +2644,38 @@
 #; "(a type worked out from a guess may be made of as many types as this:
     the types of ordinary code are as big as the stack is high or the
     brackets are deep, so the bound grows with the program)"
-\typecheck [code d ->
-    \st0 tc 3 #{} #{} #{} nil #{} (guess "" (+ 131072 * 4 opt-size code) 0) (age never never);
+#; "the words whose types are declared with #type (fwd: their new names
+    and the declared types) are in scope everywhere, like the built-in
+    ones"
+\add-forward [fwd table di st -> #match {
+    nil [table st]
+  | cons [f t ->
+        \name wd-name f;
+        annot (wd-type f) nil #{} di st; \sig; \names; \st2;
+        \declared map [p -> #1 p] names;
+        \b #match {
+            c-all [vars ia oa -> new-binding (c-func ia oa) #t append vars declared]
+          | c-func [ia oa -> new-binding sig #t declared]
+          | #else [x -> internal "the declared type of a word is a function type"]} sig;
+        #; "(any stands for a type that is found by inference, and there is
+            nothing to infer it from where the word is used before it is
+            defined)"
+        if b-varies b [
+            type-error "The type declared for the word %s cannot leave anything open: write a variable where it has any"
+                before-colon name 0
+        ] [add-forward t (table.put name b) di st2]]} fwd];
+#; "checks a program; the answer is the new name of its main, if it has
+    one to call"
+\typecheck [code d fwd ->
+    \st0 tc 3 #{} #{} #{} nil #{} (guess "" (+ 131072 * 4 opt-size code) 0) (age never never)
+        (top -1 nil none);
     (if empty d.d-decls [(dinfo #{} #{} #{} #{} #{}) builtin-table st0]
                         [declare d builtin-table st0]);
     \di; \table; \st1;
-    infer-opt code (env table nil di) st1; \e; \st2;
-    show-eff e settle-fields 0 #t di st2];
+    add-forward fwd table di st1; \table2; \st1b;
+    infer-opt code (env table2 nil di) st1b; \e; \st2;
+    \st3 grounded #t settle-fields 0 #t di grounded #f st2;
+    st3.tc-top.tp-entry];
 
 #; "---------------------------------------------------------------- flattening
     (simplify.rs)
@@ -2523,6 +2856,10 @@
         "read" (cons (ins d-stack "read" a-none a-none) nil)
         "length" un d-stack "len"
         "fail" un d-none "fail"
+        #; "the call of main: the instruction pushes the number of
+            arguments and the arguments itself"
+        ":args" (cons (ins d-none "args" a-none a-none) nil)
+        ":exit" un d-none "exit"
     }];
 
 #; "---------------------------------------------------------------- code generation
@@ -2780,13 +3117,42 @@
   | cons [c t ->
         #match {cinfo [name id type tag fields -> print "d %s %d%s" name tag ctor-fields d fields]} c;
         print-ctors d t]}];
-\compile [src ->
-    parse src; \code; \decls;
+#; "The words that the parser put into a program, once it has been
+    checked: the ones after the statements are replaced by nothing, and
+    the call of main by the call, if there is a main to call (entry).  They
+    are all in the program's own line: in the blocks and the sequences
+    outside all other brackets."
+\own-node [entry w ->
+    if = 109 w.char-at 1 [#match {
+        some [main -> n-seq 0 (n-word ":args" none) n-seq 0 (n-word main none) n-word ":exit" none]
+      | none [nothing]} entry] [nothing]];
+\own-words [entry node -> #match {
+    n-word [w type -> if starts-with 58 w [own-node entry w] [node]]
+  | n-seq [kind l r -> if < kind 2 [n-seq kind (own-words entry l) own-words entry r] [node]]
+  | n-scope [kind args body ->
+        if = kind 2 [n-scope kind args #match {none [none] | some [b -> some own-words entry b]} body]
+                    [node]]
+  | #else [x -> node]} node];
+
+#; "prog: a program, whose statements outside all brackets only bind
+    names and which ends by calling its main; otherwise a fragment, code
+    that may leave things on the stack"
+\compile [src prog ->
+    parse src prog; \code; \words; \decls;
     \d make-data decls;
-    \merged #match {
-        none [none]
-      | some [node -> vary node d #{} nil #{}; \renamed; \counts; some merge renamed]} code;
-    \type typecheck merged d;
+    (#match {
+        none [
+            #match {
+                nil []
+              | cons [w t -> type-error
+                    "The word %s has a declared type but no definition outside all brackets" wd-name w]
+            } words;
+            none nil]
+      | some [node ->
+            declare-words node words; \node2; \fwd; \bound;
+            vary node2 d bound nil #{}; \renamed; \counts;
+            (some merge renamed) fwd]} code); \merged; \fwd;
+    \entry typecheck merged d fwd;
     #match {
         f-func [vars usage access body ->
             homes 1 0 2 0 #{} vars usage; \csize; \sym1;
@@ -2799,6 +3165,13 @@
             print-quots rev st.cs-quots;
             print-quots cons (quot (+ lsize 2) csize 0 rev main) nil]
       | #else [x -> internal "the program is a function"]
-    } flatten (#match {none [none] | some [m -> some mark m]} merged)];
+    } flatten (#match {none [none] | some [m -> some mark own-words entry m]} merged)];
 
-compile read
+#; "The source is the input.  An argument --fragment after the name of the
+    input says that it is a fragment and not a program:
+
+        parlesvm parlesc.code program.par
+        parlesvm parlesc.code fragment.par --fragment"
+\main [argv argc ->
+    compile read (if > argc 2 [not = "--fragment" argv.at 2] [#t]);
+    0]

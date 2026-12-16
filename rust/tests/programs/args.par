@@ -1,0 +1,7 @@
+#; "main is given the number of arguments and the arguments, and the number it leaves is the
+    exit status of the program."
+\show [argv i n -> if < i n [print "argument %d is %s" i argv.at i; show argv + i 1 n] []];
+\main [argv argc ->
+    print "%d arguments" argc;
+    show argv 2 argc;
+    - argc 1]

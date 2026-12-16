@@ -1,12 +1,24 @@
 //! The compiler: reads a Parles program from standard input (or from the
 //! file named as the only argument) and writes the compiled program to
 //! standard output.
+//!
+//! ```text
+//! parlesc [--fragment] [program.par]
+//! ```
+//!
+//! With `--fragment` the source is compiled as a fragment: code that may
+//! leave things on the stack, with no `main` (see `parles::compile_fragment`).
+//! `parlesvm --fragment` runs the result.
 
 use std::io::{Read, Write};
 use std::process::exit;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let fragment = args.first().map_or(false, |arg| arg == "--fragment");
+    if fragment {
+        args.remove(0);
+    }
     let source = match args.as_slice() {
         [] => {
             let mut source = String::new();
@@ -14,7 +26,9 @@ fn main() {
         }
         [path] => std::fs::read_to_string(path),
         _ => {
-            eprintln!("usage: parlesc [program.par]  (reads standard input without an argument)");
+            eprintln!(
+                "usage: parlesc [--fragment] [program.par]  (reads standard input without a file)"
+            );
             exit(2);
         }
     };
@@ -25,7 +39,9 @@ fn main() {
             exit(1);
         }
     };
-    match parles::compile(&source) {
+    let compiled =
+        if fragment { parles::compile_fragment(&source) } else { parles::compile(&source) };
+    match compiled {
         Ok(compiled) => {
             let text = compiled.serialize();
             if writeln!(std::io::stdout(), "{}", text).is_err() {

@@ -1,0 +1,5 @@
+#; "A statement outside all brackets must leave the stack as it found it."
+\square [n -> * n n];
+\nine square 3;
+square 4;
+\main [argv argc -> nine]

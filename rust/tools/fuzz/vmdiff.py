@@ -11,11 +11,11 @@ if not paths: sys.exit(__doc__)
 count = same = slow = 0; shown = []
 for path in paths:
     for line in open(path):
-        c = subprocess.run([compiler], input=line.encode(), capture_output=True)
+        c = subprocess.run(compiler.split(), input=line.encode(), capture_output=True)
         if c.returncode: continue
         try:
-            a = subprocess.run([vm1], input=c.stdout, capture_output=True, timeout=5)
-            b = subprocess.run([vm2], input=c.stdout, capture_output=True, timeout=5)
+            a = subprocess.run(vm1.split(), input=c.stdout, capture_output=True, timeout=5)
+            b = subprocess.run(vm2.split(), input=c.stdout, capture_output=True, timeout=5)
         except subprocess.TimeoutExpired:
             slow += 1; continue
         count += 1

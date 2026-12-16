@@ -1,0 +1,40 @@
+#; "Bindings in the value of a binding: each takes one value, the one written
+    last (nearest the value) takes the top of the stack."
+
+\two [x -> + x 1 * x 2];
+\a \b two 5;
+print "two 5: a = %d, b = %d" a b;
+
+\rem \quot /% 17 5;
+print "17 = %d * 5 + %d" quot rem;
+
+\x \y \z 1 "two" 3;
+print "x = %d, y = %s, z = %d" x y z;
+
+#; "a value may be worked on between two bindings"
+\sum + 10 \first 1 2;
+print "first = %d, sum = %d" first sum;
+
+#; "the names are in scope in what is written before them on the line"
+print "%s then %s" p q \p \q "q" "p";
+
+#; "a pipe before or between the bindings"
+5 | \r \d /% 17;
+print "%d rem %d" d r;
+\m 5 | /% 17 | \n;
+print "%d rem %d" n m;
+
+#; "inside a quote, and a word that leaves three values"
+\three [n -> n * n n * n * n n];
+\cubes [n -> \c \s \i three n; + i + s c];
+print "cubes 3 = %d" cubes 3;
+
+#; "the bindings of a bracket end with it"
+\outer {\inner 4; * inner 10};
+print "outer = %d" outer;
+
+#; "digits of a number, most significant first"
+\digits [n -> \last \rest /% n 10; if = rest 0 ["%d" last] ["%s %d" (digits rest) last]];
+print digits 1234;
+
+a b

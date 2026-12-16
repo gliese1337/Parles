@@ -1,13 +1,14 @@
 //! The compiler written in Parles, `../selfhost/parlesc.par`: compiled by
 //! this compiler and run on this machine, it must write for a program what
-//! this compiler writes, and stop with the same message where this one does.
+//! this compiler writes, and stop with the same message where this one does,
+//! for a fragment (given the argument `--fragment`) as for a program.
 //!
 //! The test that it compiles itself to the same text takes a quarter of a
 //! minute in a release build and far longer in a debug build, where it is
 //! left out: `cargo test --release`.
 
-use parles::vm::{load_program, run_with, Program, Stop};
-use parles::compile;
+use parles::vm::{load_program, run_main, Program, Stop};
+use parles::{compile, compile_fragment};
 use std::path::Path;
 
 fn source() -> String {
@@ -23,35 +24,115 @@ fn compiler() -> (String, Program) {
     (text, program)
 }
 
-/// What the compiler in Parles writes for a program, or its message.
-fn selfhosted(compiler: &Program, src: &str) -> Result<String, String> {
+/// What the compiler in Parles writes for a program or a fragment, or its
+/// message.
+fn selfhosted(compiler: &Program, src: &str, fragment: bool) -> Result<String, String> {
     let mut out = Vec::new();
-    match run_with(compiler, &mut src.as_bytes(), &mut out) {
-        Ok(_) => Ok(String::from_utf8(out).expect("the output is text")),
+    // its arguments: its own name, the name of its input and the mode
+    let mut args = vec!["parlesc.code".to_string(), "-".to_string()];
+    if fragment {
+        args.push("--fragment".to_string());
+    }
+    match run_main(compiler, &args, &mut src.as_bytes(), &mut out) {
+        Ok(status) => {
+            assert_eq!(status, 0, "the compiler in Parles ends with status 0");
+            Ok(String::from_utf8(out).expect("the output is text"))
+        }
         Err(Stop::Failed(message)) => Err(message),
         Err(Stop::Fault(message)) => Err(format!("VM: {}", message)),
     }
 }
 
-/// What this compiler writes for a program, as `parlesc` prints it.
-fn native(src: &str) -> Result<String, String> {
-    compile(src).map(|c| format!("{}\n", c.serialize())).map_err(|e| e.to_string())
+/// What this compiler writes for a program or a fragment, as `parlesc`
+/// prints it.
+fn native(src: &str, fragment: bool) -> Result<String, String> {
+    let compiled = if fragment { compile_fragment(src) } else { compile(src) };
+    compiled.map(|c| format!("{}\n", c.serialize())).map_err(|e| e.to_string())
 }
 
 #[test]
 fn compiles_programs_as_parlesc_does() {
     let (_, compiler) = compiler();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut programs = Vec::new();
-    for sub in ["../tests", "tests/programs"] {
+    // the sources in the test directories, and whether each is a fragment
+    let mut sources = Vec::new();
+    for (sub, fragment) in [("../tests", true), ("tests/fragments", true), ("tests/programs", false)] {
         for entry in std::fs::read_dir(dir.join(sub)).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().map_or(false, |e| e == "par") {
-                programs.push(std::fs::read_to_string(&path).unwrap());
+                sources.push((std::fs::read_to_string(&path).unwrap(), fragment));
             }
         }
     }
-    assert!(programs.len() >= 17);
+    assert!(sources.len() >= 27);
+    // programs: what the statements outside all brackets may do, words with
+    // declared types, and main
+    let programs = [
+        "",
+        r#"\main [argv argc -> print "%d" argc; 0]"#,
+        r#"\x 5; \y + x 1; \inc [+ 1]; \main [argv argc -> print "%d" inc y; argc]"#,
+        r"#type even : (A num -> A bool); \odd [n -> if = n 0 [#f] [even - n 1]]; \limit 10; \even [n -> if = n 0 [#t] [odd - n 1]]; \main [argv argc -> if even limit [0] [1]]",
+        r"#type g : (A -> A num); \f [+ 1 g]; \x 2; \g [x]; \main [argv argc -> f]",
+        r"#type id : (forall A 'x . A 'x -> A 'x); \a id 1; \id [x -> x]; \main [argv argc -> a]",
+        r"#type len : (A (list 'a) -> A num); #type (list 'a) {nil | cons 'a (list 'a)}; \xs cons 1 nil; \len [#match {nil [0] | cons [h t -> + 1 len t]}]; \main [argv argc -> len xs]",
+        r"#type g : (A -> A num); \g 5; \h [g]; \g [1]; \main [a b -> + g h]",
+        r"#; #type g : (A -> A num) \g 5; \main [a b -> g]",
+        r"\a \b /% 17 5; \s + 10 \t 1 2; 5 | \r \d /% 17; \m 5 | /% 17 | \n; \main [argv argc -> + a + b + s + t + r + d + m n]",
+        r"\x 1; {\y 2; drop + x y}; \k {\i 4; * i 10}; \main [argv argc -> k]",
+        r#"\f [fail "x"]; f; \y 2; \main [argv argc -> y]"#,
+        // (the compiler in Parles does not have words of one name and
+        // different types yet: with several words called main, it looks at
+        // the last only; see tests/structure.rs for what this one does)
+        r"\main [x -> x]; \main [argv argc -> 0]",
+        r#"\main [print "no arguments, no number"]"#,
+        r"\main 5",
+        r"\main [0]",
+        r"\main [argc : str argv -> 0]",
+        r"\main [argv argc -> argv.size]",
+        r#"\main [argv argc -> argv.at 0 | length]"#,
+        r"#type main : (A num (vec str) -> A num); \x 1; \main [drop drop x]",
+        r#"print "at the top""#,
+        r"\src read; \main [argv argc -> length src]",
+        // rejected: by the parser, by the declarations of words, by the rule
+        // for statements outside all brackets
+        r"#type g : num; \g [1]",
+        r"#type g : (A -> A num",
+        r"[#type g : (A -> A num)]; \g [1]",
+        r"#type #match : (A -> A)",
+        r"#type g : (A -> A num); \f [g]",
+        r"#type g : (A -> A num); #type g : (A -> A num); \g [1]",
+        r"#type g : (A -> A num); \g [1]; \g [2]",
+        r"#type g : (A -> A num); \g : (A -> A num) [1]",
+        r"#type g : (A -> A any); \g [1]",
+        r"#type g : (A -> A nothing); \g [1]",
+        r"#type g : (A -> A num); [\g [1]; g]; \x",
+        r#"#type g : (A -> A num); \g ["s"]"#,
+        r"#type g : (A 'x -> A 'x); \g [+ 1]",
+        r"5",
+        r"+ 1",
+        r"\x + 1",
+        r"\x 1 2",
+        r"\x",
+        r"\x; \y",
+        r"\a \b 1",
+        r"\a \b 1 2 3",
+        r"1 2; \x; \y",
+        r"\x 1; x; \y 2",
+        r"\f [1]; f",
+        r"\x 1; {\y 2; + x y}",
+        r"\x 1; drop",
+        r"\x 1 | + 2 | dup",
+        r"\x if #t [1] [fail]",
+        r"\loop [loop]; \x loop; x",
+    ];
+    for src in programs {
+        assert_eq!(selfhosted(&compiler, src, false), native(src, false), "{}", src);
+    }
+    for (src, fragment) in &sources {
+        assert_eq!(selfhosted(&compiler, src, *fragment), native(src, *fragment), "{}", src);
+    }
+    // fragments, which are also compared as programs: most of them leave
+    // something on the stack, and are rejected for it
     let also = [
         "",
         r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 10",
@@ -109,8 +190,9 @@ fn compiles_programs_as_parlesc_does() {
         r"2 | \a \b /% 7; + b",
         r"[\a \b 1 2; x -> x]",
     ];
-    for src in programs.iter().map(|p| p.as_str()).chain(also) {
-        assert_eq!(selfhosted(&compiler, src), native(src), "{}", src);
+    for src in also {
+        assert_eq!(selfhosted(&compiler, src, true), native(src, true), "{}", src);
+        assert_eq!(selfhosted(&compiler, src, false), native(src, false), "{}", src);
     }
 }
 
@@ -126,9 +208,9 @@ fn gives_up_on_types_that_grow() {
         r"\h [n -> \f [c -> if = c n [f f f]]; if < n 1 [0] [h - n 1]]; h 3",
     ];
     for src in programs {
-        let found = native(src);
+        let found = native(src, true);
         assert!(matches!(&found, Err(m) if m.contains("Cannot infer a type")), "{}", src);
-        assert_eq!(selfhosted(&compiler, src), found, "{}", src);
+        assert_eq!(selfhosted(&compiler, src, true), found, "{}", src);
     }
 }
 
@@ -136,5 +218,5 @@ fn gives_up_on_types_that_grow() {
 #[cfg_attr(debug_assertions, ignore = "slow in a debug build; run with --release")]
 fn compiles_itself() {
     let (text, compiler) = compiler();
-    assert_eq!(selfhosted(&compiler, &source()), Ok(format!("{}\n", text)));
+    assert_eq!(selfhosted(&compiler, &source(), false), Ok(format!("{}\n", text)));
 }

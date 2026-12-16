@@ -158,12 +158,45 @@ pub struct TypeDecl {
     pub variants: Vec<Variant>,
 }
 
-/// A parsed program: its type declarations and its code.
+/// `#type name : (A ... -> B ...)`: the type of a word that is defined
+/// somewhere in the program's own line, before or after the declaration.
+#[derive(Clone, Debug)]
+pub struct WordDecl {
+    pub name: String,
+    pub ty: Type,
+}
+
+/// A parsed program: its declarations and its code.
 #[derive(Debug)]
 pub struct Program {
     pub types: Vec<TypeDecl>,
+    pub words: Vec<WordDecl>,
     pub code: Option<Node>,
 }
+
+// The parser puts three kinds of word of its own into a program (see
+// `parser::Mode`).  A colon cannot occur in a source word, so none of them
+// can be written.
+
+/// The first thing a program runs: the stack is empty.
+pub const START: &str = ":^";
+
+/// What follows each statement outside all brackets: the stack must be as
+/// empty as it was at the start.  The names that the statement binds come
+/// after it, each with a space before it.
+pub const TOP: &str = ":;";
+
+/// The last thing a program runs: the call of `main`, if there is a word of
+/// that name with the type of one.  `alphavary` adds the name that `main`
+/// has there, after a space.
+pub const ENTRY: &str = ":main";
+
+/// The two words that the call of `main` is made of besides `main`: one
+/// pushes the number of arguments and the arguments, and ends the
+/// initialisation of the program; the other ends the program with the
+/// number that `main` left.
+pub const ARGS: &str = ":args";
+pub const EXIT: &str = ":exit";
 
 impl Node {
     pub fn word(val: &str) -> Node {

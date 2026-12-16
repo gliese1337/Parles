@@ -4,8 +4,9 @@ messages.  This is the generator that found the mistakes the others missed.
 
     python3 gen_mutate.py COUNT SEED [GROUP... | --seeds FILE] > programs.txt
 
-GROUP names one of the sets of seed programs below (default: all of them); --seeds FILE takes the
-seed programs from FILE, one per line.  When working on a part of the checker, write a dozen
+GROUP names one of the sets of seed programs below (default: all of them but `structure`); --seeds
+FILE takes the seed programs from FILE, one per line.  The seeds of `structure` are programs, with
+a `main`, and so are what is made of them; all the others are fragments, for `parlesc --fragment`.  When working on a part of the checker, write a dozen
 programs about it, with the variations that matter, and mutate those.  One program per line;
 pipe through `sort -u` to drop repeats."""
 import random, re, sys
@@ -330,7 +331,50 @@ print a print b \a \b "top" "second"
 \a \b 1 2 ; \b \a a b ; - a b
 \a 1 \b 2 ; \c + a b \d 3 ; + c d
 ''',
+    # programs: what the statements outside all brackets may do, types declared for words with
+    # #type, and main (these are not fragments: compile them without --fragment)
+    'structure': r'''
+\main [argv argc -> print "%d" argc ; 0]
+\x 5 ; \y + x 1 ; \main [argv argc -> print "%d" y ; 0]
+\inc [+ 1] ; \x inc 5 ; \main [argv argc -> print "%d" inc x ; argc]
+#type even : (A num -> A bool) ; \odd [n -> if = n 0 [#f] [even - n 1]] ; \limit 10 ; \even [n -> if = n 0 [#t] [odd - n 1]] ; \main [argv argc -> if even limit [0] [1]]
+#type g : (A -> A num) ; \f [+ 1 g] ; \x 2 ; \g [x] ; \main [argv argc -> f]
+#type g : (A -> A num) ; \f [g] ; \y f ; \g [1] ; \main [argv argc -> y]
+#type show : (A num -> A str) ; \twice [n -> "%s%s" show n show n] ; \k 3 ; \show ["%d"] ; \main [argv argc -> print twice k ; 0]
+#type id : (forall A 'x . A 'x -> A 'x) ; \a id 1 ; \id [x -> x] ; \main [argv argc -> a]
+#type len : (A (list 'a) -> A num) ; #type (list 'a) {nil | cons 'a (list 'a)} ; \xs cons 1 cons 2 nil ; \len [#match {nil [0] | cons [h t -> + 1 len t]}] ; \main [argv argc -> len xs]
+\a \b /% 17 5 ; \main [argv argc -> + a b]
+\a + 10 \b 1 2 ; \main [argv argc -> + a b]
+\t #[1 2 3] ; \m #{1 "one" 2 "two"} ; \main [argv argc -> print m.get 1 ; t.size]
+\main [argv argc -> print argv.at 0 ; size argv]
+\main [argv argc -> if > argc 1 [print argv.at 1 ; 0] [1]]
+\main [argv argc -> 0] ; \main [x -> x]
+\main [0]
+\main 5
+\helper [print] ; \main [argv argc -> helper "from main" ; 0]
+\x 1 ; print "%d" x ; \main [argv argc -> 0]
+\greet [print "hi"] ; greet ; \main [argv argc -> 0]
+\src read ; \main [argv argc -> length src]
+\main [argv argc -> print read ; 0]
+1 2 ; \x ; \main [argv argc -> x]
+\x 1 2 ; \main [argv argc -> x]
+\x { 1 } ; { \y 2 ; drop y } ; \main [argv argc -> x]
+\x fail "no" ; \main [argv argc -> x]
+\x 1 | \y ; \main [argv argc -> y]
+\f [x -> x] ; \a f 1 ; \b f "s" ; \main [argv argc -> print b ; a]
+#type f : (A num -> A num) ; \f [x -> if < x 1 [0] [f - x 1]] ; \r f 3 ; \main [argv argc -> r]
+#type f : (A num -> A num) ; \r f 3 ; \f [x -> x] ; \main [argv argc -> r]
+#type pt {x : num y : num} ; \p pt 1 2 ; \main [argv argc -> + p.x p.y]
+\a 2 | /% 7 | \b ; 2 | \c \d /% 7 ; \main [argv argc -> + a + b + c d]
+\e 5 | + g \g 1 ; \main [argv argc -> + e g]
+1 | \x | \y dup ; \main [argv argc -> + x y]
+\f [1] ; \g [2] ; \x f | + g ; { } ; \h [x] ; \y h ; \main [argv argc -> y]
+\f [1] ; drop f ; \g [f] ; ; \x g ; \main [argv argc -> call kept.at 0 ; x] ; \kept #[[x]]
+''',
 }
+
+# the groups whose seeds are programs and not fragments
+PROGRAMS = ('structure',)
 
 def main(argv):
     if len(argv) < 2: sys.exit(__doc__)
@@ -340,7 +384,8 @@ def main(argv):
     else:
         for group in rest:
             if group not in SEEDS: sys.exit('no group %s; the groups are %s' % (group, ', '.join(SEEDS)))
-        seeds = [line for group in rest or SEEDS for line in SEEDS[group].strip().split('\n')]
+        groups = rest or [group for group in SEEDS if group not in PROGRAMS]
+        seeds = [line for group in groups for line in SEEDS[group].strip().split('\n')]
     token = re.compile(r'"[^"]*"|#;|#[\[({]|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
     corpus = [token.findall(s) for s in seeds]
     vocab = sorted({t for c in corpus for t in c}) + ['[', ']', ';', '\\', '->', 'call', 'if', 'dup', 'drop', 'swap', '1', '#t']

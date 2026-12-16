@@ -8,7 +8,7 @@
 
 use parles::typechecker::show;
 use parles::vm::{format_stack, load_program, run_program};
-use parles::compile;
+use parles::compile_fragment as compile;
 
 enum Want {
     /// type, final stack or `VM: error`, printed text

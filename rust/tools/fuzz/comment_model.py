@@ -46,7 +46,7 @@ def strip(t):
     return out
 def run(exe, src):
     try:
-        p = subprocess.run([exe], input=src.encode(), capture_output=True, timeout=10)
+        p = subprocess.run(exe.split(), input=src.encode(), capture_output=True, timeout=10)
     except subprocess.TimeoutExpired:
         print('   timeout:', src, flush=True); return ('timeout', b'', b'')
     return (p.returncode, p.stdout, p.stderr)

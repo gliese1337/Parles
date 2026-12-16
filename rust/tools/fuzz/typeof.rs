@@ -19,7 +19,7 @@ fn main() {
     for line in stdin.lock().lines() {
         let src = line.unwrap();
         let compiled = std::panic::catch_unwind(|| {
-            parles::compile(&src).map(|c| (parles::typechecker::show(&c.ty), c.serialize()))
+            parles::compile_fragment(&src).map(|c| (parles::typechecker::show(&c.ty), c.serialize()))
         });
         match compiled {
             Ok(Ok((ty, text))) => println!("T\t{}\t{}", ty, text.replace('\n', "\\n")),

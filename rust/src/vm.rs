@@ -947,16 +947,44 @@ fn endings(instrs: &[Instr]) -> Vec<bool> {
     ends
 }
 
-/// Runs a program that declares no types, with no input.  What it prints
+// A compiled program and a compiled fragment are run differently (see
+// `compiler::compile` and `compiler::compile_fragment`).
+//
+// A program is given its arguments.  Until its `args` instruction, which is
+// where the call of `main` begins, it is being initialised, and the machine
+// stops it if it prints or reads.  It ends with an exit status: the number
+// that `main` left, or 0 if there was no `main` to call.
+//
+// A fragment has no arguments, may print and read wherever it likes, and
+// ends with the stack it leaves.
+
+/// Runs a fragment that declares no types, with no input.  What it prints
 /// goes to `out`.  Returns the final stack, top first.
 pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Vec<Value>, String> {
-    execute(prog, entry, &[], &mut std::io::empty(), out, &mut false)
+    execute(prog, entry, &[], &mut std::io::empty(), out, &mut false, None).map(|(stack, _)| stack)
 }
 
-/// Runs a program with no input.  What it prints goes to `out`.  Returns the
-/// final stack, top first.
+/// Runs a fragment with no input.  What it prints goes to `out`.  Returns
+/// the final stack, top first.
 pub fn run_program<W: Write>(program: &Program, out: &mut W) -> Result<Vec<Value>, String> {
-    execute(&program.quots, program.entry, &program.ctors, &mut std::io::empty(), out, &mut false)
+    let (quots, ctors) = (&program.quots, &program.ctors);
+    execute(quots, program.entry, ctors, &mut std::io::empty(), out, &mut false, None)
+        .map(|(stack, _)| stack)
+}
+
+/// Runs a program with the arguments `args`, the first of which is by
+/// custom the name of the program.  What it reads comes from `input` and
+/// what it prints goes to `out`.  Returns its exit status.
+pub fn run_main<R: Read, W: Write>(
+    program: &Program,
+    args: &[String],
+    input: &mut R,
+    out: &mut W,
+) -> Result<i64, Stop> {
+    let mut failed = false;
+    execute(&program.quots, program.entry, &program.ctors, input, out, &mut failed, Some(args))
+        .map(|(_, status)| status.unwrap_or(0))
+        .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
 }
 
 /// Why a run ended without a final stack.
@@ -968,18 +996,32 @@ pub enum Stop {
     Fault(String),
 }
 
-/// Runs a program.  What it reads comes from `input` and what it prints goes
-/// to `out`.  Returns the final stack, top first.
+/// Runs a fragment.  What it reads comes from `input` and what it prints
+/// goes to `out`.  Returns the final stack, top first.
 pub fn run_with<R: Read, W: Write>(
     program: &Program,
     input: &mut R,
     out: &mut W,
 ) -> Result<Vec<Value>, Stop> {
     let mut failed = false;
-    execute(&program.quots, program.entry, &program.ctors, input, out, &mut failed)
+    execute(&program.quots, program.entry, &program.ctors, input, out, &mut failed, None)
+        .map(|(stack, _)| stack)
         .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
 }
 
+/// What the machine says when a program prints or reads before its `main`
+/// has been called.
+fn initialising(what: &str) -> String {
+    format!(
+        "{} during initialisation: only main, and what it calls, can {}",
+        what, what
+    )
+}
+
+/// Runs a program with the arguments `args`, or a fragment if there are
+/// none.  Returns the final stack and, if the run was ended by `exit`, the
+/// exit status.
+///
 /// `failed` is set if the error returned is the message of the program's
 /// own `fail`.
 fn execute<W: Write>(
@@ -989,7 +1031,10 @@ fn execute<W: Write>(
     input: &mut dyn Read,
     out: &mut W,
     failed: &mut bool,
-) -> Result<Vec<Value>, String> {
+    args: Option<&[String]>,
+) -> Result<(Vec<Value>, Option<i64>), String> {
+    // a program is being initialised until it comes to its `args`
+    let mut init = args.is_some();
     let ctors: Vec<Rc<CtorDef>> = ctors.iter().cloned().map(Rc::new).collect();
     let ends: Vec<Vec<bool>> = prog.iter().map(|q| endings(&q.instrs)).collect();
     // set up the global environment
@@ -1035,6 +1080,9 @@ fn execute<W: Write>(
             Op::Gt => truth(int(&v1)? > int(&v2)?),
             Op::Eq => truth(equal(&v1, &v2)),
             Op::Read => {
+                if init {
+                    return Err(initialising("read"));
+                }
                 let mut bytes = Vec::new();
                 input.read_to_end(&mut bytes).map_err(|e| format!("cannot read the input: {}", e))?;
                 Value::Str(Text::new(String::from_utf8(bytes).map_err(|_| "the input is not UTF-8")?))
@@ -1132,12 +1180,21 @@ fn execute<W: Write>(
                 Value::Clos(quot, ancestor(&frame.env, dskip)?.clone())
             }
             Op::Print => {
+                if init {
+                    return Err(initialising("print"));
+                }
                 writeln!(out, "{}", v1).map_err(|e| e.to_string())?;
                 Value::None
             }
             Op::Call => {
                 let (quot, penv) = match v1 {
                     Value::Clos(quot, penv) => (quot, penv),
+                    // (a variable has no value until it is bound, and a
+                    // word with a declared type can be referred to before
+                    // that)
+                    Value::None => {
+                        return Err("a word was called before its definition was reached".to_string())
+                    }
                     v => return Err(format!("expected a closure, found {}", v)),
                 };
                 if ends[frame.quot][ip] {
@@ -1247,6 +1304,15 @@ fn execute<W: Write>(
                 stack.push(key);
                 Value::None
             }
+            Op::Args => {
+                let args = args.ok_or("args: a fragment has no arguments")?;
+                init = false;
+                stack.push(Value::Int(args.len() as i64));
+                let items = args.iter().map(|arg| Value::Str(Text::new(arg.as_str()))).collect();
+                stack.push(Value::Group(Rc::new(Group { shape: Shape::Vector, items })));
+                Value::None
+            }
+            Op::Exit => return Ok((stack, Some(int(&v1)?))),
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;
                 if at > stack.len() {
@@ -1278,7 +1344,7 @@ fn execute<W: Write>(
     }
 
     stack.reverse();
-    Ok(stack)
+    Ok((stack, None))
 }
 
 fn jump(ip: usize, offset: i64) -> Result<usize, String> {

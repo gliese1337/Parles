@@ -1,4 +1,4 @@
 5 in (1, 10): yes
 50 in (1, 10): no
 #t or #f: yes, #t and #f: no
-Final Stack: ['no']
+#t xor #t: no

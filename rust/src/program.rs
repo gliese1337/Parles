@@ -51,6 +51,18 @@
 //! after the one in the register, then the value at the cursor's place and
 //! then its key, which for a vector is the position.
 //!
+//! A program ends by calling its `main`, if it has one:
+//!
+//! ```text
+//! n = args             push the number of arguments, then the arguments
+//! n = call [0]7        main
+//! r0 = pop
+//! n = exit r0          the exit status
+//! ```
+//!
+//! Everything before `args` is the program's initialisation, during which
+//! the machine refuses `print` and `read`.  `exit rN` ends the run.
+//!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
 //!
@@ -170,9 +182,16 @@ pub enum Op {
     /// Pushes a cursor at the place after the one in the first argument,
     /// then the value at that cursor's place, then its key.
     Next,
+    /// Pushes the number of the program's arguments and then the arguments,
+    /// a vector of strings.  This is where a program's `main` starts: what
+    /// ran before it was the initialisation, which may not print or read.
+    Args,
+    /// Ends the program; the number in the first argument is its exit
+    /// status.
+    Exit,
 }
 
-const OPS: [(Op, &str); 41] = [
+const OPS: [(Op, &str); 43] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -214,6 +233,8 @@ const OPS: [(Op, &str); 41] = [
     (Op::Iter, "iter"),
     (Op::Done, "done"),
     (Op::Next, "next"),
+    (Op::Args, "args"),
+    (Op::Exit, "exit"),
 ];
 
 impl Op {

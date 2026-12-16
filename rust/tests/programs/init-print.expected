@@ -1,0 +1,2 @@
+VM: print during initialisation: only main, and what it calls, can print
+[exit status 1]

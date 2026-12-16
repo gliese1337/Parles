@@ -8,20 +8,21 @@ developed. No dependencies outside the standard library.
 
 ```
 cargo build --release
-target/release/parlesc < ../tests/test11.par | target/release/parlesvm
+target/release/parlesc tests/programs/forward.par | target/release/parlesvm
 ```
 
-`parlesc` reads a program from standard input, or from the file named as its
-argument, and writes the compiled program to standard output. An error goes
-to standard error as `Type error: ...` or `Syntax error: ...`, with exit
-status 1.
+`parlesc [--fragment] [program.par]` reads a program from standard input, or
+from the file named as its argument, and writes the compiled program to
+standard output. An error goes to standard error as `Type error: ...` or
+`Syntax error: ...`, with exit status 1.
 
-`parlesvm [program [input]]` reads a compiled program the same way, runs it,
-and prints `Final Stack: [...]`, top first (a stack in a type is written
-the other way, top last). A failure at run time (`VM:
-division by zero`, `VM: integer overflow`, `VM: stack underflow`) goes to
-standard error after whatever the program printed, with exit status 1. So
-does the message of the program's own `fail`, without the `VM:`.
+`parlesvm [program [input [argument ...]]]` reads a compiled program the
+same way and runs it. Its exit status is the number that the program's
+`main` left, as much of it as the system takes, or 0 if the program has no
+`main`. A failure at run time (`VM: division by zero`, `VM: integer
+overflow`, `VM: print during initialisation: ...`) goes to standard error
+after whatever the program printed, with exit status 1. So does the message
+of the program's own `fail`, without the `VM:`.
 
 What the program gets from `read` is the file named as the input, or else
 what is left of standard input. That is nothing when the program itself was
@@ -34,6 +35,21 @@ target/release/parlesvm scan.code < tests/programs/scan.input
 target/release/parlesc tests/programs/scan.par | target/release/parlesvm - tests/programs/scan.input
 ```
 
+The arguments of `main` are the command line from the name of the program
+on, as it was written: `parlesvm args.code - alpha beta` gives it 4, the
+strings `args.code`, `-`, `alpha` and `beta`.
+
+With `--fragment` as their first argument both work on a fragment: code that
+may leave things on the stack, with no `main`, as programs were before they
+had one (see "Programs" in the top-level README, and "Programs and
+fragments" below). `parlesvm --fragment [program [input]]` prints the stack
+the fragment leaves as `Final Stack: [...]`, top first (a stack in a type is
+written the other way, top last):
+
+```
+target/release/parlesc --fragment < ../tests/test11.par | target/release/parlesvm --fragment
+```
+
 With the environment variable `PARLES_TIME` set, `parlesc` reports the time
 each pass took on standard error.
 
@@ -43,9 +59,20 @@ each pass took on standard error.
 cargo test
 ```
 
+The tests of the language itself are of fragments (`parles::compile_fragment`
+and the `run` functions of `vm.rs` that return the stack): they say what
+type a piece of code has and what it leaves. `tests/structure.rs`, the
+programs of `tests/programs` and part of `tests/selfhost.rs` are of programs.
+
 * `tests/types.rs`: the cases of `ParlesTypeTest.py` (inferred type or
   rejection, and the stack the VM leaves), and a few more for syntax errors,
   run-time errors and the cases listed under "Differences" below.
+* `tests/structure.rs`: programs. What the statements outside all brackets
+  may do, with the message for each way of doing something else; `main`,
+  its arguments and its status, and the words called `main` that are not
+  called; printing and reading before `main`; and the types declared for
+  words with `#type`: each program with what it prints and its status, how
+  it is stopped, or the compiler's message.
 * `tests/syntax.rs`: the syntax that only this implementation has (see
   "Beyond the Python implementation"): type, final stack and output of each
   program, or the compiler's message.
@@ -68,16 +95,21 @@ cargo test
 * `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
   program with its input, and what it leaves and prints or how it stops.
 * `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
-  Parles" below) against this one, on the test programs and on a few that are
-  rejected; and, in a release build only, on itself.
+  Parles" below) against this one, on the test programs and fragments, on
+  some fifty programs about what `tests/structure.rs` is about, and on
+  fragments that are rejected, each as a fragment and as a program; and, in
+  a release build only, on itself.
 * `tests/deep.rs`: programs of 10,000 statements, compiled and run on a
   thread with a 512 KiB stack; and stacks 100,000 values high (4,000 in a
   debug build).
-* `tests/programs.rs`: every program in `../tests` and in `tests/programs`,
+* `tests/programs.rs`: every program in `tests/programs`, and every
+  fragment in `../tests` and in `tests/fragments` (with `--fragment`),
   through the two binaries, against its `.expected` file. A program with an
-  `.input` file beside it reads that. `PARLES_UPDATE=1 cargo test` rewrites
-  the `.expected` files. Programs that the Python
-  implementation cannot compile belong in `tests/programs`.
+  `.input` file beside it reads that, and the lines of an `.args` file are
+  its arguments; a status that is not 0 is the last line of what is
+  expected. `PARLES_UPDATE=1 cargo test` rewrites the `.expected` files.
+  Fragments that the Python implementation cannot compile belong in
+  `tests/fragments`.
 * Unit tests in `src/format.rs`: each directive against what C prints.
 
 ## Layout
@@ -245,6 +277,129 @@ them.
   quotes deep inside a recursive word, whose type is as deep, compiles as
   before, which is what the part of the bound that grows with the program
   is for.
+
+## Programs and fragments
+
+A program's statements outside all brackets only bind names, and its `main`
+is called when they have run; a fragment is code like the contents of a
+bracket. The language is in the top-level README ("Programs"). The compiler
+has both as modes of one pipeline (`compiler::compile` and
+`compile_fragment`, `parser::Mode`), which differ in three words that the
+parser puts into a program. A source word cannot have a colon in it, so they
+cannot be written, and they are found only in the code outside all brackets.
+
+* **The parser** puts `:^` before the first statement, a word `:; names`
+  after each statement outside the brackets, `names` being what the
+  statement binds, and `:main` at the end. No word follows a statement that
+  is nothing but the definition of a word, `\name [...]`: a quote that is
+  bound leaves the stack as it was whatever is in it, and a word between two
+  definitions would part the group they make (see "Recursion"). Since the
+  statements after a definition are inside the block that binds the word,
+  where inference starts on a stack it knows nothing about, the first
+  statement after a definition that is not another has `:^` before it.
+  `#type name : type` goes on a list of its own, `ast::Program::words`.
+* **`alphavary`** finds the definitions outside the brackets of the words
+  with a declared type before it renames anything: a statement that binds a
+  name is a block that holds the statements after it, so the program's own
+  line is what runs last at each level. Such a word has its new name from
+  the start, with the program's first statement in its scope; its binder is
+  given the declared type, which makes it a signature like any other. The
+  parser's `:main` becomes `:main name`, with the name that `main` has
+  where the program ends, if it has one.
+* **The type checker** looks a name up among the declared words after the
+  variables in scope and before the built-in words, so nothing else changes
+  for a word used before its definition: the declared type is closed, like a
+  built-in word's, and the definition is checked against it when its group
+  is reached.
+
+  The stack that the program starts with is a row variable, the _ground_.
+  `:^` takes any stack and leaves the ground. `:; names` takes whatever
+  stack there is, which is noted, and leaves the ground, so each statement
+  starts from the empty stack whatever the one before it did, and one
+  mistake is one message. If the ground has been given items by then, the
+  statement before took something (`... takes values from the stack`). What
+  a statement _left_ is not looked at there but when the whole program has
+  been inferred, by going through the noted stacks in order (`grounded`): a
+  statement that binds names is its value followed by a block of everything
+  after it, and the value is joined to the block, and so to the names, only
+  when the block is done. The stack noted should then be the ground: more
+  items is a statement that left values, fewer one with a name and no value
+  for it.
+
+  `:main name` is the call of that word on the ground, with a `num` and a
+  `(vec str)` on it, to leave a `num`, inferred as any call is. If it does
+  not fit, or fits only by taking items from the ground, what it changed is
+  undone (`undo`) and the program has no `main`. Afterwards the words are
+  replaced in the tree: `:^` and `:;` by nothing, `:main` by `:args name
+  :exit`, or by nothing.
+* **The machine** has two instructions for the call. `n = args` pushes the
+  number of arguments and then the arguments, and ends the initialisation:
+  until it, a program that comes to `print` or `read` is stopped. `n = exit
+  rN` ends the run with the status in the register. Reading a variable that
+  has not been bound gives nothing, as it always did, and calling nothing is
+  how a word with a declared type is found to have been called before its
+  definition was reached. Run as a fragment (`run`, `run_program`,
+  `run_with`), the machine is as it was, and returns the stack.
+
+```text
+s = clos [0]0        \main [argv argc -> 0]
+r2 = pop
+n = args             the number of arguments and the arguments
+n = call r2
+r0 = pop
+n = exit r0
+```
+
+The fragments are what the tests of the language and the tools in
+`tools/fuzz` work on, since a fragment shows what it worked out: compiled as
+a fragment, a source gives the text it gave before there were programs
+(checked on 13,881 fragments from the generators: one differs, in the
+message for `#type p : x`, which used to be a syntax error of another kind).
+`gen_program.py` makes programs of fragments, `gen_mutate.py ... structure`
+writes programs about all this, `run_programs.py` runs what is accepted and
+`selfdiff.py` compares this compiler with the one in Parles; see
+`tools/fuzz/README.md`.
+
+### Words of one name
+
+Words of one name and different types that do not hide each other are in
+this crate as a prototype (in `alphavary.rs` and the type checker; not in
+the compiler in Parles, and turned off by setting `PARLES_NO_OVERLOAD`).
+They meet programs in three places.
+
+* **`main`.** `:main` is given every word called `main` that is in scope
+  where the program ends, the innermost first: the candidates that a
+  reference to `main` there would have (`alphavary::candidates`). With one,
+  the call is tried as described above. With several, the type checker
+  chooses as it does for a call of an overloaded word on a stack that is
+  known (`decide`, with the ground, a `num` and a `(vec str)` on it as what
+  is there, and the ground and a `num` as what is to be left): a word hides
+  the ones before it that take the same; the one that fits is `main`; of
+  several that fit, the most specific; none, and the program has no `main`;
+  two of which neither is the more specific, and the program is rejected
+  (`Cannot tell which main is the program's ...`). So a `main` of another
+  type is no more in the way of the program's than it is in the way of
+  anything else, and can itself be called from it. A value called `main`
+  hides the words, as values do.
+* **Declared words.** A word with a declared type is a candidate like any
+  other definition, and one whose type is known from the start, in every
+  pass over a set of recursive words. It has one declaration and one
+  definition outside the brackets, so it is not yet one of several words of
+  its name there: `#type show : ...; \show [...]; \show [...]` is "defined
+  more than once", though inside a bracket a word of the same name stands
+  beside it. The rule that fits the rest is a declaration for each word,
+  told apart as the words are, by what they take, with each definition
+  belonging to the declaration that takes the same; "declared twice" and
+  "defined more than once" would then be errors only for the same input
+  stack. That is not done.
+* **The stack outside the brackets.** A use that waits because the depth of
+  the stack is not known is settled when the program ends, as before, and
+  the ground is by then what is under it. The statements' stacks are
+  therefore looked at twice (`grounded`): before the end is settled, when
+  a stack of which nothing is known yet is passed over, and after, when it
+  is held to the ground. (Looked at once, before, a statement `f` with two
+  words `f` was told that no `f` takes nothing and leaves nothing; it is
+  now told that it leaves a value.)
 
 ## Declared types
 
@@ -537,17 +692,18 @@ before, and so is one that many old variables were given values in.
 ## The compiler in Parles
 
 `../selfhost/parlesc.par` is the compiler again, written in Parles: one file
-of definitions, which reads a program with `read` and prints the compiled
-program a line at a time, or stops with `fail` and the message that `parlesc`
-gives. It is run by `parlesvm`:
+of definitions and a `main`, which reads a program with `read` and prints
+the compiled program a line at a time, or stops with `fail` and the message
+that `parlesc` gives. It is run by `parlesvm`; an argument `--fragment` after
+the name of its input is to it what `--fragment` is to `parlesc`:
 
 ```
 target/release/parlesc ../selfhost/parlesc.par > parlesc.code
 target/release/parlesvm parlesc.code program.par > program.code
+target/release/parlesvm parlesc.code fragment.par --fragment > fragment.code
 ```
 
-`program.code` then ends with the machine's `Final Stack: []`; the rest of it
-is what `parlesc program.par` writes.
+`program.code` is what `parlesc program.par` writes.
 
 It has the passes of this crate in the same order, and each part of the file
 names the file here that it follows: the tokenizer, comments and the parser
@@ -633,6 +789,17 @@ text or the same message for all but 8 that it takes more than a minute
 over, as it did before (recursive words inside recursive words whose
 guessed types grow).
 
+As a program, with `main`, declared words and the statements outside the
+brackets held to binding names: 3,180 lines; it compiles itself to the text
+it was run from in the time it took before, within what one run differs
+from the next on a busy machine (10 to 14 s for both), and 96 MB where it
+was 88. Checked against `parlesc` on 21,770 programs (mutations of 36
+programs about the statements outside the brackets, declared words and
+`main`; and programs made from the generators' fragments) and 2,700
+fragments: the same text or the same message for every one. `parlesc` was
+run with `PARLES_NO_OVERLOAD` for this, as `tools/fuzz/selfdiff.py` runs it:
+words of one name that do not hide each other are not in this compiler.
+
 ## Stacks in types
 
 A stack in a type is written from the bottom up, in source and in what the
@@ -647,19 +814,21 @@ always were.
 
 ## Compatibility with the Python implementation
 
-For a program that uses none of the above, the compiled program is the same
-text, byte for byte, and type errors have the same messages, so the halves
-can be mixed: `python3 ParlesCompiler.py | parlesvm` and `parlesc | python3
-ParlesVM.py` both work. The Python VM does not have the instructions `fmt`,
-`and`, `or`, `new`, `get`, `fld`, `jtag`, `read`, `len`, `char`, `slice`,
-`fail`, `mark`, `tup`, `vec` and `map`.
+The Python implementation compiles fragments (it has no `main`: see
+"Programs and fragments"). For a fragment that uses none of the above, the
+compiled text is the same, byte for byte, and type errors have the same
+messages, so the halves can be mixed: `python3 ParlesCompiler.py | parlesvm
+--fragment` and `parlesc --fragment | python3 ParlesVM.py` both work. The
+Python VM does not have the instructions `fmt`, `and`, `or`, `new`, `get`,
+`fld`, `jtag`, `read`, `len`, `char`, `slice`, `fail`, `mark`, `tup`, `vec`,
+`map`, `args` and `exit`.
 One kind of old program is treated differently: `=` on two values that are
 not numbers is a type error in Python, and here it is accepted if they have
 the same type, or else rejected with a message that may name the two types
 the other way round.
 
 `tools/compare.py` checks this. It runs both implementations on the type test
-cases, the programs in `../tests` and any files of extra programs (one per
+cases, the fragments in `../tests` and any files of extra fragments (one per
 line), and reports every difference in the compiled text, the error message
 and what the VMs print. `tools/fuzzgen.py` writes such a file by mutating the
 test programs:

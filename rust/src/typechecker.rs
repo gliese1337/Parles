@@ -30,7 +30,10 @@
 //! *expected* type, which is what lets a polymorphic function be supplied
 //! where a less polymorphic one is wanted but not the reverse.
 
-use crate::ast::{flat, islet, letchain, node_id, Arm, Lit, Match, Node, Scope, ScopeKind, SeqKind};
+use crate::ast::{
+    flat, islet, letchain, node_id, Arm, Lit, Match, Node, Scope, ScopeKind, SeqKind, ARGS, ENTRY,
+    EXIT, START, TOP,
+};
 use crate::builtins::{item_word, ITER, SIZE};
 use crate::data::{builtin_app, Data, BUILTIN_TYPES};
 use crate::format::{self, ArgType};
@@ -636,6 +639,17 @@ pub struct Checker {
     /// before it (`join`): what was so when the piece was begun; otherwise
     /// `Began::NEVER`
     since: Began,
+    /// the words whose types are declared with `#type`, by their new names:
+    /// in scope everywhere, like the built-in ones
+    forward: HashMap<String, Rc<Binding>>,
+    /// the stack that a program starts with, once its first word has been
+    /// met (see "The program's own line")
+    ground: Option<Name>,
+    /// the stack that each statement outside all brackets left, and the
+    /// names that the statement binds
+    marks: Vec<(Name, String)>,
+    /// the new name of `main`, if the program has one to call
+    entry: Option<String>,
 }
 
 impl Default for Checker {
@@ -738,6 +752,10 @@ impl Checker {
             splits: 0,
             split_rows: Vec::new(),
             since: Began::NEVER,
+            forward: HashMap::new(),
+            ground: None,
+            marks: Vec::new(),
+            entry: None,
         }
     }
 
@@ -793,6 +811,9 @@ impl Checker {
     fn lookup(&self, name: &str) -> Option<(Rc<Binding>, usize)> {
         if let Some(found) = self.scopes.table.get(name).and_then(|bound| bound.last()) {
             return Some(found.clone());
+        }
+        if let Some(found) = self.forward.get(name) {
+            return Some((found.clone(), 0));
         }
         Some((self.builtins.as_ref()?.table.get(name)?.clone(), 0))
     }
@@ -2289,6 +2310,35 @@ impl Checker {
 
     // ------------------------------------------------------------ declarations
 
+    /// The binding of a word whose type is declared with `#type`, for the
+    /// references to it that come before its definition (and, since the
+    /// definition takes the declared type for its own, after it).
+    fn forward_word(&mut self, name: &str, written: &Type) -> Check<Rc<Binding>> {
+        let mut names = HashMap::new();
+        let sig = self.annot(Some(written), &mut names)?;
+        let mut vars: VarSet = names.into_iter().map(|((k, _), v)| (k, v)).collect();
+        let body = match sig {
+            Type::Forall(p) => {
+                vars.extend(p.vars.iter().cloned());
+                p.body.clone()
+            }
+            Type::Func(f) => (*f).clone(),
+            _ => unreachable!("the parser takes only a function type"),
+        };
+        let binding = Binding::word(body, vars);
+        if binding.varies {
+            // (`any` stands for a type that is found by inference, and
+            // there is nothing to infer it from where the word is used
+            // before it is defined)
+            return Err(format!(
+                "The type declared for the word {} cannot leave anything open: write a variable \
+                 where it has any",
+                name.split(':').next().unwrap_or(name)
+            ));
+        }
+        Ok(binding)
+    }
+
     /// The type of a field of the declared type `ty`, converted.  `names`
     /// holds the variables that stand for the type's parameters, which are
     /// the only variables that may be free in it.
@@ -2620,6 +2670,7 @@ impl Checker {
                 Lit::Num(_) => Ok((self.produce(Type::atom("num")), false)),
                 Lit::Str(_) => Ok((self.produce(Type::atom("str")), false)),
             },
+            Node::Word(w) if w.val.starts_with(':') => Ok((self.own_word(&w.val)?, true)),
             Node::Word(w) if crate::alphavary::overloaded(&w.val) => {
                 let names = self.overloads.get(&w.val).cloned().unwrap_or_default();
                 Ok((self.overloaded(w, &names)?, true))
@@ -2661,6 +2712,206 @@ impl Checker {
             }
             _ => unreachable!("not a leaf"),
         }
+    }
+
+    // ------------------------------------------------- the program's own line
+    //
+    // The statements of a program that are outside all brackets may bind
+    // names and do nothing else: each takes nothing from the stack and
+    // leaves nothing on it.  The parser puts a word of its own after each
+    // of them (see `parser::Mode`), and one before the first.
+    //
+    // The stack that the program starts with is a row variable, the
+    // _ground_.  The word after a statement takes whatever stack there is,
+    // which is noted, and leaves the ground: the next statement starts from
+    // the empty stack whatever the one before it did, so a mistake in one
+    // is not met again as a mistake in the next.  A statement that takes
+    // something from the stack gives the ground items, which is found at
+    // the word after it.  What a statement left is looked at when the whole
+    // program has been inferred, by `grounded`, and not before: a statement
+    // that binds names is `value {names -> the statements after it}`, and
+    // what the value leaves under the names is only known once the block
+    // has been inferred.
+
+    /// What a message calls a statement that binds `names` (each with a
+    /// space before it).
+    fn statement(names: &str) -> String {
+        if names.is_empty() {
+            "A top-level expression".to_string()
+        } else {
+            format!("The top-level binding of{}", names)
+        }
+    }
+
+    /// The stack effect of a word that the parser put into the program.
+    fn own_word(&mut self, word: &str) -> Check<FuncType> {
+        if word == START {
+            // (also what the first statement after a definition starts
+            // with: there the ground is known already)
+            let any = self.fresh();
+            let ground = match &self.ground {
+                Some(ground) => ground.clone(),
+                None => {
+                    let ground = self.fresh();
+                    self.ground = Some(ground.clone());
+                    ground
+                }
+            };
+            return Ok(FuncType { input: bare(&any), output: bare(&ground) });
+        }
+        if let Some(names) = word.strip_prefix(TOP) {
+            let ground = self.ground.clone().expect("a program starts with its first word");
+            if !self.sprune(&bare(&ground)).top.is_empty() {
+                return Err(format!(
+                    "{} takes values from the stack, which is empty there",
+                    Checker::statement(names)
+                ));
+            }
+            let left = self.fresh();
+            self.marks.push((left.clone(), names.to_string()));
+            return Ok(FuncType { input: bare(&left), output: bare(&ground) });
+        }
+        if let Some(name) = word.strip_prefix(ENTRY) {
+            if let Some(names) = name.strip_prefix(' ') {
+                self.find_main(names)?;
+            }
+            return Ok(self.identity());
+        }
+        unreachable!("no other word has a colon in it: {}", word)
+    }
+
+    /// Finds the program's `main` among `names`, the words called `main`
+    /// that are in scope where the program ends, the innermost first (or
+    /// the one thing that the name means there): a word that can be called
+    /// on the empty stack with the number of arguments and, on top of it,
+    /// the arguments, to leave a number and nothing else.  If there is none
+    /// the program has no `main`: a word called `main` that cannot be
+    /// called like that is a word like any other, and nothing is changed.
+    ///
+    /// Where several words are called `main` (PROTOTYPE, see "Overloaded
+    /// words"), the call chooses among them as any call of an overloaded
+    /// word on a known stack does: the one that fits it, the most specific
+    /// if several do; a later one hides an earlier one that takes the same.
+    /// Only if two fit and neither is the more specific is it an error.
+    fn find_main(&mut self, names: &str) -> Check<()> {
+        let ground = match self.ground.clone() {
+            Some(ground) => ground,
+            None => return Ok(()),
+        };
+        let given = vec![Type::atom("num"), Type::app("vec", vec![Type::atom("str")])];
+        let names: Vec<&str> = names.split(' ').collect();
+        let name = if names.len() == 1 {
+            names[0].to_string()
+        } else {
+            let mut cands = Vec::new();
+            for name in names {
+                match self.lookup(name) {
+                    Some((b, _)) if b.word => cands.push((Cand::Bound(b), name.to_string())),
+                    _ => {}
+                }
+            }
+            let ctx = StackType { row: ground.clone(), top: given.clone() };
+            let leaves = StackType { row: ground.clone(), top: vec![Type::atom("num")] };
+            match self.decide(&cands, "main", &ctx, Some(&leaves), true, false, true) {
+                Verdict::Pick(k) => cands[k].1.clone(),
+                Verdict::NoFit => return Ok(()),
+                Verdict::Wait(_) | Verdict::Ambiguous(_) => {
+                    return Err("Cannot tell which main is the program's: more than one can be \
+                                called with the number of arguments and the arguments"
+                        .to_string())
+                }
+            }
+        };
+        if self.main_fits(&name, &ground, given) {
+            self.entry = Some(name);
+        }
+        Ok(())
+    }
+
+    /// Can the word `name` be called on the ground with `given` on it, to
+    /// leave a number?  The call is inferred as any other call is, so a
+    /// `main` whose type is not as general as `(U num (vec str) -> U num)`
+    /// but can be made to fit where it is called (one that calls a function
+    /// kept in a variable, say, which runs on one stack only) is called.  If
+    /// it cannot, what was learnt on the way is forgotten.
+    fn main_fits(&mut self, name: &str, ground: &Name, given: Vec<Type>) -> bool {
+        let b = match self.lookup(name) {
+            Some((b, _)) if b.word => b,
+            _ => return false,
+        };
+        let before = (self.trail.len(), self.lowered.len());
+        let effect = match self.instantiate(&b.quantified, &b.ty) {
+            Type::Func(f) => (*f).clone(),
+            _ => return false,
+        };
+        let given = FuncType {
+            input: bare(ground),
+            output: StackType { row: ground.clone(), top: given },
+        };
+        let wanted = StackType { row: ground.clone(), top: vec![Type::atom("num")] };
+        let fits = match self.then(given, effect) {
+            Ok(ran) => self.solve(Job::Stacks(ran.output.clone(), wanted, Relation::Subsume)).is_ok(),
+            Err(_) => false,
+        };
+        // (a word that takes more than it is given would take it from the
+        // empty stack)
+        if fits && self.sprune(&bare(ground)).top.is_empty() {
+            return true;
+        }
+        self.undo(before);
+        false
+    }
+
+    /// Sees to it that every statement outside all brackets left the stack
+    /// as empty as the program found it.
+    ///
+    /// This is done twice.  The first time, before what is still unsettled
+    /// at the end of the program is settled (a field that several types
+    /// have, a word that several words are called by), a stack of which
+    /// nothing is known yet is passed over: it may be about to become
+    /// known, and then says more than that it is not the empty one.  The
+    /// last time (`last`), such a stack is made the empty one, as that of a
+    /// statement that never returns can be.
+    fn grounded(&mut self, last: bool) -> Check<()> {
+        let ground = match self.ground.clone() {
+            Some(ground) => bare(&ground),
+            None => return Ok(()),
+        };
+        for (left, names) in self.marks.clone() {
+            let left = self.sprune(&bare(&left));
+            let empty = self.sprune(&ground);
+            let plural = |n: usize| if n == 1 { "" } else { "s" };
+            if left.row == empty.row {
+                let (has, wants) = (left.top.len(), empty.top.len());
+                if has > wants {
+                    return Err(format!(
+                        "{} leaves {} value{} on the stack; top-level code can only bind names",
+                        Checker::statement(&names),
+                        has - wants,
+                        plural(has - wants)
+                    ));
+                }
+                if has < wants {
+                    return Err(format!(
+                        "{} is {} value{} short",
+                        Checker::statement(&names),
+                        wants - has,
+                        plural(wants - has)
+                    ));
+                }
+                continue;
+            }
+            if !last {
+                continue;
+            }
+            self.solve(Job::Stacks(left, empty, Relation::Unify)).map_err(|e| {
+                format!("{} does not leave the stack empty ({})", Checker::statement(&names), e)
+            })?;
+        }
+        if !self.sprune(&ground).top.is_empty() {
+            return Err("Top-level code takes values from the stack, which is empty there".to_string());
+        }
+        Ok(())
     }
 
     /// The stack effect of a field name that several types have: it takes a
@@ -4994,7 +5245,17 @@ pub fn show(t: &FuncType) -> String {
 ///
 /// As a side effect each binder's `ty` is set for the code generator, which
 /// calls a variable iff its type is a function type and pushes it otherwise.
-pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>, data: &Data) -> Result<FuncType, Error> {
+///
+/// `forward` are the words whose types are declared with `#type`: their new
+/// names and the declared types.  The words that the parser put after the
+/// statements of a program are replaced by nothing, and its call of `main`
+/// by the call, if the program has a `main` to call, which is also returned.
+pub fn typecheck(
+    node: &mut Option<Node>,
+    env: &Rc<Env>,
+    data: &Data,
+    forward: &[(String, Type)],
+) -> Result<(FuncType, bool), Error> {
     let mut checker = Checker::new();
     checker.builtins = Some(if data.is_empty() {
         env.clone()
@@ -5007,9 +5268,15 @@ pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>, data: &Data) -> Result<
             checker.over_by_cand.entry(cand.clone()).or_default().push(placeholder.clone());
         }
     }
+    for (name, written) in forward {
+        let binding = checker.forward_word(name, written).map_err(Error::Type)?;
+        checker.forward.insert(name.clone(), binding);
+    }
     checker.most = GUESSED_SIZE.saturating_add(GUESSED_PER_NODE.saturating_mul(size(node.as_ref())));
     let effect = checker.infer(node.as_ref()).map_err(Error::Type)?;
+    checker.grounded(false).map_err(Error::Type)?;
     checker.settle_fields(0, true).map_err(Error::Type)?;
+    checker.grounded(true).map_err(Error::Type)?;
     let effect = checker.resolve_func(&effect);
     let mut types: HashMap<String, Option<Type>> = HashMap::new();
     let records = std::mem::take(&mut checker.records);
@@ -5094,19 +5361,32 @@ pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>, data: &Data) -> Result<
         }
     }
     if let Some(node) = node {
-        set_types(node, &types, &checker.resolved).map_err(Error::Type)?;
+        set_types(node, &types, &checker.resolved, checker.entry.as_deref()).map_err(Error::Type)?;
     }
-    Ok(effect)
+    Ok((effect, checker.entry.is_some()))
 }
 
 fn set_types(
     node: &mut Node,
     types: &HashMap<String, Option<Type>>,
     resolved: &HashMap<String, String>,
+    entry: Option<&str>,
 ) -> Result<(), String> {
     let mut work = vec![node];
     while let Some(node) = work.pop() {
         match node {
+            // the words that the parser put into the program
+            Node::Word(w) if w.val.starts_with(ENTRY) => {
+                *node = match entry {
+                    // main is given its arguments, and what it leaves ends
+                    // the program
+                    Some(main) => {
+                        Node::seq(Node::word(ARGS), Node::seq(Node::word(main), Node::word(EXIT)))
+                    }
+                    None => Node::nothing(),
+                }
+            }
+            Node::Word(w) if w.val.starts_with(':') => *node = Node::nothing(),
             Node::Sequence(s) => {
                 work.push(&mut s.left);
                 work.push(&mut s.right);

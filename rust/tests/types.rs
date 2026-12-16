@@ -3,7 +3,7 @@
 
 use parles::typechecker::show;
 use parles::vm::{format_stack, load, run};
-use parles::{compile, serialize, Error};
+use parles::{compile_fragment as compile, serialize, Error};
 
 /// What a program should do.
 enum Want {

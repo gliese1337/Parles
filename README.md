@@ -148,9 +148,67 @@ Words that are defined one straight after another, with no other code between th
     \odd [n -> if = n 0 [print "odd"] [even - n 1]];
     even 10
 
-Any other code between two definitions ends the group: in `\f [g]; f; \g [1]` the word `g` is not in scope inside `f`, because `f` could otherwise run before `g` exists.
+Any other code between two definitions ends the group: in `\f [g]; f; \g [1]` the word `g` is not in scope inside `f`, because `f` could otherwise run before `g` exists. (A word whose type is declared is another matter: see "Declaring the type of a word" below.)
 
 All of this applies only to names bound directly to quotes. One consequence is that such a name cannot be redefined in terms of its previous definition: in `\inc [+ 1]; \inc [inc inc]`, the second `inc` calls itself, not the first. Another is that within a group a word takes precedence over an outer variable of the same name, even in a quote written before the word.
+
+Programs
+=====
+
+A program is a sequence of statements, and the ones outside all brackets do one thing only: they bind names. Each of them takes nothing from the stack and leaves nothing on it.
+
+    \limit 10;
+    \squares #[1 4 9];
+    \square [n -> * n n];
+    \remainder \quotient /% 17 5;
+
+    square 4;           _error: it leaves a value_
+    \x 1 2;             _error: one of the two values is left_
+    \y;                 _error: there is nothing to bind_
+
+What such a statement works out has to be bound: `\name value` takes exactly one value, `\a \b value` two. A statement need not bind anything, so long as it leaves the stack as it found it (`{\t 1; drop t}` is one, and so is a `fail`, which leaves whatever is wanted). Each statement is held to this by itself: what one leaves is not there for the next to bind. Inside brackets nothing changes: a quote, a block and a word take and leave what their types say.
+
+When the statements have all run, the program's `main` is called, if it has one. That is a word called `main`, in scope where the program ends, which can be called on an empty stack with the number of the program's arguments and, on top of it, the arguments themselves, a vector of strings, and leaves a number and nothing else:
+
+    \main [argv argc ->
+        print "%d arguments, the first is %s" argc argv.at 0;
+        0]
+
+Its type is `(U num (vec str) -> U num)`, or one that this is an instance of. As in C, the first of the arguments is the name the program was run by, and the number that `main` leaves is the exit status of the program. A word called `main` that cannot be called like that, because it takes something else or does not leave exactly one number, is a word like any other, and is not called; neither is a `main` that is a value and not a word, or one defined inside a bracket. A program without a `main` runs its statements and ends with status 0. Where several words are called `main`, the one that can be called like that is the program's `main`, wherever the others are defined: a later one hides an earlier one that takes the same, of two that could both be called the more specific is, and if neither is the more specific the program is rejected. A value called `main` hides the words before it. (The compiler in `selfhost/` looks at the last `main` only.)
+
+The statements outside the brackets are the program's _initialisation_, and nothing is printed or read during it: `print` and `read` are for `main` and for what `main` calls. A word that prints can be defined there, and passed around and stored; it is calling it there that stops the program, when it runs (`VM: print during initialisation: only main, and what it calls, can print`). `fail` is not printing, and can stop a program anywhere.
+
+    \greeting "%s, %s!" "hello" "world";    _makes a string: fine_
+    \greet [print greeting];                _defines a word: fine_
+    greet;                                  _stopped when it runs_
+    \main [argv argc -> greet; 0]
+
+Declaring the type of a word
+-----
+
+`#type name : type` declares the type of a word that is defined, with `\name [...]`, by one of the statements outside the brackets. Such a word is in scope in the whole program, before its definition as well as after it, whatever is written in between. So words that use each other need not be defined one straight after another:
+
+    #type even : (A num -> A bool);
+
+    \odd [n -> if = n 0 [#f] [even - n 1]];
+    \limit 10;
+    \even [n -> if = n 0 [#t] [odd - n 1]];
+
+Like the declaration of a type (see "Declared Types"), it is a statement of its own outside all brackets, may come before or after what it is about, and runs no code. The type must be a function type. Its variables are what the word is polymorphic in, as they are in a signature (`#type swap : (A 'y 'x -> A 'x 'y)`), and it cannot use `any`, since there is nothing to infer a type from where the word is used before it is defined. The definition is checked against the declared type just as it is against a signature written on the definition, and cannot have a signature as well; and everywhere, after the definition too, the word has the declared type and none more general.
+
+A name is declared once, and the word is defined exactly once outside the brackets. A definition of the same name inside a bracket is another word, which hides the declared one there, as an argument or a value of that name does.
+
+Being in scope is not the same as having run. A declared word can be referred to anywhere, but like every variable it has no value until its definition has been reached, and calling it before then stops the program (`VM: a word was called before its definition was reached`):
+
+    #type step : (A num -> A num);
+    \walk [n -> if > n 20 [n] [walk step n]];
+    \limit walk 0;      _stopped when it runs: step is two statements further on_
+    \step [+ 7];
+
+Fragments
+-----
+
+Code that is not a program, and may leave what it works out on the stack, is a _fragment_: what is inside a bracket is one, and so is most of what is shown in this document, where `fact 10` stands for itself and not for a statement of a program. A fragment can be compiled and run by itself (`parlesc --fragment`, `parlesvm --fragment`: see "Running"): nothing in it is held to the rules above, it may print and read where it likes, no `main` is called, and the stack it leaves is shown when it ends, the top first.
 
 Type Variables and Signatures
 =====
@@ -282,7 +340,7 @@ The constructors are separated by `|`. The first word of each is its name, and a
 
 A type can have parameters, written `'a`, `'b`, and so on; it is then written in brackets wherever it is used, with a type for each parameter: `(list num)`, `(list (list str))`. A declaration may refer to itself, and to types declared before or after it.
 
-Declarations stand outside all brackets. They can be written anywhere in the program, between statements, and count for the whole of it. Declaring a type runs no code, so a declaration between two definitions does not keep them from being mutually recursive.
+Declarations stand outside all brackets. They can be written anywhere in the program, between statements, and count for the whole of it. (`#type name : type`, with a colon after the name, declares not a type but the type of a word: see "Declaring the type of a word" above.) Declaring a type runs no code, so a declaration between two definitions does not keep them from being mutually recursive.
 
 Every name written as a type must be `num`, `str`, `bool` or a declared type; anything else is an error, in a declaration and in every other place a type can be written.
 
@@ -525,25 +583,30 @@ Running
 There are two implementations. The one in `rust/` is the one being developed; see `rust/README.md`.
 
     cd rust && cargo build --release
-    target/release/parlesc < ../tests/test8.par | target/release/parlesvm
-
-A program that reads its input has to be compiled to a file, so that standard input is free for the input (or the input can be named after the program, and `-` then stands for standard input):
-
     target/release/parlesc tests/programs/scan.par > scan.code
-    target/release/parlesvm scan.code < tests/programs/scan.input
+    target/release/parlesvm scan.code tests/programs/scan.input
 
-The message of `fail` goes to standard error, and the exit status is then 1.
+`parlesc` compiles a program, and `parlesvm program [input [argument ...]]` runs it: what the program reads with `read` is the file named after it (`-`, or nothing, is standard input), and its `main` is given everything on the command line from the name of the program on, so that the name of the program is argument 0 and that of the input argument 1. What the program prints is all that is printed, and the exit status is the number that `main` leaves.
 
-The compiler is also written in Parles itself: `selfhost/parlesc.par` reads a program from its input and prints the compiled program, the same text that `parlesc` writes for it, or stops with the same message. Compiled by `parlesc`, it compiles itself to the text it was run from:
+    target/release/parlesc tests/programs/args.par > args.code
+    target/release/parlesvm args.code - alpha beta; echo $?
+
+The message of `fail` goes to standard error, and the exit status is then 1; so does the machine's own message when it has to stop a program (`VM: division by zero`).
+
+A fragment (see "Fragments" above) is compiled and run by giving both `--fragment` as the first argument. The machine then prints the stack that is left, the top first, as `Final Stack: [...]`:
+
+    echo '\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 10' |
+        target/release/parlesc --fragment | target/release/parlesvm --fragment
+
+The compiler is also written in Parles itself: `selfhost/parlesc.par` is a program whose `main` reads a program from its input and prints the compiled program, the same text that `parlesc` writes for it, or stops with the same message. An argument `--fragment` after the name of the input makes it compile a fragment. Compiled by `parlesc`, it compiles itself to the text it was run from:
 
     target/release/parlesc ../selfhost/parlesc.par > parlesc.code
-    target/release/parlesvm parlesc.code ../tests/test8.par > test8.code
+    target/release/parlesvm parlesc.code tests/programs/scan.par > scan.code
+    target/release/parlesvm parlesc.code ../tests/test8.par --fragment > test8.code
     target/release/parlesvm parlesc.code ../selfhost/parlesc.par > again.code
 
-(The machine prints `Final Stack: []` after what the program printed, so that is the last line of `test8.code` and `again.code`; without it, `again.code` is `parlesc.code`.) See "The compiler in Parles" in `rust/README.md`.
+(`again.code` is `parlesc.code`.) See "The compiler in Parles" in `rust/README.md`.
 
-The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements.
+The original implementation needs Python 3 and nothing else. It compiles fragments only: it has no `main`, and does not have the sections "Programs", "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements. The files in `tests/` are its fragments.
 
     python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py
-
-`python3 ParlesTest.py` runs every program in `tests/` and compares its output with the `.expected` file beside it. `python3 ParlesTypeTest.py` checks inferred types, rejected programs, and results for a table of small programs.

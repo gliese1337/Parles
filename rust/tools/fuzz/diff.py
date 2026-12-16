@@ -8,7 +8,7 @@ import collections, subprocess, sys
 
 def run(exe, src):
     try:
-        p = subprocess.run([exe], input=src.encode(), capture_output=True, timeout=60)
+        p = subprocess.run(exe.split(), input=src.encode(), capture_output=True, timeout=60)
     except subprocess.TimeoutExpired:
         return ('timeout', b'', b'')
     return (p.returncode, p.stdout, p.stderr)

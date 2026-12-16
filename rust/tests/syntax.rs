@@ -7,7 +7,7 @@
 
 use parles::typechecker::show;
 use parles::vm::{format_stack, load, run};
-use parles::{compile, serialize};
+use parles::{compile_fragment as compile, serialize};
 
 enum Want {
     /// type, final stack or `VM: error`, printed text
