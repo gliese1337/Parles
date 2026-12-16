@@ -73,11 +73,18 @@
 
 \assoc [key -> #match {nil [none] | cons [p t -> if = key #0 p [some #1 p] [assoc key t]]}];
 
+#; "A set is a map whose keys are its members (what they stand for is not
+    looked at).  A cursor (iter) goes through the members from the least
+    up: the members as a list, whether one of them is greater than x, and
+    whether all of them are in a list."
+
+\add-all [s -> #match {nil [s] | cons [h t -> add-all (s.put h #t) t]}];
+\set-of [add-all #{}];
+\members [c -> if done c [nil] [next c; \k; \v; \rest; cons k members rest]];
+\any-above [x c -> if done c [#f] [next c; \k; \v; \rest; if > k x [#t] [any-above x rest]]];
+\all-among [xs c -> if done c [#t] [next c; \k; \v; \rest; if among k xs [all-among xs rest] [#f]]];
+
 \take [n -> #match {nil [nil] | cons [h t -> if > n 0 [cons h take - n 1 t] [nil]]}];
-\insert-sorted [x -> #match {
-    nil [cons x nil]
-  | cons [h t -> if < x h [cons x cons h t] [if = x h [cons h t] [cons h insert-sorted x t]]]}];
-\sort-nums [#match {nil [nil] | cons [h t -> insert-sorted h sort-nums t]}];
 \str-lt-from [a b na nb i ->
     if < i na [
         if < i nb [
@@ -391,7 +398,7 @@
   | w-field str (list node) (list str) str};
 #type susp {susp line wait};
 
-\next [#match {
+\shift [#match {
     nil [t-eof nil]
   | cons [t rest -> #match {
         t-bad [m -> syntax m]
@@ -417,19 +424,19 @@
     t-word [w -> if is-value-var w [syntax "Missing Row Variable"] [w]]
   | #else [x -> syntax "Missing Row Variable"]}];
 \forall-vars [vars toks ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     #match {t-word [w -> forall-vars (cons w vars) rest] | #else [x -> vars x rest]} t];
 \parse-func [toks ->
-    next toks; \first; \rest;
+    shift toks; \first; \rest;
     if = first t-word "forall" [
         forall-vars nil rest; \vars; \t; \rest2;
         if or not = t t-dot empty vars
             [syntax "Invalid type declaration: expected 'forall <vars> .'"] [
-            next rest2; \t3; \rest3;
+            shift rest2; \t3; \rest3;
             func-stack (some sort-vars vars) none (parse-row t3) nil rest3]
     ] [func-stack none none (parse-row first) nil rest]];
 \func-stack [quant input row items toks ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     #match {
         t-word [w -> func-stack quant input row (cons (ty-atom w) items) rest]
       | t-op [parse-func rest; \inner; \rest2; func-stack quant input row (cons inner items) rest2]
@@ -437,7 +444,7 @@
             none [
                 if and = x t-cp is-none quant [ty-app row (rev items) rest]
                 [if = x t-arrow [
-                    next rest; \t2; \rest2;
+                    shift rest; \t2; \rest2;
                     func-stack quant (some stk row items) (parse-row t2) nil rest2
                 ] [syntax "Invalid type declaration: expected '->'"]]]
           | some [in ->
@@ -449,7 +456,7 @@
         } input]
     } t];
 \parse-type [toks ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     #match {
         t-word [w -> ty-atom w rest]
       | t-op [parse-func rest]
@@ -457,7 +464,7 @@
 
 #; "#type declarations"
 \decl-params [params toks ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     \bad [x -> syntax
         "Invalid #type declaration: expected a type parameter (written 'name) or ')', saw '%s'"
         tok-show x];
@@ -466,7 +473,7 @@
       | t-cp [rev params rest]
       | #else [x -> bad x]} t];
 \decl-fields [ctor fields isempty toks ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     #match {
         t-word [w ->
             if head-is t-colon rest [
@@ -492,13 +499,13 @@
     \variants2 cons (variant cname fields) variants;
     if last [(decl name params rev variants2) rest] [decl-variants name params variants2 rest]];
 \decl-body [name params toks ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     if = t t-ob [decl-variants name params nil rest]
        [syntax "Invalid #type declaration: expected '{' after %s, saw '%s'" name tok-show t]];
 \parse-decl [toks ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     if = t t-op [
-        next rest; \t2; \rest2;
+        shift rest; \t2; \rest2;
         \name plain-name t2 "the name of a type";
         decl-params nil rest2; \params; \rest3;
         decl-body name params rest3
@@ -551,25 +558,25 @@
 \arm-header [arms toks ->
     if (#match {nil [#f] | cons [a t -> #match {arm [c b body -> is-none c]} a]} arms)
         [syntax "#else must be the last arm of a #match"] [
-        next toks; \t; \rest;
+        shift toks; \t; \rest;
         \ctor #match {
             t-word [w -> if = w "#else" [none] [some plain-name t "the name of a constructor"]]
           | t-cb [if empty arms [syntax "A #match needs at least one arm"]
                                 [some plain-name t "the name of a constructor"]]
           | #else [x -> some plain-name x "the name of a constructor"]
         } t;
-        next rest; \t2; \rest2;
+        shift rest; \t2; \rest2;
         if = t2 t-oq [ctor rest2]
            [syntax "Expected '[' after %s in a #match, saw '%s'"
                 (#match {none ["#else"] | some [c -> c]} ctor) tok-show t2]]];
 \field-header [t toks ->
     \field plain-name t "the name of a field";
-    next toks; \t2; \rest;
+    shift toks; \t2; \rest;
     if = t2 t-colon [field rest]
        [syntax "Expected ':' after the field %s, saw '%s'" field tok-show t2]];
 
 #; "outer are the lines that wait for the one being read, ln, to end"
-\p-next [outer ln toks decls -> next toks; \tok; \rest; p-loop outer ln tok rest decls];
+\p-next [outer ln toks decls -> shift toks; \tok; \rest; p-loop outer ln tok rest decls];
 \ends-line [ln tok toks -> #match {
     t-cq [#t] | t-cb [#t] | t-cp [#t] | t-eof [#t] | t-arrow [#t]
   | t-word [w -> if ln.l-fld [head-is t-colon toks] [#f]]
@@ -623,7 +630,7 @@
             #match {
                 n-scope [k bnds body ->
                     \arms2 cons (arm ctor bnds body) arms;
-                    next toks; \t2; \rest;
+                    shift toks; \t2; \rest;
                     #match {
                         t-pipe [
                             arm-header arms2 rest; \ctor2; \rest2;
@@ -650,15 +657,15 @@
         } tok]
   } wait];
 \p-bind [outer ln toks decls ->
-    next toks; \t; \rest;
+    shift toks; \t; \rest;
     \name #match {
         t-word [w -> if reserved w [syntax "%s is a reserved word and cannot be bound" w] [w]]
       | #else [x -> syntax "Missing lambda argument: %s" tok-show x]} t;
-    next rest; \t2; \rest2;
+    shift rest; \t2; \rest2;
     \value line nil 1 nil ln.l-fld;
     if = t2 t-colon [
         parse-type rest2; \type; \rest3;
-        next rest3; \t3; \rest4;
+        shift rest3; \t3; \rest4;
         p-loop (cons (susp ln w-lambda bnd name some type) outer) value t3 rest4 decls
     ] [p-loop (cons (susp ln w-lambda bnd name none) outer) value t2 rest2 decls]];
 \p-open [kind outer ln toks decls -> p-next (cons (susp ln w-scope kind none) outer) new-line toks decls];
@@ -670,17 +677,17 @@
                 parse-decl toks; \d; \rest;
                 p-next outer ln rest cons d decls]
         ] [if = w "#match" [
-            next toks; \t; \rest;
+            shift toks; \t; \rest;
             if = t t-ob [
                 arm-header nil rest; \ctor; \rest2;
                 p-next (cons (susp ln w-arm nil ctor none) outer) new-line rest2 decls
             ] [syntax "Expected '{' after #match, saw '%s'" tok-show t]
         ] [if = w "#struct" [
-            next toks; \t; \rest;
+            shift toks; \t; \rest;
             \ctor plain-name t "the name of a constructor";
-            next rest; \t2; \rest2;
+            shift rest; \t2; \rest2;
             if = t2 t-ob [
-                next rest2; \t3; \rest3;
+                shift rest2; \t3; \rest3;
                 if = t3 t-cb [p-next outer (push-item (n-build ctor nil) ln) rest3 decls] [
                     field-header t3 rest3; \field; \rest4;
                     p-next (cons (susp ln w-field ctor nil nil field) outer) (line nil 0 nil #t) rest4 decls]
@@ -708,7 +715,7 @@
   | t-dot [#match {
         nil [syntax "Missing method receiver"]
       | cons [receiver items ->
-            next toks; \t; \rest;
+            shift toks; \t; \rest;
             \name #match {
                 t-word [w -> if reserved w [syntax "%s is a reserved word and cannot be called" w] [w]]
               | #else [x -> syntax "Missing method name"]} t;
@@ -892,9 +899,9 @@
 \name-args [args seen own counts -> #match {
     nil [nil counts]
   | cons [a t -> #match {bnd [name type ->
-        if among name seen [syntax "Variable bound twice in one scope: %s" name] [
+        if seen.has name [syntax "Variable bound twice in one scope: %s" name] [
             (#match {some [o -> o counts] | none [genvar name counts]} own); \new; \c2;
-            name-args t (cons name seen) none c2; \more; \c3;
+            name-args t (seen.put name #t) none c2; \more; \c3;
             (cons (bnd new type) more) c3]]} a]} args];
 \bind-args [args renamed bound -> bind-all bound (bnd-names renamed) bnd-names args];
 
@@ -951,13 +958,13 @@
     none [none counts]
   | some [b -> vary b d bound pre counts; \x; \c2; (some x) c2]} body];
 \vary-scope [kind args body d bound counts ->
-    name-args args nil none counts; \args2; \c2;
+    name-args args #{} none counts; \args2; \c2;
     vary-body body d (bind-args args args2 bound) nil c2; \body2; \c3;
     (n-scope kind args2 body2) c3];
 \vary-arms [arms d bound out counts -> #match {
     nil [out counts]
   | cons [a t -> #match {arm [ctor args body ->
-        name-args args nil none counts; \args2; \c2;
+        name-args args #{} none counts; \args2; \c2;
         vary-body body d (bind-args args args2 bound) nil c2; \body2; \c3;
         vary-arms t d bound (cons (arm ctor args2 body2) out) c3]} a]} arms];
 #; "out is the renamed items, the last first"
@@ -979,7 +986,7 @@
         (if empty pre [enter-group (chain-names binder) bound counts] [pre bound counts]);
         \names; \group; \c1;
         \own nth 0 names;
-        name-args bargs nil (some own) c1; \bargs2; \c2;
+        name-args bargs #{} (some own) c1; \bargs2; \c2;
         vary-scope 0 qargs qbody d (group.put src own) c2; \q2; \c3;
         vary-body bbody d (bind-args (tail bargs) (tail bargs2) group) (tail names) c3; \body2; \c4;
         vary-items rest d bound nil (cons (n-scope bk bargs2 body2) cons q2 out) c4]
@@ -1122,9 +1129,8 @@
 \set-guess [g st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved g st.tc-age];
 \set-age [a st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess a];
 #; "the variable x is given a value whose free variables are free"
-\any-above [x -> #match {nil [#f] | cons [v t -> if > v x [#t] [any-above x t]]}];
 \given [x free st ->
-    if < x st.tc-age.a-oldest [if any-above x free [set-age (age x st.tc-age.a-since) st] [st]] [st]];
+    if < x st.tc-age.a-oldest [if any-above x iter free [set-age (age x st.tc-age.a-since) st] [st]] [st]];
 \guessing [st -> not = "" st.tc-guess.g-stuck];
 \outgrown [st -> type-error "Cannot infer a type for the recursive word(s) %s; declare one" st.tc-guess.g-stuck];
 
@@ -1173,58 +1179,61 @@
 \fits-eff [e st -> if guessing st [
     if < (room-stack (eff-out e) (room-stack (eff-in e) st.tc-guess.g-most st) st) 0 [outgrown st] [e]] [e]];
 
-#; "the free variables of a type"
-\add-key [k acc -> if among k acc [acc] [cons k acc]];
-\minus [acc qs -> #match {nil [acc] | cons [h t -> if among h qs [minus acc qs t] [minus (add-key h acc) qs t]]}];
+#; "The free variables of a type, added to a set.  (minus: a set and
+    the members of another, which c goes through, that are not in qs.)"
+\minus [acc qs c -> if done c [acc] [next c; \k; \v; \rest; minus (if qs.has k [acc] [acc.put k #t]) qs rest]];
 \any-bound [st -> #match {
     nil [#f]
   | cons [v t -> if or st.tc-vsub.has v st.tc-rsub.has v [#t] [any-bound st t]]}];
 \ftv [t st acc -> #match {
-    c-var [v -> add-key v acc]
-  | c-rigid [n -> add-key n acc]
+    c-var [v -> acc.put v #t]
+  | c-rigid [n -> acc.put n #t]
   | c-atom [a -> acc]
   | c-func [a b -> ftv-stack b st ftv-stack a st acc]
   | c-all [vars a b ->
-        if any-bound st vars [minus acc vars ftv-stack b st ftv-stack a st nil]
-                             [fw-stack b vars st fw-stack a vars st acc]]
+        \qs set-of vars;
+        if any-bound st vars [minus acc qs iter ftv-stack b st ftv-stack a st #{}]
+                             [fw-stack b qs st fw-stack a qs st acc]]
   | c-app [name args -> ftv-list args st acc]} vprune t st];
 \ftv-list [items st acc -> #match {nil [acc] | cons [h t -> ftv-list t st ftv h st acc]} items];
-\ftv-stack [s st acc -> #match {cstk [row items -> ftv-list items st add-key row acc]} sprune s st];
+\ftv-stack [s st acc -> #match {cstk [row items -> ftv-list items st (acc.put row #t)]} sprune s st];
 \ftv-eff [e st acc -> #match {eff [a b -> ftv-stack b st ftv-stack a st acc]} e];
 #; "inside a polymorphic type: its own variables are not free, and the
     others are followed to what they stand for"
 \fw [t qs st acc -> #match {
-    c-var [v -> if among v qs [acc] [ftv t st acc]]
-  | c-rigid [n -> add-key n acc]
+    c-var [v -> if qs.has v [acc] [ftv t st acc]]
+  | c-rigid [n -> acc.put n #t]
   | c-atom [a -> acc]
   | c-func [a b -> fw-stack b qs st fw-stack a qs st acc]
-  | c-all [vars a b -> \q2 append vars qs; fw-stack b q2 st fw-stack a q2 st acc]
+  | c-all [vars a b -> \q2 add-all qs vars; fw-stack b q2 st fw-stack a q2 st acc]
   | c-app [name args -> fw-list args qs st acc]} t];
 \fw-list [items qs st acc -> #match {nil [acc] | cons [h t -> fw-list t qs st fw h qs st acc]} items];
 \fw-stack [s qs st acc -> #match {cstk [row items ->
-    fw-list items qs st (if among row qs [acc] [ftv-stack (cstk row nil) st acc])]} s];
+    fw-list items qs st (if qs.has row [acc] [ftv-stack (cstk row nil) st acc])]} s];
 
 #; "is it certain that a type has no free variables: is every variable
-    written in it one of qs?"
+    written in it in the set qs?"
 \closed [t qs -> #match {
-    c-var [v -> among v qs]
+    c-var [v -> qs.has v]
   | c-rigid [n -> #f]
   | c-atom [a -> #t]
   | c-func [a b -> if closed-stack a qs [closed-stack b qs] [#f]]
-  | c-all [vars a b -> \q2 append vars qs; if closed-stack a q2 [closed-stack b q2] [#f]]
+  | c-all [vars a b -> \q2 add-all qs vars; if closed-stack a q2 [closed-stack b q2] [#f]]
   | c-app [name args -> closed-list args qs]} t];
 \closed-list [items qs -> #match {nil [#t] | cons [h t -> if closed h qs [closed-list t qs] [#f]]} items];
-\closed-stack [s qs -> #match {cstk [row items -> if among row qs [closed-list items qs] [#f]]} s];
+\closed-stack [s qs -> #match {cstk [row items -> if qs.has row [closed-list items qs] [#f]]} s];
 
 #; "the variables vars in the order they are first met in a function
     type, each with whether it is a row; the last first.  The items of a
     stack are gone through from the top down or, if up, from the bottom up,
     which is the order they are shown in"
+#; "(as they are met: the set of those met and the list of them)"
 #type qk {qk num bool};
+#type qord {qord (map num bool) (list qk)};
 \qk-num [#match {qk [n r -> n]}];
 \qk-row [#match {qk [n r -> r]}];
-\qo-has [n -> #match {nil [#f] | cons [h t -> if = n qk-num h [#t] [qo-has n t]]}];
-\qo-note [n isrow vars order -> if and among n vars not qo-has n order [cons (qk n isrow) order] [order]];
+\qo-note [n isrow vars o -> #match {qord [seen order ->
+    if and vars.has n not seen.has n [qord (seen.put n #t) cons (qk n isrow) order] [o]]} o];
 \qo-type [up t vars st order -> #match {
     c-var [v -> qo-note v #f vars order]
   | c-func [a b -> qo-stack up b vars st qo-stack up a vars st order]
@@ -1234,7 +1243,9 @@
 \qo-list [up items vars st order -> #match {nil [order] | cons [h t -> qo-list up t vars st qo-type up h vars st order]} items];
 \qo-stack [up s vars st order -> #match {cstk [row items ->
     qo-list up (if up [rev items] [items]) vars st qo-note row #t vars order]} sprune s st];
-\qorder [up vars a b st -> rev qo-stack up b vars st qo-stack up a vars st nil];
+\qorder [up vars a b st ->
+    \vs set-of vars;
+    #match {qord [seen order -> rev order]} qo-stack up b vs st qo-stack up a vs st qord #{} nil];
 
 #; "new variables for old: unknown ones, or rigid ones"
 \fresh-map [vars mv mr st -> #match {
@@ -1377,8 +1388,8 @@
     #match {
         c-var [x ->
             if = a b [solve jobs st] [
-                \free ftv (fits b st) st nil;
-                if among x free
+                \free ftv (fits b st) st #{};
+                if free.has x
                     [solve-fail ("Recursive type: %s occurs in %s" (show a st) (show b st)) jobs st]
                     [solve jobs bind-var x b given x free st]]]
       | #else [y -> unify2 a b jobs st]} a];
@@ -1474,9 +1485,9 @@
           | c-func [ia oa -> go ia oa st]
           | #else [x -> mismatch a e jobs st]} a]
   | #else [x -> internal "check-poly expects a polymorphic type"]} e];
-\any-in [seen -> #match {nil [#f] | cons [r t -> if among r seen [#t] [any-in seen t]]}];
+\any-in [seen -> #match {nil [#f] | cons [r t -> if seen.has r [#t] [any-in seen t]]}];
 \check-escape [a e rigids jobs st ->
-    if any-in (ftv (fits e st) st ftv (fits a st) st nil) rigids [
+    if any-in (ftv (fits e st) st ftv (fits a st) st #{}) rigids [
         showall a e st; \sa; \se;
         solve-fail ("%s is not as polymorphic as %s: its type is fixed by its surroundings.\n  (A polymorphic argument must be a quote literal, or a quote around a polymorphic word, passed directly.)" sa se)
             jobs st
@@ -1504,8 +1515,8 @@
         \bare empty stack-items q;
         if and bare = pr qr [solve jobs st]
         [if > pr -1 [
-            \free ftv-stack (fits-stack q st) st nil;
-            if among pr free
+            \free ftv-stack (fits-stack q st) st #{};
+            if free.has pr
                 [solve-fail ("Stack depth mismatch: %s would have to contain itself" show-stack q st) jobs st]
                 [solve jobs bind-row pr q given pr free st]
         ] [if and bare > qr -1 [solve jobs bind-row qr p st] [
@@ -1573,7 +1584,7 @@
 \type-of [number di -> di.di-types.get number];
 
 \b-varies [#match {binding [t w qs varies id -> varies]}];
-\new-binding [t word qs -> binding t word qs (not closed t qs) 0];
+\new-binding [t word qs -> binding t word qs (not closed t set-of qs) 0];
 \add-binding [name b en ->
     env (en.e-table.put name b) (if b-varies b [cons b en.e-open] [en.e-open]) en.e-di];
 
@@ -1704,10 +1715,7 @@
             if is-value-var k [type-error "Unknown type variable %s in the declaration of %s" k tname]
                [type-error "The row variable %s in the declaration of %s must be bound: write (forall %s . ...)" k tname k]]
     } first-not-in wparams rev map [p -> #0 p] names2;
-    #match {
-        none []
-      | some [v -> type-error "any cannot be written in the declaration of %s" tname]
-    } first-not-in pvars ftv t st2 nil;
+    if all-among pvars iter ftv t st2 #{} [] [type-error "any cannot be written in the declaration of %s" tname];
     t names2 st2];
 \field-types [fields names wparams pvars tname di st -> #match {
     nil [nil names st]
@@ -1785,12 +1793,15 @@
     settled"
 \env-free [st acc -> #match {
     nil [acc]
-  | cons [b t -> #match {binding [type w qs v id -> env-free st (minus acc qs ftv (fits type st) st nil) t]} b]}];
+  | cons [b t -> #match {binding [type w qs v id ->
+        env-free st (if empty qs [ftv (fits type st) st acc]
+                                 [minus acc (set-of qs) iter ftv (fits type st) st #{}]) t]} b]}];
 \pending-free [st acc -> #match {
     nil [acc]
   | cons [p t -> #match {pend [f from to -> pending-free st (ftv (fits to st) st ftv (fits from st) st acc) t]} p]}];
+\not-in [out c -> if done c [nil] [next c; \k; \v; \rest; if out.has k [not-in out rest] [cons k not-in out rest]]];
 \generalizable [e en st ->
-    minus nil (pending-free st (env-free st nil en.e-open) st.tc-pending) ftv-eff e st nil];
+    not-in (pending-free st (env-free st #{} en.e-open) st.tc-pending) iter ftv-eff e st #{}];
 
 #; "code : type.  A type that is not a function type says what the code
     leaves; a function type is the effect of code that runs, and the type
@@ -2160,7 +2171,7 @@
       | #else [x -> internal "a definition is a quote"]} quote];
 
 \refs [node pos acc -> #match {
-    n-word [w type -> #match {none [acc] | some [i -> add-key i acc]} find w pos]
+    n-word [w type -> #match {none [acc] | some [i -> acc.put i #t]} find w pos]
   | n-seq [kind l r -> refs r pos refs l pos acc]
   | n-scope [kind args body -> refs-opt body pos acc]
   | n-match [arms -> refs-arms arms pos acc]
@@ -2174,7 +2185,7 @@
 \group-deps [pos i deps -> #match {
     nil [deps]
   | cons [m t -> #match {member [name type qargs qbody ->
-        group-deps pos + i 1 (deps.put i (sort-nums refs-opt qbody pos nil)) t]} m]}];
+        group-deps pos + i 1 (deps.put i (members iter refs-opt qbody pos #{})) t]} m]}];
 
 #; "strongly connected components, each after the ones it leads to"
 #type scc {
@@ -2186,7 +2197,7 @@
     \s2 scc-succ v (get-or v nil deps) deps
         (scc (s.sc-index.put v s.sc-count) (s.sc-low.put v s.sc-count) (s.sc-on.put v #t)
              (cons v s.sc-stack) (+ s.sc-count 1) s.sc-out);
-    if = (num-of v s2.sc-low) num-of v s2.sc-index [scc-pop v nil s2] [s2]];
+    if = (num-of v s2.sc-low) num-of v s2.sc-index [scc-pop v #{} s2] [s2]];
 \scc-succ [v ws deps s -> #match {
     nil [s]
   | cons [w t ->
@@ -2198,8 +2209,8 @@
               [scc-succ v t deps s]]]} ws];
 \scc-pop [v comp s -> #match {
     cons [w t ->
-        if = w v [scc s.sc-index s.sc-low (s.sc-on.put w #f) t s.sc-count (cons (sort-nums cons w comp) s.sc-out)]
-                 [scc-pop v (cons w comp) (scc s.sc-index s.sc-low (s.sc-on.put w #f) t s.sc-count s.sc-out)]]
+        if = w v [scc s.sc-index s.sc-low (s.sc-on.put w #f) t s.sc-count (cons (members iter comp.put w #t) s.sc-out)]
+                 [scc-pop v (comp.put w #t) (scc s.sc-index s.sc-low (s.sc-on.put w #f) t s.sc-count s.sc-out)]]
   | nil [internal "the root of a component is on the stack"]} s.sc-stack];
 \scc-roots [v n deps s ->
     if < v n [scc-roots + v 1 n deps (if < (num-of v s.sc-index) 0 [scc-visit v deps s] [s])] [s]];
@@ -2260,7 +2271,7 @@
             s-ok [st2 -> rest (nth 0 assumed) settled st2]
           | s-err [msg st2 -> rest (to-guess found) #f st2]
         } solve (cons (j-poly found c-all vars a b) nil) first-step st]]]} nth 0 assumed]} types];
-\union [a -> #match {nil [a] | cons [h t -> union (add-key h a) t]}];
+\union [a -> #match {nil [a] | cons [h t -> union (if among h a [a] [cons h a]) t]}];
 \make-lets [en st -> #match {
     nil [nil]
   | cons [x t -> #match {assume [sig vars a b ->

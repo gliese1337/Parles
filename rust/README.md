@@ -570,6 +570,18 @@ What is different is what Parles does not have:
   pairs of a short list that has to be gone through as well as looked up
   in; there is no use for a vector in it, since all there is to do with one
   is to write it down and take it apart.
+* A set is a map too, of its members to anything: the free variables of a
+  type, the variables a word is polymorphic in where one is looked for among
+  them, the names bound in one scope, the words of a group that a definition
+  refers to. Where its members are wanted it is gone through with a cursor
+  (`iter`, `done`, `next`), which meets them in order, so nothing is sorted.
+  (Until there were cursors a set that had to be gone through was a list,
+  looked along for every member added: a word of 400 arguments took 11
+  million steps and takes 2 million, twice what one of 200 takes, and 200
+  definitions inside a function of 200 arguments took 162 million and take
+  17 million. Going through a map with a cursor takes about twice the steps
+  of going along a list, so for the two or three variables of an ordinary
+  type nothing is gained: compiling itself took 2% fewer steps.)
 * There are no exceptions, so matching two types gives back either what is
   now known or a message, and everything else that goes wrong is a `fail`.
 * It recurses along the tree. The machine keeps its frames on the heap, so
