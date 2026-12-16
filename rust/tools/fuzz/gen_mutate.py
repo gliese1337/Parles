@@ -200,7 +200,7 @@ call [ \v ; \f [a -> \g [b -> \h [k -> if < k 1 [v] [h - k 1]]; if < b 1 [h 1] [
 \f [n -> \g [m -> \h [k -> if < k 1 [+ 1 f - n 1] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 ["s"] [g n]]; f 2
 #type (lst 'a) {nil | cons 'a (lst 'a)}; \f [n l -> \g [m -> \h [k acc -> if < k 1 [acc] [h - k 1 cons m acc]]; if < m 1 [h 2 l] [g - m 1]]; if < n 1 [g 1] [f - n 1 cons n l]]; f 2 nil
 ''',
-    # the words that take tuples, vectors and maps apart (`at`, `get`, `has`, `size`, `#0`,
+    # the words that take tuples, vectors and maps apart (`at`, `get`, `has`, `put`, `size`, `#0`,
     # `#1`, ...): the two whose type depends on the value they are given, in words that are
     # polymorphic or recursive, and under variables, constructors and fields of the same names;
     # and the values of the fields of `#struct`, which may take nothing from outside them
@@ -233,6 +233,10 @@ size #[1 2 3] ; size #{1 2} ; size #(1 "a") ; size #()
 #0 #1 #(1 #(2 3)) ; #[#[1]].at 0 | at 0 ; #{1 #{2 3}}.get 1 | get 2
 #type (opt 'a) {none | some 'a}; \find [m k -> if m.has k [some m.get k] [none]] ; find #{1 "a"} 1 ; find #{"a" 1} "b"
 \ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; #[ap [+ 1]].at 0 ; #([+ 1] 2) ; \t ; call #0 t #1 t
+\m #{"a" 1} ; \m2 m.put "b" 2 ; m2.get "b" ; m.has "b" ; size m2 ; put #{} 1 "x"
+\fill [m i -> if = i 0 [m] [fill (m.put i * i i) - i 1]] ; (fill #{} 10).get 3
+\count [w m -> m.put w + 1 if m.has w [m.get w] [0]] ; count "a" count "b" count "a" #{} ; [put]
+#type st {tab : (map str num) n : num}; \bump [s k -> st (s.tab.put k s.n) + s.n 1] ; (bump (bump (st #{} 0) "a") "b").tab
 ''',
     # stacks that are high for a while, and types that are found bit by bit: values pushed one
     # after another and taken one after another, a word that leaves several, a variable whose

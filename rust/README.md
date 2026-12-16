@@ -54,7 +54,8 @@ cargo test
   `#{...}`), in the same form; their compiled form; and what the machine
   does with a literal that is not well formed.
 * `tests/collections.rs`: the words that take them apart (`at`, `get`,
-  `has`, `size`, `#0`, `#1`, ...), in the same form; their compiled form;
+  `has`, `size`, `#0`, `#1`, ...) and `put`, in the same form; their
+  compiled form; maps made from one another with `put`;
   what the machine does when they are given something else; and keys found
   among many.
 * `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
@@ -342,18 +343,26 @@ is how they are compiled.
 
   `tup` and `map` are the other two. Literals nest and call functions that
   have literals of their own, so the machine keeps the marks in a list.
-* **The VM** keeps each of the three as a list of values that cannot be
+* **The VM** keeps a tuple and a vector as a list of values that cannot be
   changed (`Value::Group`), reference counted, in the order they are written
-  in, which is the order of the stack from the top down. The list of a map
-  is its keys, each followed by its value, sorted by key in an order over
-  all values of one type (`order` in `vm.rs`), with each key once. So two
-  maps with the same keys and values are the same list, `=` compares them
-  item by item like vectors, and a key can be found by halving. Building a
-  map sorts its pairs; the sort keeps equal keys in the order of the stack,
-  and the first of them stays. Functions have an order too (by where they
-  are in memory), which means nothing but lets them be keys. Comparing,
-  ordering, showing and freeing these values is done from work lists, as
-  for the values of declared types.
+  in, which is the order of the stack from the top down. A map
+  (`Value::Map`) is a balanced search tree (AVL) of its keys, each with its
+  value, in an order over all values of one type (`order` in `vm.rs`), with
+  each key once. Its nodes are reference counted and cannot be changed
+  either: `put` copies the nodes on the way from the top to the key, a
+  couple of dozen for a million keys, and the map it leaves shares every
+  other node with the map it was given (`insert`, with `Rc::make_mut`). So
+  `key`, `has` and `put` take a number of steps that grows with the number
+  of digits of the size of the map, and the maps a program makes from one
+  another take little more room than the last of them. Two maps with the
+  same keys and values need not be the same tree: `=` and the order of maps
+  go through the keys of both in order. Building a map from a literal sorts
+  its pairs; the sort keeps equal keys in the order of the stack, and the
+  first of them stays. Functions have an order too (by where they are in
+  memory), which means nothing but lets them be keys. Comparing, ordering,
+  showing and freeing these values is done from work lists, as for the
+  values of declared types; the nodes of a tree are freed from the same
+  list, since what a key stands for can be a map again, to any depth.
 
 Measured with a 1 MiB stack: tuples nested 100,000 deep compile in 0.7 s,
 vectors in 1.6 s and maps in 1.8 s, in 100 to 210 MB, and run in 0.1 to
@@ -367,7 +376,7 @@ number; see "High stacks" below for what it takes now.
 
 ### The words that take them apart
 
-`at`, `get` and `has` are built-in words with types like any other
+`at`, `get`, `has` and `put` are built-in words with types like any other
 (`builtins.rs`). `size` and the words `#0`, `#1`, ... are built in too, but
 have no one type: `size` takes a tuple, a vector or a map, and what `#1`
 leaves is whatever the tuple it is given has in that place. The type checker
@@ -390,13 +399,15 @@ r1 = pop
 s = at r0 r1          the item of the vector in r0 at the position in r1
 s = key r0 r1         what the key in r1 stands for in the map in r0
 s = has r0 r1         whether the map has the key
+s = put r0 r1         the map with the key standing for a value popped from the stack
 s = size r0           how many items, or keys
 s = at r0 #1          #1: the second item of the tuple in r0
 ```
 
 (`get` is `key` there because `get` is the instruction that takes a field
-of a declared type.) A map's keys are in order, so `key` and `has` find one
-by halving, with the order that sorted them. `at` with a position that the
+of a declared type. `put` has three operands, and takes the last from the
+stack itself, as `slice` does.) A map's keys are in a search tree, so `key`,
+`has` and `put` find one by going down it, with the order that sorted them. `at` with a position that the
 vector does not have, and `key` with a key that the map does not have, stop
 the program: `at: no item 3 in a vector of 3 items`, `get: the map has no
 key 'c'`.
@@ -488,11 +499,20 @@ wrong first), declared types, unique names, merging, type inference,
 flattening, code generation with the same peephole pass, and the text form.
 What is different is what Parles does not have:
 
-* Nothing can be changed, so every table is a tree that is copied along one
-  path when something is put in it: a search tree in the order of the hashes
-  of the keys for names, and a tree of binary digits for numbers (type
-  variables are numbers there). What a pass knows is a value handed from each
-  word to the next.
+* Nothing can be changed, so what a pass knows is a value handed from each
+  word to the next. Every table in it is a map, and one with something more
+  in it is made with `put`: the names in scope, the declared types and their
+  constructors and fields, what the type variables stand for (they are
+  numbers there), the homes of the variables in the code generator, the
+  places that jumps lead to. The tables that never change are map literals:
+  the types and the code of the built-in words, and the characters that the
+  tokenizer breaks words at. (Until there was `put` the tables were trees
+  written in Parles, a search tree in the order of the hashes of the keys
+  for names and a tree of binary digits for numbers; three quarters of the
+  steps of the machine went into them.) Tuples are used for one thing, the
+  pairs of a short list that has to be gone through as well as looked up
+  in; there is no use for a vector in it, since all there is to do with one
+  is to write it down and take it apart.
 * There are no exceptions, so matching two types gives back either what is
   now known or a message, and everything else that goes wrong is a `fail`.
 * It recurses along the tree. The machine keeps its frames on the heap, so
@@ -523,16 +543,26 @@ What is different is what Parles does not have:
   programs with the same message, in 1 to 4 s for the simple ones and up to
   a minute or so where such words are inside other recursive words.
 
-Measured (release build): it compiles itself, 2,500 lines, in 14 s and
-175 MB, to the text it was run from; without its type checker the same takes
-1.2 s. A program of 8,000 one-line definitions takes 18 s, and 2,000 take
-5 s; quotes nested 2,000 deep take 40 s.
+Measured (release build) in steps of the machine, which are the same on
+every run, and in time on one machine for both: it compiles itself, 2,750
+lines, in 148 million steps, 10 s and 87 MB, to the text it was run from.
+With its tables written in Parles that took 623 million steps, 40 s and
+189 MB there (the 14 s it was first measured at were on a faster machine).
+A program of 8,000 one-line definitions takes 164 million steps and 11 s,
+four times what 2,000 take (41 million, 2.6 s), and a quarter of what it
+took before; a vector of 4,000 numbers takes 14 million, a third. Quotes
+nested 2,000 deep take 1,374 million: that is the algorithm, not the
+tables, and is little changed.
 
 Checked against `parlesc` on 16,000 programs from the generators in
 `tools/fuzz` and the programs of the tests here: where `parlesc` compiles a
 program this writes the same text, byte for byte, and where it does not this
 stops with the same message; and the type it finds for each of the 2,500
-accepted programs is the same.
+accepted programs is the same. After its tables became maps it was checked
+again on 20,000 programs, a quarter of them about maps and `put`: the same
+text or the same message for all but 8 that it takes more than a minute
+over, as it did before (recursive words inside recursive words whose
+guessed types grow).
 
 ## Compatibility with the Python implementation
 

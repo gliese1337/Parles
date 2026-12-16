@@ -1,5 +1,6 @@
 //! The words that take tuples, vectors and maps apart: `at`, `get`, `has`,
-//! `size`, and `#0`, `#1` and so on.
+//! `size`, and `#0`, `#1` and so on; and `put`, which makes a map with one
+//! more key.
 //!
 //! Each case is a program with either its type, the stack it leaves (top
 //! first, or the error that stops the VM) and what it prints, or the error
@@ -60,6 +61,20 @@ fn cases() -> Vec<(String, Want)> {
         (p(&[], r##"\f [m k -> if m.has k [m.get k] [0]]; f #{"a" 1} "a"; f #{1 5} 2"##), Gives("(R -> R num num)", "[0, 1]", "")),
         (p(&[OPT], r##"\find [m k -> if m.has k [some m.get k] [none]]; find #{1 "a"} 1; find #{"a" 1} "b""##), Gives("(R -> R (opt num) (opt str))", "[none, (some 'a')]", "")),
         (p(&[], r##"\m #{"a" 1 "a" 2}; m.get "a"; size m"##), Gives("(R -> R num num)", "[1, 1]", "")),
+        // ---- put: a map in which a key stands for a value, and that is otherwise the map given
+        (p(&[], r##"#{"a" 1}.put "b" 2"##), Gives("(R -> R (map str num))", "[#{'a' 1 'b' 2}]", "")),
+        (p(&[], r##"put #{} 1 "x""##), Gives("(R -> R (map num str))", "[#{1 'x'}]", "")),
+        (p(&[], r##"\m #{"a" 1 "b" 2}; \m2 m.put "a" 10; m; m2; size m2"##), Gives("(R -> R num (map str num) (map str num))", "[2, #{'a' 10 'b' 2}, #{'a' 1 'b' 2}]", "")),
+        (p(&[], r##"\m #{2 "b"}; ((m.put 3 "c").put 1 "a").put 2 "B"; m.has 1"##), Gives("(R -> R bool (map num str))", "[0, #{1 'a' 2 'B' 3 'c'}]", "")),
+        (p(&[], r##"= ((#{}.put 1 2).put 3 4) #{3 4 1 2}; = (#{}.put 1 2) #{1 3}"##), Gives("(R -> R bool bool)", "[0, 1]", "")),
+        (p(&[], r##"[put]"##), Gives("(R -> R (forall S 'a 'b . S (map 'a 'b) 'a 'b -> S (map 'a 'b)))", "[<closure>]", "")),
+        (p(&[], r##"\count [w m -> m.put w + 1 if m.has w [m.get w] [0]]; count "a" count "b" count "a" #{}"##), Gives("(R -> R (map str num))", "[#{'a' 2 'b' 1}]", "")),
+        (p(&[], r##"\fill [m i -> if = i 0 [m] [fill (m.put i * i i) - i 1]]; \m fill #{} 1000; size m; m.get 31; m.has 0"##), Gives("(R -> R bool num num)", "[0, 961, 1000]", "")),
+        (p(&[], r##"(#{}.put #(1 "a") #[1 2]).get #(1 "a")"##), Gives("(R -> R (vec num))", "[#[1 2]]", "")),
+        (p(&[], r##"#{"a" 1}.put 2 2"##), Fails("Type error: Cannot unify num with str")),
+        (p(&[], r##"#{"a" 1}.put "b" "c""##), Fails("Type error: Cannot unify str with num")),
+        (p(&[], r##"#[1 2].put 0 5"##), Fails("Type error: Cannot unify (vec num) with (map 'a 'b)")),
+        (p(&[], r##"\put [7]; put"##), Gives("(R -> R num)", "[7]", "")),
         // ---- size: of a tuple, a vector or a map
         (p(&[], r##"size #[1 2 3]; size #{1 2}; size #(1 "a" 2); size #()"##), Gives("(R -> R num num num num)", "[0, 3, 1, 3]", "")),
         (p(&[], r##"#[].size; #{}.size"##), Gives("(R -> R num num)", "[0, 0]", "")),
@@ -173,6 +188,16 @@ fn compiled_form() {
         "r0 = pop", "s = at r0 #1",
     ];
     assert_eq!(code, expected);
+    // `put` takes the value from the stack itself, as `slice` takes where
+    // the part ends
+    let text = compile("put #{} 1 2").unwrap().serialize();
+    let code: Vec<&str> = text.lines().collect();
+    #[rustfmt::skip]
+    let expected = [
+        "0", "q 2 0 0", "s = mov #2", "s = mov #1", "n = mark", "s = map",
+        "r0 = pop", "r1 = pop", "s = put r0 r1",
+    ];
+    assert_eq!(code, expected);
 }
 
 /// What the machine does with a program that the compiler would not have
@@ -192,6 +217,9 @@ fn machine_faults() {
     assert_eq!(run(&format!("{}s = key r0 #0", vector)), Err("expected a map, found a vector".to_string()));
     assert_eq!(run(&format!("{}s = has r0 #0", vector)), Err("expected a map, found a vector".to_string()));
     assert_eq!(run("s = size #5"), Err("expected a tuple, a vector or a map, found 5".to_string()));
+    assert_eq!(run(&format!("s = mov #9\n{}s = put r0 #2", map)), Ok("[#{1 7 2 9}]".to_string()));
+    assert_eq!(run(&format!("s = mov #9\n{}s = put r0 #2", vector)), Err("expected a map, found a vector".to_string()));
+    assert_eq!(run(&format!("{}s = put r0 #2", map)), Err("stack underflow".to_string()));
     assert_eq!(run(&format!("{}s = at r0 r1", vector)), Err("expected a number, found None".to_string()));
 }
 
@@ -215,4 +243,38 @@ fn keys_are_found() {
         stack("\\m #{#(1 \"b\") 1 #(1 \"a\") 2 #(0 \"z\") 3}; m.get #(1 \"a\"); m.has #(0 \"a\")"),
         "[0, 2]"
     );
+}
+
+/// Maps made from one another with `put`: each is what it was when it was
+/// made, whatever was made from it afterwards, and two with the same keys
+/// and values are equal, and are one key of a map, in whatever order the
+/// keys were put in.
+#[test]
+fn maps_made_with_put() {
+    let stack = |src: &str| outcome(src).unwrap().1;
+    // 20,000 keys in no order, put in one at a time; the maps on the way
+    // are kept in a list and looked at afterwards
+    let src = r"#type (list 'a) {nil | cons 'a (list 'a)};
+        \key [i -> % (* i 7919) 20011];
+        \fill [m i n -> if < i n [fill (m.put (key i) i) + i 1 n] [m]];
+        \sum [m i n acc -> if < i n [sum m + i 1 n + acc m.get key i] [acc]];
+        \steps [m i n acc -> if < i n [steps (m.put (key i) i) + i 1 n cons m acc] [cons m acc]];
+        \sizes [k -> #match {nil [#t] | cons [m t -> if = k size m [sizes - k 1 t] [#f]]}];
+        \all fill #{} 0 20000;
+        size all; sum all 0 20000 0; all.has 20011;
+        sizes 300 steps #{} 0 300 nil;
+        = (fill (fill #{} 0 500) 500 1000) (fill (fill #{} 500 1000) 0 500);
+        = (fill #{} 0 500) (fill #{} 0 501);
+        (#{}.put (fill (fill #{} 0 50) 50 100) 1).get (fill (fill #{} 50 100) 0 50)";
+    assert_eq!(stack(src), "[1, 0, 1, 1, 0, 199990000, 20000]");
+    // the keys come out in order
+    assert_eq!(
+        stack(r##"\add [m k -> m.put k "v"]; add (add (add (add (add #{} 3) 1) 5) 2) 4"##),
+        "[#{1 'v' 2 'v' 3 'v' 4 'v' 5 'v'}]"
+    );
+    // maps inside maps, 100,000 deep, are compared and freed without recursion
+    let deep = r"#type t {leaf | node (map num t)};
+        \grow [x i -> if = i 0 [x] [grow (node #{}.put 0 x) - i 1]];
+        = (grow leaf 100000) (grow leaf 100000)";
+    assert_eq!(stack(deep), "[1]");
 }

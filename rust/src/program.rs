@@ -41,7 +41,9 @@
 //! at the position in the second argument, counting from 0, `key rN rM` what
 //! the key in the second stands for in the map in the first, `has rN rM`
 //! whether the map has that key, and `size rN` the number of items of a
-//! tuple or a vector, or of keys of a map.
+//! tuple or a vector, or of keys of a map.  `put rN rM` is the map in the
+//! first with the key in the second standing for a value that it pops from
+//! the stack.
 //!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
@@ -148,12 +150,15 @@ pub enum Op {
     Key,
     /// Whether the map in the first argument has the key in the second.
     Has,
+    /// A map like the one in the first argument, but in which the key in
+    /// the second stands for the value that is popped from the stack.
+    Put,
     /// How many items the tuple or the vector in the first argument has, or
     /// how many keys the map.
     Size,
 }
 
-const OPS: [(Op, &str); 37] = [
+const OPS: [(Op, &str); 38] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -190,6 +195,7 @@ const OPS: [(Op, &str); 37] = [
     (Op::At, "at"),
     (Op::Key, "key"),
     (Op::Has, "has"),
+    (Op::Put, "put"),
     (Op::Size, "size"),
 ];
 

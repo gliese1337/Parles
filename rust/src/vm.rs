@@ -17,11 +17,17 @@
 //! A value of a declared type is its constructor and its fields.  Such
 //! values cannot be changed, so they never form a cycle.
 //!
-//! A tuple, a vector and a map are each a list of values (`Group`), which
-//! cannot be changed either.  A map's list is its keys, each followed by
-//! what it stands for, in the order of the keys (see `order`), each key
-//! once: so two maps that are equal are equal item by item, and a key is
-//! found by halving.
+//! A tuple and a vector are each a list of values (`Group`), which cannot
+//! be changed either.
+//!
+//! A map is a balanced search tree of its keys (`Node`), in the order of the
+//! keys (see `order`), each key once, with what it stands for.  A tree
+//! cannot be changed: `put` makes a map with one more key out of a new copy
+//! of the nodes on the way to that key, and shares all the others with the
+//! map it was given, which is still what it was.  So a key is found, and
+//! one is added, in as many steps as the count of the keys has binary
+//! digits, however many maps were made from one another.  Two maps that are
+//! equal are equal key by key in order, whatever the shapes of their trees.
 
 use crate::ast::Lit;
 use crate::base64;
@@ -151,65 +157,178 @@ impl Shape {
     }
 }
 
-/// A tuple, a vector or a map: its items in the order they are written in
-/// (for a map, in the order of its keys, each followed by its value).
+/// A tuple or a vector: its items in the order they are written in.
 pub struct Group {
     shape: Shape,
     items: Vec<Value>,
 }
 
-impl Group {
-    /// Makes a value of the items of a literal, the first written first.
-    fn new(shape: Shape, items: Vec<Value>) -> Result<Group, String> {
-        if shape != Shape::Map {
-            return Ok(Group { shape, items });
-        }
-        if items.len() % 2 != 0 {
-            return Err("map: a key has no value".to_string());
-        }
-        let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(items.len() / 2);
-        let mut items = items.into_iter();
-        while let (Some(key), Some(value)) = (items.next(), items.next()) {
-            pairs.push((key, value));
-        }
-        // in the order of the keys; of two that are equal the one written
-        // first, which was worked out last, stays
-        pairs.sort_by(|a, b| order(&a.0, &b.0));
-        pairs.dedup_by(|later, first| order(&later.0, &first.0) == Ordering::Equal);
-        let mut items = Vec::with_capacity(pairs.len() * 2);
-        for (key, value) in pairs {
-            items.push(key);
-            items.push(value);
-        }
-        Ok(Group { shape, items })
+/// A map: nothing, or the node of its search tree that all the others are
+/// under.
+pub type Tree = Option<Rc<Node>>;
+
+/// A key of a map and what it stands for; the keys before it in order are
+/// in the tree on its left and the keys after it in the one on its right.
+/// The heights of the two differ by one at most (an AVL tree).
+#[derive(Clone)]
+pub struct Node {
+    key: Value,
+    value: Value,
+    left: Tree,
+    right: Tree,
+    /// how many nodes there are from here to the farthest one below
+    height: u8,
+    /// how many keys the tree has from here down
+    count: usize,
+}
+
+fn height(tree: &Tree) -> u8 {
+    tree.as_ref().map_or(0, |node| node.height)
+}
+
+fn count(tree: &Tree) -> usize {
+    tree.as_ref().map_or(0, |node| node.count)
+}
+
+impl Node {
+    /// Notes the height and the count again, after a tree under the node
+    /// was changed.
+    fn measure(&mut self) {
+        self.height = 1 + height(&self.left).max(height(&self.right));
+        self.count = 1 + count(&self.left) + count(&self.right);
     }
 }
 
-impl Group {
-    /// What a key stands for in a map, if the map has it.  The keys are in
-    /// order, so the key is looked for by halves.
-    fn value(&self, key: &Value) -> Result<Option<&Value>, String> {
-        if self.shape != Shape::Map {
-            let found = if self.shape == Shape::Tuple { "tuple" } else { "vector" };
-            return Err(format!("expected a map, found a {}", found));
-        }
-        let (mut from, mut to) = (0, self.items.len() / 2);
-        while from < to {
-            let middle = from + (to - from) / 2;
-            match order(&self.items[2 * middle], key) {
-                Ordering::Less => from = middle + 1,
-                Ordering::Greater => to = middle,
-                Ordering::Equal => return Ok(Some(&self.items[2 * middle + 1])),
-            }
-        }
-        Ok(None)
+/// The map of a literal, from its items, the first written first: keys and
+/// what they stand for, by turns.
+fn map_of(items: Vec<Value>) -> Result<Tree, String> {
+    if items.len() % 2 != 0 {
+        return Err("map: a key has no value".to_string());
     }
+    let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(items.len() / 2);
+    let mut items = items.into_iter();
+    while let (Some(key), Some(value)) = (items.next(), items.next()) {
+        pairs.push((key, value));
+    }
+    // in the order of the keys; of two that are equal the one written
+    // first, which was worked out last, stays
+    pairs.sort_by(|a, b| order(&a.0, &b.0));
+    pairs.dedup_by(|later, first| order(&later.0, &first.0) == Ordering::Equal);
+    /// The tree of keys that are in order: the middle one, with the halves
+    /// on either side (so the tree is no deeper than the count of the keys
+    /// has binary digits).
+    fn tree(pairs: &mut std::vec::IntoIter<(Value, Value)>, n: usize) -> Tree {
+        if n == 0 {
+            return None;
+        }
+        let left = tree(pairs, n / 2);
+        let (key, value) = pairs.next().expect("as many keys as were counted");
+        let right = tree(pairs, n - n / 2 - 1);
+        let mut node = Node { key, value, left, right, height: 0, count: 0 };
+        node.measure();
+        Some(Rc::new(node))
+    }
+    let n = pairs.len();
+    Ok(tree(&mut pairs.into_iter(), n))
+}
+
+/// What a key stands for in a map, if the map has it.
+fn lookup<'a>(tree: &'a Tree, key: &Value) -> Option<&'a Value> {
+    let mut tree = tree;
+    while let Some(node) = tree {
+        match order(key, &node.key) {
+            Ordering::Less => tree = &node.left,
+            Ordering::Greater => tree = &node.right,
+            Ordering::Equal => return Some(&node.value),
+        }
+    }
+    None
+}
+
+/// Makes `tree` a tree in which the key stands for the value and all else
+/// is as it was.  A node that another map shares is copied before it is
+/// changed (`Rc::make_mut`), so only this tree is another one afterwards.
+/// (The tree is as deep as the count of its keys has binary digits, half as
+/// much again at most, so this is not deep.)
+fn insert(tree: &mut Tree, key: Value, value: Value) {
+    let Some(shared) = tree else {
+        *tree = Some(Rc::new(Node { key, value, left: None, right: None, height: 1, count: 1 }));
+        return;
+    };
+    let side = order(&key, &shared.key);
+    let node = Rc::make_mut(shared);
+    match side {
+        Ordering::Less => insert(&mut node.left, key, value),
+        Ordering::Greater => insert(&mut node.right, key, value),
+        Ordering::Equal => {
+            node.value = value;
+            return;
+        }
+    }
+    node.measure();
+    // one side may be two higher than the other now
+    let (left, right) = (height(&node.left), height(&node.right));
+    if left > right + 1 {
+        if node.left.as_ref().map_or(false, |l| height(&l.left) < height(&l.right)) {
+            rotate(&mut node.left, false);
+        }
+        rotate(tree, true);
+    } else if right > left + 1 {
+        if node.right.as_ref().map_or(false, |r| height(&r.right) < height(&r.left)) {
+            rotate(&mut node.right, true);
+        }
+        rotate(tree, false);
+    }
+}
+
+/// Puts the node on the left of the top one in its place and the top one on
+/// the right of it, or the other way round: the keys stay in order, and the
+/// side that was higher is one lower.
+fn rotate(tree: &mut Tree, rightwards: bool) {
+    let Some(mut top) = tree.take() else { return };
+    let node = Rc::make_mut(&mut top);
+    let under = if rightwards { node.left.take() } else { node.right.take() };
+    let Some(mut under) = under else {
+        *tree = Some(top);
+        return;
+    };
+    let new = Rc::make_mut(&mut under);
+    if rightwards {
+        node.left = new.right.take();
+        node.measure();
+        new.right = Some(top);
+    } else {
+        node.right = new.left.take();
+        node.measure();
+        new.left = Some(top);
+    }
+    new.measure();
+    *tree = Some(under);
+}
+
+/// The keys of a map in order, each followed by what it stands for.
+fn pairs(tree: &Tree) -> Vec<&Value> {
+    let mut out = Vec::with_capacity(2 * count(tree));
+    // the nodes whose key and right side are still to come
+    let mut above: Vec<&Node> = Vec::new();
+    let mut tree = tree;
+    loop {
+        while let Some(node) = tree {
+            above.push(node);
+            tree = &node.left;
+        }
+        let Some(node) = above.pop() else { break };
+        out.push(&node.key);
+        out.push(&node.value);
+        tree = &node.right;
+    }
+    out
 }
 
 // Environments form chains as long as closures are nested, values of
 // declared types hold each other as deep as the program builds them (a list
-// is as deep as it is long), tuples, vectors and maps likewise, and each
-// can hold the others.  So what is no longer reachable is taken apart from
+// is as deep as it is long), tuples, vectors and maps likewise (a map by
+// way of the nodes of its tree), and each can hold the others.  So what is no longer reachable is taken apart from
 // a work list and not by recursion.
 
 /// Something that nothing may refer to any more.
@@ -217,6 +336,7 @@ enum Garbage {
     Env(Rc<Env>),
     Data(Rc<Data>),
     Group(Rc<Group>),
+    Node(Rc<Node>),
 }
 
 /// Moves what `value` holds to the work list, if freeing it here would free
@@ -226,6 +346,7 @@ fn detach(value: &mut Value, work: &mut Vec<Garbage>) {
         Value::Clos(_, env) => Rc::strong_count(env) == 1,
         Value::Data(data) => Rc::strong_count(data) == 1 && !data.fields.is_empty(),
         Value::Group(group) => Rc::strong_count(group) == 1 && !group.items.is_empty(),
+        Value::Map(Some(node)) => Rc::strong_count(node) == 1,
         _ => false,
     };
     if last {
@@ -233,7 +354,18 @@ fn detach(value: &mut Value, work: &mut Vec<Garbage>) {
             Value::Clos(_, env) => work.push(Garbage::Env(env)),
             Value::Data(data) => work.push(Garbage::Data(data)),
             Value::Group(group) => work.push(Garbage::Group(group)),
+            Value::Map(Some(node)) => work.push(Garbage::Node(node)),
             _ => {}
+        }
+    }
+}
+
+fn detach_node(node: &mut Node, work: &mut Vec<Garbage>) {
+    detach(&mut node.key, work);
+    detach(&mut node.value, work);
+    for side in [&mut node.left, &mut node.right] {
+        if side.as_ref().map_or(false, |under| Rc::strong_count(under) == 1) {
+            work.extend(side.take().map(Garbage::Node));
         }
     }
 }
@@ -269,7 +401,20 @@ fn dismantle(mut work: Vec<Garbage>) {
                     }
                 }
             }
+            Garbage::Node(node) => {
+                if let Ok(mut node) = Rc::try_unwrap(node) {
+                    detach_node(&mut node, &mut work);
+                }
+            }
         }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        detach_node(self, &mut work);
+        dismantle(work);
     }
 }
 
@@ -313,8 +458,10 @@ pub enum Value {
     Clos(usize, Rc<Env>),
     /// a value of a declared type
     Data(Rc<Data>),
-    /// a tuple, a vector or a map
+    /// a tuple or a vector
     Group(Rc<Group>),
+    /// a map
+    Map(Tree),
 }
 
 /// Values print as Python prints them, which is the format of the tests'
@@ -327,7 +474,7 @@ impl fmt::Display for Value {
             Value::Str(s) => write!(f, "{}", &***s),
             Value::Quot(_) => write!(f, "<quotation>"),
             Value::Clos(..) => write!(f, "<closure>"),
-            Value::Data(_) | Value::Group(_) => write!(f, "{}", shown(self)),
+            Value::Data(_) | Value::Group(_) | Value::Map(_) => write!(f, "{}", shown(self)),
         }
     }
 }
@@ -365,6 +512,16 @@ fn shown(value: &Value) -> String {
                 out.push_str(group.shape.open());
                 work.push(Piece::Text(group.shape.close()));
                 for (i, item) in group.items.iter().enumerate().rev() {
+                    work.push(Piece::Value(item));
+                    if i > 0 {
+                        work.push(Piece::Text(" "));
+                    }
+                }
+            }
+            Piece::Value(Value::Map(tree)) => {
+                out.push_str(Shape::Map.open());
+                work.push(Piece::Text(Shape::Map.close()));
+                for (i, item) in pairs(tree).into_iter().enumerate().rev() {
                     work.push(Piece::Value(item));
                     if i > 0 {
                         work.push(Piece::Text(" "));
@@ -480,7 +637,18 @@ fn data(v: &Value) -> Result<&Data, String> {
 fn group(v: &Value) -> Result<&Group, String> {
     match v {
         Value::Group(group) => Ok(group),
-        v => Err(format!("expected a tuple, a vector or a map, found {}", v)),
+        v => Err(format!("expected a vector or a tuple, found {}", v)),
+    }
+}
+
+fn map(v: &Value) -> Result<&Tree, String> {
+    match v {
+        Value::Map(tree) => Ok(tree),
+        Value::Group(group) => Err(format!(
+            "expected a map, found a {}",
+            if group.shape == Shape::Tuple { "tuple" } else { "vector" }
+        )),
+        v => Err(format!("expected a map, found {}", v)),
     }
 }
 
@@ -516,8 +684,18 @@ fn equal(a: &Value, b: &Value) -> bool {
                 if Rc::ptr_eq(a, b) {
                     true
                 } else if a.shape == b.shape && a.items.len() == b.items.len() {
-                    // (the items of a map are in the order of its keys)
                     work.extend(a.items.iter().zip(&b.items));
+                    true
+                } else {
+                    false
+                }
+            }
+            (Value::Map(a), Value::Map(b)) => {
+                if same_tree(a, b) {
+                    true
+                } else if count(a) == count(b) {
+                    // key by key in order: the trees may differ in shape
+                    work.extend(pairs(a).into_iter().zip(pairs(b)));
                     true
                 } else {
                     false
@@ -533,6 +711,15 @@ fn equal(a: &Value, b: &Value) -> bool {
         }
     }
     true
+}
+
+/// Are two maps one and the same tree?
+fn same_tree(a: &Tree, b: &Tree) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// The order of two values of one type, which is the order of the keys of a
@@ -557,7 +744,14 @@ fn order(a: &Value, b: &Value) -> Ordering {
             Value::Clos(..) => 4,
             Value::Data(_) => 5,
             Value::Group(_) => 6,
+            Value::Map(_) => 7,
         }
+    }
+    // (the keys of most maps)
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => return a.cmp(b),
+        (Value::Str(a), Value::Str(b)) => return a.text.cmp(&b.text),
+        _ => {}
     }
     // the pairs still to compare, the next one last
     let mut work = vec![(a, b)];
@@ -582,6 +776,17 @@ fn order(a: &Value, b: &Value) -> Ordering {
                     let first = (a.shape, a.items.len()).cmp(&(b.shape, b.items.len()));
                     if first == Ordering::Equal {
                         work.extend(a.items.iter().zip(&b.items).rev());
+                    }
+                    first
+                }
+            }
+            (Value::Map(a), Value::Map(b)) => {
+                if same_tree(a, b) {
+                    Ordering::Equal
+                } else {
+                    let first = count(a).cmp(&count(b));
+                    if first == Ordering::Equal {
+                        work.extend(pairs(a).into_iter().zip(pairs(b)).rev());
                     }
                     first
                 }
@@ -881,9 +1086,6 @@ fn execute<W: Write>(
             }
             Op::At => {
                 let (group, position) = (group(&v1)?, int(&v2)?);
-                if group.shape == Shape::Map {
-                    return Err(format!("expected a vector or a tuple, found {}", v1));
-                }
                 match usize::try_from(position).ok().and_then(|at| group.items.get(at)) {
                     Some(item) => item.clone(),
                     None => {
@@ -898,16 +1100,22 @@ fn execute<W: Write>(
                     }
                 }
             }
-            Op::Key => match group(&v1)?.value(&v2)? {
+            Op::Key => match lookup(map(&v1)?, &v2) {
                 Some(value) => value.clone(),
                 None => return Err(format!("get: the map has no key {}", shown(&v2))),
             },
-            Op::Has => truth(group(&v1)?.value(&v2)?.is_some()),
-            Op::Size => {
-                let group = group(&v1)?;
-                let n = group.items.len();
-                Value::Int(if group.shape == Shape::Map { n / 2 } else { n } as i64)
+            Op::Has => truth(lookup(map(&v1)?, &v2).is_some()),
+            Op::Put => {
+                let value = stack.pop().ok_or("stack underflow")?;
+                let mut tree = map(&v1)?.clone();
+                insert(&mut tree, v2, value);
+                Value::Map(tree)
             }
+            Op::Size => match &v1 {
+                Value::Group(group) => Value::Int(group.items.len() as i64),
+                Value::Map(tree) => Value::Int(count(tree) as i64),
+                v => return Err(format!("expected a tuple, a vector or a map, found {}", v)),
+            },
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;
                 if at > stack.len() {
@@ -916,12 +1124,11 @@ fn execute<W: Write>(
                 // the top of the stack is the first item
                 let mut items = stack.split_off(at);
                 items.reverse();
-                let shape = match op {
-                    Op::Tup => Shape::Tuple,
-                    Op::Vec => Shape::Vector,
-                    _ => Shape::Map,
-                };
-                Value::Group(Rc::new(Group::new(shape, items)?))
+                match op {
+                    Op::Tup => Value::Group(Rc::new(Group { shape: Shape::Tuple, items })),
+                    Op::Vec => Value::Group(Rc::new(Group { shape: Shape::Vector, items })),
+                    _ => Value::Map(map_of(items)?),
+                }
             }
         };
 
@@ -1063,4 +1270,70 @@ pub fn load_program(text: &str) -> Result<Program, LoadError> {
         return Err(LoadError::Invalid(format!("no quotation {} to start in", entry)));
     }
     Ok(Program { quots, entry, ctors })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The height of a tree, having checked that every node has the height
+    /// and the count it says and that its two sides differ by one at most.
+    fn checked(tree: &Tree) -> u8 {
+        let Some(node) = tree else { return 0 };
+        let (left, right) = (checked(&node.left), checked(&node.right));
+        assert!(left.abs_diff(right) <= 1, "one side of a node is two higher than the other");
+        assert_eq!(node.height, 1 + left.max(right));
+        assert_eq!(node.count, 1 + count(&node.left) + count(&node.right));
+        node.height
+    }
+
+    fn keys(tree: &Tree) -> Vec<i64> {
+        pairs(tree).iter().step_by(2).map(|key| int(key).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_map_stays_balanced_and_in_order() {
+        // keys going up, going down and in no order
+        let orders: [Box<dyn Fn(i64) -> i64>; 3] =
+            [Box::new(|i| i), Box::new(|i| -i), Box::new(|i| (i * 7919) % 10007)];
+        for key in orders {
+            let mut tree: Tree = None;
+            let mut earlier = Vec::new();
+            for i in 0..3000 {
+                if i % 500 == 0 {
+                    earlier.push((tree.clone(), i as usize));
+                }
+                insert(&mut tree, Value::Int(key(i)), Value::Int(i));
+            }
+            let height = checked(&tree);
+            assert!(height <= 17, "3,000 keys in a tree {} high", height);
+            let mut sorted: Vec<i64> = (0..3000).map(&key).collect();
+            sorted.sort();
+            assert_eq!(keys(&tree), sorted);
+            // the maps that this one was made from are what they were
+            for (old, n) in earlier {
+                checked(&old);
+                assert_eq!(count(&old), n);
+                let mut sorted: Vec<i64> = (0..n as i64).map(&key).collect();
+                sorted.sort();
+                assert_eq!(keys(&old), sorted);
+            }
+            // a key that is there already gets a new value and nothing else changes
+            insert(&mut tree, Value::Int(key(7)), Value::Int(-1));
+            assert_eq!(count(&tree), 3000);
+            assert_eq!(int(lookup(&tree, &Value::Int(key(7))).unwrap()), Ok(-1));
+            assert_eq!(int(lookup(&tree, &Value::Int(key(8))).unwrap()), Ok(8));
+            assert!(lookup(&tree, &Value::Int(20000)).is_none());
+        }
+    }
+
+    #[test]
+    fn the_map_of_a_literal_is_balanced() {
+        for n in [0, 1, 2, 3, 100, 1000] {
+            let items = (0..n).rev().flat_map(|k| [Value::Int(k), Value::Int(k * 2)]).collect();
+            let tree = map_of(items).unwrap();
+            checked(&tree);
+            assert_eq!(keys(&tree), (0..n).collect::<Vec<i64>>());
+        }
+    }
 }

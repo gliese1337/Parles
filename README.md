@@ -408,6 +408,21 @@ A position that the vector does not have (below 0, or the number of its values a
 
     \find [m k default -> if m.has k [m.get k] [default]];
 
+A map with one more key is `put`, with the map on top, then the key, then what the key is to stand for:
+
+    \more ages.put "cy" 40;
+    more.get "cy"           _is_ 40
+    ages.has "cy"           _is_ #f
+    ages.put "bob" 28       _is_ #{"ann" 31 "bob" 28}
+    put : (A (map 'k 'v) 'k 'v -> A (map 'k 'v))
+
+`put` changes nothing: `ages` is the map it was, and what `put` leaves is another map, in which the key stands for the value whether or not it stood for one before. So a table that grows is a map handed on from each step to the next, starting with `#{}`:
+
+    \count [word seen -> seen.put word + 1 if seen.has word [seen.get word] [0]];
+    count "a" count "b" count "a" #{}       _is_ #{"a" 2 "b" 1}
+
+The new map shares all but a few of its keys with the old one, so `put`, `get` and `has` take about as long with a million keys as with a thousand.
+
 The items of a tuple have types of their own, so a position in one cannot be worked out by the program: it is part of the word. `#0` is the first item of a tuple, `#1` the second, and so on, and the type of each is the one at that place in the type of the tuple:
 
     \row #("ann" 31 #[1 2 3]);

@@ -81,6 +81,9 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         "at" => binary(Dest::Stack, Op::At),
         "get" => binary(Dest::Stack, Op::Key),
         "has" => binary(Dest::Stack, Op::Has),
+        // the map and the key; what the key is to stand for is taken from
+        // the stack by the instruction
+        "put" => binary(Dest::Stack, Op::Put),
         SIZE => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Size, 0)],
         _ => {
             let at = item_word(name)?;
@@ -160,5 +163,8 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("at", func("a", vec![num(), vector(Type::var("b"))], "a", vec![Type::var("b")])),
         ("get", func("a", vec![Type::var("b"), map()], "a", vec![Type::var("c")])),
         ("has", func("a", vec![Type::var("b"), map()], "a", vec![boolean()])),
+        // the map on top, then the key and what it is to stand for:
+        // `put m k v`, `m.put k v`
+        ("put", func("a", vec![Type::var("c"), Type::var("b"), map()], "a", vec![map()])),
     ]
 }

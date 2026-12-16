@@ -62,6 +62,7 @@ fn compiles_programs_as_parlesc_does() {
         r#"\v #[10 20 30]; \m #{"a" 1 "b" 2}; \t #(1 "s" #[2]); v.at 1; m.get "b"; m.has "c"; size v; size m; size t; #1 t; #2 t | size"#,
         r#"\last [v -> v.at - v.size 1]; \swap2 [t -> #(#1 t #0 t)]; last #[1 2 3]; swap2 #(1 "a"); [at] [get] [has]"#,
         r"#type p {size : num}; #type q {a #0 : num | b}; \at 5; + size p 4 + at #0 #(1)",
+        r#"\count [w m -> m.put w + 1 if m.has w [m.get w] [0]]; count "a" count "b" count "a" #{}; [put]; #{1 2}.put 3 4 | size"#,
         "#type point {x : num y : num}; #struct point {x : ({a -> a} 5) y : {b -> b} 2}",
         // rejected: by the parser, by the declarations, by the type checker
         "[1",
