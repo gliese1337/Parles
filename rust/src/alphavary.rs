@@ -28,6 +28,16 @@
 //! The parser's call of `main` (`ast::ENTRY`) is given the name that `main`
 //! has where the program ends, if it has one.
 //!
+//! Several words may have one name (see "Overloaded words" in the type
+//! checker).  A reference to a name stands for every word of that name in
+//! scope: the definitions, from the innermost out to the first variable of
+//! that name that is not one, which hides whatever is outside it, and, if
+//! no variable hides them, the constructor, the fields and the built-in
+//! word of that name.  Which of them a reference means depends on types.
+//! Where there is more than one, the reference is given a name of its own,
+//! `name::N`, and the candidates are handed to the type checker
+//! (`Overloads`), which puts the name of the one that is meant in its place.
+//!
 //! The names in scope are kept in one table that is changed on entering a
 //! scope and restored on leaving it, so that looking a name up takes the same
 //! time however many scopes are open.
@@ -39,16 +49,14 @@ use crate::ast::{
 use crate::data::Data;
 use crate::types::Type;
 use crate::Error;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-thread_local! {
-    /// PROTOTYPE: for each reference that several words could be meant by,
-    /// the name it was given here and the candidates, the innermost first:
-    /// the new names of definitions, then the source name if a constructor,
-    /// a field or a built-in word has it.
-    pub static OVERLOADS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
-}
+/// For each reference that several words could be meant by, under the name
+/// it was given here: the candidates, the innermost first.  They are the new
+/// names of definitions and then, if a constructor, a field or a built-in
+/// word has the name referred to, that name.
+pub type Overloads = HashMap<String, Vec<String>>;
 
 /// Is this the name that `alphavary` gave an overloaded reference?
 pub fn overloaded(name: &str) -> bool {
@@ -81,7 +89,8 @@ struct Names<'d> {
     /// the names of the built-in words
     builtins: HashSet<String>,
     /// how many overloaded references there have been
-    overloads: std::cell::Cell<usize>,
+    overloads: RefCell<Overloads>,
+    overloaded: Cell<usize>,
 }
 
 impl<'d> Names<'d> {
@@ -100,7 +109,8 @@ impl<'d> Names<'d> {
                 .map(|(n, _)| n.to_string())
                 .chain([crate::builtins::SIZE.to_string(), crate::builtins::ITER.to_string()])
                 .collect(),
-            overloads: std::cell::Cell::new(0),
+            overloads: RefCell::new(HashMap::new()),
+            overloaded: Cell::new(0),
         }
     }
 
@@ -359,9 +369,6 @@ fn rename(word: &Word, names: &Names) -> Node {
         // type checker chooses; or of the one thing that the name means
         // there, if that is not a word
         let mut cands = candidates("main", names);
-        if std::env::var_os("PARLES_NO_OVERLOAD").is_some() {
-            cands.truncate(1);
-        }
         if cands.is_empty() {
             cands.extend(names.get("main").cloned());
         }
@@ -371,11 +378,11 @@ fn rename(word: &Word, names: &Names) -> Node {
         };
     }
     let cands = candidates(&word.val, names);
-    if cands.len() >= 2 && std::env::var_os("PARLES_NO_OVERLOAD").is_none() {
-        let k = names.overloads.get();
-        names.overloads.set(k + 1);
+    if cands.len() >= 2 {
+        let k = names.overloaded.get();
+        names.overloaded.set(k + 1);
         let name = format!("{}::{}", word.val, k);
-        OVERLOADS.with(|o| o.borrow_mut().insert(name.clone(), cands));
+        names.overloads.borrow_mut().insert(name.clone(), cands);
         return Node::Word(Word { val: name, ty: word.ty.clone() });
     }
     Node::Word(match names.get(&word.val) {
@@ -586,11 +593,14 @@ fn declare<'d>(node: &'d Node, words: &'d [WordDecl], names: &mut Names<'d>) -> 
 
 /// Renames the program `node`.  `words` are the types declared for words;
 /// returned with the code are the new names of those words, each with its
-/// declared type.
-pub fn alphavary(node: &Node, data: &Data, words: &[WordDecl]) -> Result<(Node, Vec<(String, Type)>)> {
-    OVERLOADS.with(|o| o.borrow_mut().clear());
+/// declared type, and the references that several words could be meant by.
+pub fn alphavary(
+    node: &Node,
+    data: &Data,
+    words: &[WordDecl],
+) -> Result<(Node, Vec<(String, Type)>, Overloads)> {
     let mut names = Names::new(data);
     let forward = declare(node, words, &mut names)?;
     let renamed = vary(Some(node), &mut names)?;
-    Ok((renamed.expect("code stays code"), forward))
+    Ok((renamed.expect("code stays code"), forward, names.overloads.into_inner()))
 }

@@ -1,0 +1,28 @@
+#; "Several words of one name in a program: the statements outside the brackets use them, main
+    uses them, and main is itself one of two words of its name."
+
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type total : (A (list num) -> A num);
+
+\show [n : num -> "%d" n];
+\show [s : str -> s];
+\show [#match {nil [""] | cons [h t -> "%s %s" show h show t]}];
+
+\area [r -> * 3 * r r];
+\area [w h -> * w h];
+\round area 2;
+\oblong area 2 3;
+
+\total [#match {nil [0] | cons [h t -> + h total t]}];
+\numbers cons 1 cons 2 cons 3 nil;
+
+#; "another main: a word like any other, which the program's main can call"
+\main [n : num -> + n 100];
+
+\main [argv argc ->
+    print show argc;
+    print show argv.at 2;
+    print show numbers;
+    print "%s and %s" (show round) show oblong;
+    print show main total numbers;
+    - (main 3) 100]

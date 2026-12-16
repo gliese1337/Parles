@@ -7,10 +7,7 @@ message they stop with.
 PARLESC_CODE is selfhost/parlesc.par compiled (`parlesc ../selfhost/parlesc.par > parlesc.code`).
 With --fragment the lines are fragments and not programs.  A program on which the compiler in
 Parles takes more than a minute is counted as a timeout and not as a difference.  Exits with
-status 1 if any program differs.
-
-The compiler in Parles does not yet have words of one name and different types that do not hide
-each other, so PARLESC is run with PARLES_NO_OVERLOAD set, which turns them off there."""
+status 1 if any program differs."""
 import collections, os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -22,8 +19,7 @@ parlesc, vm, code, paths = args[0], args[1], args[2], args[3:]
 flag = ['--fragment'] if fragment else []
 
 def both(src):
-    a = subprocess.run([parlesc] + flag, input=src.encode(), capture_output=True,
-                       env=dict(os.environ, PARLES_NO_OVERLOAD='1'))
+    a = subprocess.run([parlesc] + flag, input=src.encode(), capture_output=True)
     with tempfile.NamedTemporaryFile('w', suffix='.par', delete=False, encoding='utf-8') as f:
         f.write(src)
     try:

@@ -92,6 +92,10 @@ programs of `tests/programs` and part of `tests/selfhost.rs` are of programs.
   `next`), in the same form; the compiled form; what the machine does when
   the words are given something else; a map of 20,000 keys gone through in
   order; and cursors inside what cursors go through, 100,000 deep.
+* `tests/overloading.rs`: several words of one name: which one a use means,
+  by the types and the number of the arguments, a written type and the
+  result; uses that wait; words of one name that use each other; and the
+  messages for a use that nothing fits or that is ambiguous.
 * `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
   program with its input, and what it leaves and prints or how it stops.
 * `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
@@ -119,7 +123,7 @@ programs of `tests/programs` and part of `tests/selfhost.rs` are of programs.
 | `src/parser.rs`      | `ParlesParser.py`               | tokenizer and parser                        |
 | `src/ast.rs`         | `ParlesAST.py`                  | syntax tree; flattened form for the back end |
 | `src/types.rs`       | `ParlesTypes.py`                | types                                       |
-| `src/alphavary.rs`   | `ParlesAlphavary.py`            | unique names; scope of words                |
+| `src/alphavary.rs`   | `ParlesAlphavary.py`            | unique names; scope of words; the candidates of overloaded references |
 | `src/simplify.rs`    | `ParlesSimplify.py`             | merging scopes; flattening                  |
 | `src/typechecker.rs` | `ParlesTypeChecker.py`          | type inference                              |
 | `src/data.rs`        |                                 | declared types: constructors, fields, their numbers |
@@ -362,10 +366,8 @@ writes programs about all this, `run_programs.py` runs what is accepted and
 
 ### Words of one name
 
-Words of one name and different types that do not hide each other are in
-this crate as a prototype (in `alphavary.rs` and the type checker; not in
-the compiler in Parles, and turned off by setting `PARLES_NO_OVERLOAD`).
-They meet programs in three places.
+Words of one name and different types do not hide each other (see
+"Overloaded words" below). They meet programs in three places.
 
 * **`main`.** `:main` is given every word called `main` that is in scope
   where the program ends, the innermost first: the candidates that a
@@ -624,6 +626,71 @@ what it did, but for four that used `next` without binding it (the message
 is another), and the machine runs the 3,467 of them that it was tried on as
 before.
 
+## Overloaded words
+
+Several words may have one name; a use means the one that fits the stack it
+is used on, and the most specific of those that do (README, "Overloaded
+Words"). Nothing is looked up when the program runs: the compiler puts the
+name of the word that is meant where the reference was.
+
+* `alphavary` already knew the bindings in scope under each name. For a
+  reference it now collects the definitions among them, out to the first
+  variable that is not one, and adds the name itself if a constructor, a
+  field or a built-in word has it. Where that is more than one word the
+  reference is renamed `name::N` and the candidates are handed to the type
+  checker (`Overloads`).
+* In the type checker such a reference takes and leaves stacks that are not
+  known yet, and goes on the list of uses to settle (`Pending`), as a use of
+  a field that several types have does. `overlay` finds whether what a
+  candidate takes can be laid on what the use is given, and whether that
+  needs anything more to be known; it changes nothing and looks no further
+  down the stack than the candidate reaches, so a use on a high stack costs
+  what one on a low stack does. `decide` is the rule: none could fit, an
+  error; one could, that one; otherwise one that fits and is more specific
+  than every other that could, and until there is one the use waits.
+* A use that waits is looked at again when one of the variables that the
+  answer was found to depend on is given a value (`watch`, from the list of
+  variables given values that `undo` uses), and wherever types are
+  generalised, and at the end. Since a decision is only made when nothing
+  that can still be found out would change it, when a use is looked at makes
+  no difference to what it means.
+* The words of a set that is being inferred have no types in the first pass.
+  A reference that could mean one of them is left open in that pass, which
+  then only supplies guesses; from the second pass on the guesses are the
+  candidates' types. A set with overloaded references may take 16 passes
+  where another may take 8.
+* `set_types`, which gives the binders their types for the code generator,
+  writes the chosen names. The back end and the machine know nothing of it.
+
+`tests/overloading.rs` has the cases. The compiler in Parles does the same
+with the plain algorithm, going through every waiting use after each piece
+of code, and gives the same code and the same messages: on 35 fragments
+written for this and 17,784 made from them by `gen_mutate.py` (group
+`overload`; 2,411 compile, none goes wrong when run, and the debug build's
+checks hold on all of them), on 10,759 older fragments, and on 9,744
+programs (4,464 of the group `structure` and 5,280 about words of one name
+in programs, `main` among them). On 15,594 older generated programs the compiler does what it did
+before overloading for all but 107: 91 are rejected with another message, 10
+that were rejected are accepted, one compiles to other code (a definition
+with the name of a constructor), and five that were accepted are rejected,
+each because an earlier word of the name of a later one also fits, or might.
+
+The compiler in Parles, with 38 of its own definitions given 11 names (`ftv`
+for types, lists of types and stacks, and so on), compiles to the same code
+as it does under their 38 names, with the type of an argument declared in
+two places and nothing else. This crate takes up to twice as long over that
+version as over the other (0.16 s against 0.08 s). The compiler in Parles
+takes seven to nine times as long over it (58 s against 9 s on a quiet
+machine), most of it over uses that wait for a long time, which it looks at
+again after every piece of code; it does not have the `watch` list. Over a
+program without overloaded words both take what they took.
+
+The time grows with the number of uses and no faster: 64,000 uses of an
+overloaded word take five times as long as 64,000 uses of a word with one
+definition where each leaves a value on the stack (1.2 s against 0.2 s),
+six times where none does, and twelve times where they all wait for the
+type of one argument.
+
 ## High stacks
 
 Code that leaves n values on the stack (a literal of n values, `1 1 1 ...`,
@@ -796,9 +863,10 @@ from the next on a busy machine (10 to 14 s for both), and 96 MB where it
 was 88. Checked against `parlesc` on 21,770 programs (mutations of 36
 programs about the statements outside the brackets, declared words and
 `main`; and programs made from the generators' fragments) and 2,700
-fragments: the same text or the same message for every one. `parlesc` was
-run with `PARLES_NO_OVERLOAD` for this, as `tools/fuzz/selfdiff.py` runs it:
-words of one name that do not hide each other are not in this compiler.
+fragments: the same text or the same message for every one. (That was
+before this compiler had words of one name that do not hide each other, with
+those turned off in `parlesc`; for the two compilers on such words see
+"Overloaded words".)
 
 ## Stacks in types
 
@@ -902,6 +970,11 @@ an escape or a directive, and `#;` is now a comment (it used to be the word
   an argument.)
 * A string that follows a word without a space, `foo"bar"`, is the word and
   then the string. In Python the word becomes the beginning of the string.
+* A definition does not hide a word of the same name that takes something
+  else: both are that name, and a use means the one that fits (see
+  "Overloaded words"). In Python, and here before, the later definition was
+  the only one from there on. A program that relied on that still means the
+  same where the earlier word does not fit the later one's uses.
 * The VM frees environments by reference counting. The environment of a scope
   that defines a recursive word refers to itself through that word's closure
   and is kept until the VM exits.

@@ -150,7 +150,7 @@ Words that are defined one straight after another, with no other code between th
 
 Any other code between two definitions ends the group: in `\f [g]; f; \g [1]` the word `g` is not in scope inside `f`, because `f` could otherwise run before `g` exists. (A word whose type is declared is another matter: see "Declaring the type of a word" below.)
 
-All of this applies only to names bound directly to quotes. One consequence is that such a name cannot be redefined in terms of its previous definition: in `\inc [+ 1]; \inc [inc inc]`, the second `inc` calls itself, not the first. Another is that within a group a word takes precedence over an outer variable of the same name, even in a quote written before the word.
+All of this applies only to names bound directly to quotes. One consequence is that such a name cannot be redefined in terms of its previous definition: in `\inc [+ 1]; \inc [inc inc]`, the `inc`s in the second quote are the second word, not the first. (They are not the first because nothing is known to be on the stack there for it to take; see "Overloaded Words" for what a name with two definitions means.) Another is that within a group a word takes precedence over an outer variable of the same name, even in a quote written before the word.
 
 Programs
 =====
@@ -372,7 +372,7 @@ A named field that every value of a type has, which is to say one that each of t
     p.x                 _the same_
     + p.x p.y
 
-Being a word like any other, a field is hidden by a variable of the same name: inside `[x -> ...]`, `x` is the argument.
+Being a word like any other, a field is hidden by a variable of the same name: inside `[x -> ...]`, `x` is the argument. A definition of the same name does not hide it; `x` is then that word or the field, whichever fits (see "Overloaded Words").
 
 A field of only some constructors of its type, like `r` above, is not a word. To get at it, match on the value.
 
@@ -525,7 +525,7 @@ The items of a tuple have types of their own, so a position in one cannot be wor
 
 So a word that only passes its argument to `size` or to `#0` works for the one type it is used with, unless a type is declared for the argument: after `\count [v : (vec 'a) -> size v]`, `count` takes a vector of anything.
 
-These are built-in words, not syntax: a variable, a constructor or a field of the same name is found first, so `\size 5` and a field called `size` are as they would be without them. Only a `#` followed by a number written as numbers are (`#0`, `#12`, not `#01`) is such a word.
+These are built-in words, not syntax: a variable, a constructor or a field of the same name is found first, so `\size 5` and a field called `size` are as they would be without them. A definition called `size` is one more word of that name (see "Overloaded Words"): after `\size [s : str -> length s]`, `size` still works on tuples, vectors and maps. Only a `#` followed by a number written as numbers are (`#0`, `#12`, not `#01`) is such a word.
 
 Going through them
 -----
@@ -554,6 +554,76 @@ The three things that `next` leaves can be bound by a block after `|`, or one at
 A cursor cannot be changed, any more than what it goes through: `next` leaves another cursor, and the one it was given is where it was, so a place can be kept and gone on from more than once. A cursor goes through the vector or the map that it was made from. A map made from that one with `put` is another map, with cursors of its own. Two cursors are equal if they are as far through equal vectors or equal maps. The stack that a program leaves shows a cursor as the number of places behind it and what it goes through: `<cursor 1 #['a' 'b']>`.
 
 Like `size`, `iter` works on values of more than one type, and each use of it is for the one type that its value turns out to have: `[v -> iter v]` alone is an error, and `[v : (vec 'a) -> iter v]` takes a vector of anything. `done` and `next` take a cursor and nothing else, so they have types like any other word. All three are built-in words, not syntax: a variable, a constructor or a field of the same name is found first.
+
+Overloaded Words
+=====
+
+A name can be given to more than one word. Defining a name that is already a word, whether one of your own, a built-in word, a constructor or a field, does not hide that word. The name then stands for all of them, and each use of it means the one that fits what it is used on:
+
+    \show [n : num -> "%d" n];
+    \show [s : str -> s];
+    print show 5;
+    print show "five"
+
+    \+ [a : str b : str -> "%s%s" a b];
+    + "ab" "cd"                 _is_ abcd
+    + 1 2                       _is still_ 3
+
+A word fits a use if what it takes is what is on the stack there. Where several fit, the most specific is meant: the one whose arguments are a special case of the arguments of each of the others.
+
+    \show [x -> "?"];           _takes anything_
+    \show [n : num -> "%d" n];
+    show 5                      _the second_
+    show #t                     _the first_
+
+If no word of the name fits, that is an error, and so is a use that several fit of which none is the most specific:
+
+    \f [a : num b -> 1];
+    \f [a b : num -> 2];
+    f 1 "x"                     _the first_
+    f "x" 1                     _the second_
+    f 1 1                       _error: which_ f?
+
+Defining `\f [a : num b : num -> 3]` as well settles it: that one is a special case of both.
+
+A type written for the use chooses by what that type takes, and nothing else; its variables stand for themselves, so the general word can be asked for where a more specific one would fit:
+
+    show : (A any -> A str) 5   _the first_ show
+
+Words are told apart by what they take. A definition that takes exactly what an earlier word of its name takes replaces that word, whatever the two leave, as a definition always did. But what a word leaves is not ignored: a word whose result cannot be what the use leaves is not a candidate. That only matters where the arguments do not decide, as in `#match {circle [r -> r] | #else [s -> 0]} scale s`, where `s` is an argument of unknown type and only the match says which `scale` it is. A use that its arguments have settled is settled, and if that word's result then does not suit, it is an error.
+
+An argument or a value binding is not a word, and hides every word of its name as before: inside `[show -> ...]`, `show` is the argument.
+
+Which word a use means has to follow from the rest of the program, as with a field that several types have. A use on a value whose type is not known yet waits until it is, and a function with such a use in it works for the one type that it turns out to be used with:
+
+    \disp [x -> print show x];
+    disp 5                      _so_ disp _is for numbers_
+    disp "five"                 _error_
+
+This is also why a `show` for lists that uses `show` for the items is for lists of one type of item; declare one for each if several are wanted. A use that nothing ever settles takes, at the end of the program, the most specific word that could fit, and is an error if there is none ("Cannot tell which show is meant in disp ...; declare the type of the value").
+
+Words of one name may take different numbers of arguments. The one that takes more is the more specific wherever its arguments are there:
+
+    \area [r -> * 3 * r r];
+    \area [w h -> * w h];
+    area 3 4                    _is_ 12
+    + (area 3) 4                _is_ 31
+    + area 3 4                  _the area of 3 by 4, with nothing to add it to_
+
+Only what is known to be on the stack counts, and code in parentheses, in a literal or in a quote cannot count on anything outside it: `(area 3)` is the first word whatever is written after it, and so is the `area` in `\f [area 3]`. The `|` operator has to know how many values the code after it takes, so such a word there needs its type: `4 | area : (A num num -> A num) 3`.
+
+Words of one name can use each other and themselves, and need no declared types for it:
+
+    #type tree {leaf num | node (list tree)};
+    \sum [#match {leaf [n -> n] | node [kids -> sum kids]}];
+    \sum [#match {nil [0] | cons [h t -> + sum h sum t]}];
+    sum node cons leaf 1 cons leaf 2 nil
+
+What each one takes is found from its own definition: its argument list, what it matches on, the other words it uses. If two definitions say nothing that tells them apart, declare the type of an argument: `\fits [t : shape s -> ...]`.
+
+A word declared with a `forall` argument (see "Function Arguments") can be one of several of its name, but a use of it must then have its type written, since a quote handed to a use that is still waiting has one type like any other value.
+
+The program's `main` is found in the same way among the words called `main` (see "Programs"), and a word whose type is declared with `#type` is one of the words of its name like any other; it is the only one of them that is defined outside all brackets.
 
 Comments
 =====
@@ -607,6 +677,6 @@ The compiler is also written in Parles itself: `selfhost/parlesc.par` is a progr
 
 (`again.code` is `parlesc.code`.) See "The compiler in Parles" in `rust/README.md`.
 
-The original implementation needs Python 3 and nothing else. It compiles fragments only: it has no `main`, and does not have the sections "Programs", "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements. The files in `tests/` are its fragments.
+The original implementation needs Python 3 and nothing else. It compiles fragments only: it has no `main`, and does not have the sections "Programs", "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps", "Overloaded Words" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements. The files in `tests/` are its fragments.
 
     python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py

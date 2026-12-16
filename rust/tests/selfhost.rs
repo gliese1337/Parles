@@ -124,6 +124,17 @@ fn compiles_programs_as_parlesc_does() {
         r"\x 1 | + 2 | dup",
         r"\x if #t [1] [fail]",
         r"\loop [loop]; \x loop; x",
+        // several words of one name (see tests/overloading.rs), in programs
+        r#"\show [n : num -> "%d" n]; \show [s : str -> s]; \main [argv argc -> print show argc; print show argv.at 0; 0]"#,
+        r"\main [n : num -> + n 1]; \main [argv argc -> main argc]",
+        r"\main [argv argc -> 1]; \main [argv : (vec str) argc : num -> 2]",
+        r"\main [a b -> 1]; \main [argv : (vec str) argc : num -> 2]",
+        r#"\area [r -> * r r]; \area [w h -> * w h]; \a area 3 4; \b area 3; \main [argv argc -> print "%d %d" a b; 0]"#,
+        r"\area [r -> * r r]; \area [w h -> * w h]; area 3; \main [argv argc -> 0]",
+        r#"\show [n : num -> "%d" n]; \show [s : str -> s]; \disp [x -> print show x]; \main [argv argc -> disp argc; disp "a"; 0]"#,
+        r#"\show [n : num -> "%d" n]; \show [s : str -> s]; \main [argv argc -> print show #t; 0]"#,
+        r"\f [a : num b -> 1]; \f [a b : num -> 2]; \main [argv argc -> f 1 1]",
+        r#"#type show : (A num -> A str); \show ["%d"]; \show [s : str -> s]; \main [argv argc -> 0]"#,
     ];
     for src in programs {
         assert_eq!(selfhosted(&compiler, src, false), native(src, false), "{}", src);
@@ -151,6 +162,11 @@ fn compiles_programs_as_parlesc_does() {
         r#"#type p {next : num done : str}; next p 4 "s"; done p 4 "s"; iter #[1]"#,
         r#"\f [x -> + x 1 * x 2]; \a \b f 5; \x \y \z 1 "two" 3; print a print b \a \b "p" "q"; \s + 10 \t 1 2"#,
         r"\a 2 | /% 7 | \b; 2 | \c \d /% 7; \e 5 | + g \g 1; \h {\i 1 2; i}; #[\j \k 1 2; j k]; #type t {k}; a",
+        r#"\show [n : num -> "%d" n]; \show [s : str -> s]; \both [a b -> "%s %s" show a show b]; both 1 "x"; \disp [show]; disp 2"#,
+        r#"\show [x -> "?"]; \show [n : num -> "%d" n]; show 5; show #t; show : (A any -> A str) 5; \+ [a : str b : str -> "%s%s" a b]; + 1 2"#,
+        r"\area [r -> * r r]; \area [w h -> * w h]; area 3 4; + (area 3) 4; \f [x -> + x area 3]; f 1; #[(area 1) (area 2)]",
+        r"#type (list 'a) {nil | cons 'a (list 'a)}; #type tree {leaf num | node (list tree)}; \sum [#match {nil [0] | cons [h t -> + sum h sum t]}]; \sum [#match {leaf [n -> n] | node [kids -> sum kids]}]; sum node cons leaf 1 nil",
+        r#"#type a {a num}; #type b {b num}; \norm [x -> #match {a [n -> a + n 1]} x]; \norm [x -> #match {b [n -> b + n 2]} x]; \use [x -> #match {a [n -> n]} norm x]; use a 1; \size [s : str -> length s]; size #(1 2); size "s""#,
         // rejected: by the parser, by the declarations, by the type checker
         "[1",
         r#""%q""#,
@@ -189,6 +205,12 @@ fn compiles_programs_as_parlesc_does() {
         r#"\f : (A -> A num str) [1 "s"]; f"#,
         r"2 | \a \b /% 7; + b",
         r"[\a \b 1 2; x -> x]",
+        r#"\show [n : num -> "%d" n]; \show [s : str -> s]; show #t"#,
+        r"\f [a : num b -> 1]; \f [a b : num -> 2]; f 1 1",
+        r#"\show [n : num -> "%d" n]; \show [s : str -> s]; \disp [x -> show x]; 1"#,
+        r#"\show [n : num -> "%d" n]; \show [s : str -> s]; show : (A bool -> A str) #t"#,
+        r#"\room [n : num -> n]; \room [s : str -> length s]; \fits [t -> < 0 room t]; \fits [s -> > 0 room s]; fits 1"#,
+        r"\it [m : (map 'k 'v) -> iter m call [\it [m : (map 'k 'v) iter m]; it #{1 2}]]; 1",
     ];
     for src in also {
         assert_eq!(selfhosted(&compiler, src, true), native(src, true), "{}", src);

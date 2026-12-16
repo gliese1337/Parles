@@ -34,6 +34,13 @@
 #; "what the character is straight after a # that is a word by itself: #;
     begins a comment, and #( #[ and #{ a tuple, a vector and a map"
 \hashed #{59 t-comment  40 t-ot  91 t-ov  123 t-om};
+#; "the built-in words (builtins.rs): a definition of the same name is
+    another word of that name, not the only one"
+\builtin-names #{
+    "+" #t  "-" #t  "*" #t  "/" #t  "%%" #t  "/%%" #t  "<" #t  ">" #t  "=" #t  "not" #t  "and" #t  "or" #t
+    "#t" #t  "#f" #t  "if" #t  "swap" #t  "dup" #t  "call" #t  "drop" #t  "print" #t  "read" #t
+    "length" #t  "char-at" #t  "fail" #t  "slice" #t  "at" #t  "get" #t  "has" #t  "put" #t
+    "done" #t  "next" #t  "size" #t  "iter" #t};
 #; "the character that a letter after a backslash stands for in a string"
 \escapes #{110 10  116 9  114 13  48 0  92 92  34 34};
 
@@ -933,20 +940,33 @@
     Every bound variable gets a name of its own, name:N.  bound is the
     names in scope, counts how many variables each name has been given to,
     and pre the names chosen in advance for the words of a group of
-    definitions that the code begins with."
+    definitions that the code begins with.
 
+    Several words may have one name.  For each name, bound has the new
+    names of the definitions in scope, the innermost first, as far out as
+    the first variable that is not one, which hides whatever is outside it
+    and is there with a ! before its new name.  A reference stands for all
+    of them, and for the constructor, the fields and the built-in word of
+    that name if no variable hides those.  Where that is more than one
+    word, the reference is given a name of its own, name::N, and counts
+    has the candidates under it (vs-over) for the type checker, which
+    finds the one that is meant."
+
+#type vst {vs-counts : (map str num)  vs-over : (map str (list str))  vs-uses : num};
 \genvar [name counts ->
-    \k get-or name 0 counts;
-    ("%s:%d" name k) counts.put name (+ k 1)];
+    \k get-or name 0 counts.vs-counts;
+    ("%s:%d" name k) vst (counts.vs-counts.put name (+ k 1)) counts.vs-over counts.vs-uses];
 \gen-all [counts -> #match {
     nil [nil counts]
   | cons [s t ->
         genvar s counts; \n; \c2;
         gen-all c2 t; \more; \c3;
         (cons n more) c3]}];
+\without [x -> #match {nil [nil] | cons [h t -> if = h x [without x t] [cons h without x t]]}];
+#; "any other variable hides the words of its name"
 \bind-all [bound names -> #match {
     nil [bound]
-  | cons [s t -> bind-all (bound.put s (nth 0 names)) (tail names) t]}];
+  | cons [s t -> bind-all (bound.put s cons ("!%s" nth 0 names) nil) (tail names) t]}];
 \bnd-name [#match {bnd [name type -> name]}];
 \bnd-type [#match {bnd [name type -> type]}];
 \bnd-names [#match {nil [nil] | cons [b t -> cons (bnd-name b) bnd-names t]}];
@@ -1056,9 +1076,11 @@
 \declared-name ["%s:d"];
 \new-declared ["%s:d:0"];
 \src-of [s -> \n s.length; if > n 2 [if = 58 s.char-at (- n 2) [s.slice 0 - n 2] [s]] [s]];
+#; "a definition is one more word of its name"
+\push-word [s new bound -> bound.put s cons new without new get-or s nil bound];
 \bind-word [bound s n ->
     \plain src-of s;
-    if = plain.length s.length [bound.put s n] [(bound.put s n).put plain n]];
+    if = plain.length s.length [push-word s n bound] [push-word plain n push-word s n bound]];
 \bind-group [bound names -> #match {
     nil [bound]
   | cons [s t -> bind-group (bind-word bound s nth 0 names) (tail names) t]}];
@@ -1117,7 +1139,7 @@
   | cons [w t -> cons (wdecl (new-declared wd-name w) wd-type w) wd-forward t]}];
 \wd-bound [bound -> #match {
     nil [bound]
-  | cons [w t -> wd-bound (bound.put (wd-name w) new-declared wd-name w) t]}];
+  | cons [w t -> wd-bound (bound.put (wd-name w) cons (new-declared wd-name w) nil) t]}];
 #; "the program with the definitions of the declared words marked, the
     new names of those words, each with its declared type, and the names
     that the program starts with"
@@ -1128,11 +1150,35 @@
         wd-check found words;
         node2 (wd-forward words) wd-bound #{} words]];
 
-\rename [w bound ->
-    if bound.has w [bound.get w]
-    [if = w ":main" [#match {some [n -> "%s %s" w n] | none [w]} find "main" bound] [w]]];
+#; "the definitions among the names in scope under one name, as far as
+    the first variable that is not one; and whether there is such a one"
+\word-cands [#match {
+    nil [nil #f]
+  | cons [h t -> if starts-with 33 h [nil #t] [word-cands t; \more; \hidden; (cons h more) hidden]]}];
+\is-global [w d -> or (builtin-names.has w) or (d.d-ctors.has w) d.d-access.has w];
+#; "The parser's call of main: of the words called main that are in scope
+    where the program ends, the innermost first, among which the type
+    checker chooses; or of the one thing that the name means there, if that
+    is not a word."
+\main-word [d bound ->
+    \names get-or "main" nil bound;
+    word-cands names; \cands; \hidden;
+    \all if and (not empty cands) and (not hidden) is-global "main" d [append cands cons "main" nil] [cands];
+    if not empty all [":main %s" join " " all]
+    [#match {nil [":main"] | cons [h t -> ":main %s" h.slice 1 h.length]} names]];
+\vary-word [w type d bound counts ->
+    if = w ":main" [(n-word (main-word d bound) type) counts] [#match {
+    nil [(n-word w type) counts]
+  | cons [h t ->
+        if starts-with 33 h [(n-word (h.slice 1 h.length) type) counts] [
+            word-cands cons h t; \cands; \hidden;
+            \all if and (not hidden) is-global w d [append cands cons w nil] [cands];
+            if > (len all) 1 [
+                \name "%s::%d" w counts.vs-uses;
+                (n-word name type) vst counts.vs-counts (counts.vs-over.put name all) (+ counts.vs-uses 1)
+            ] [(n-word h type) counts]]]} get-or w nil bound]];
 \vary [node d bound pre counts -> #match {
-    n-word [w type -> (n-word (rename w bound) type) counts]
+    n-word [w type -> vary-word w type d bound counts]
   | n-seq [kind l r ->
         if = kind 0 [
             vary-items (flat node) d bound pre nil counts; \out; \c2;
@@ -1266,7 +1312,45 @@
     from the value: the field of this name, which several declared types
     have; the number of its items (size); the item of a tuple at this
     position (#0, #1 and so on); a cursor at its start (iter)"
-#type taken {tk-field str | tk-size | tk-item num | tk-iter};
+#type taken {tk-field str | tk-size | tk-item num | tk-iter | tk-over over | tk-done};
+#; "One of the words that an overloaded reference could mean: a
+    definition, a constructor, a field that one type has or a built-in
+    word; the field, of the name referred to, of a declared type; size or
+    iter of a tuple (0), a vector (1) or a map (2).  With it goes the name
+    the reference is given if it is that one."
+#type cand {cd-bound binding | cd-field dtype | cd-size num | cd-iter num};
+#type centry {centry cand str};
+#; "A use of a name that several words have, which is not settled yet:
+    its number, the name the reference was given, the word whose definition
+    it is in, the words it could mean (the innermost first), what it takes
+    and leaves, whether what lies under the items it is known to take is
+    never going to be known, and whether all the candidates take the same
+    number of items and leave the same number on the same row (o-eff then
+    has that shape).  A use that has been settled stays on the list, as
+    tk-done, until the list is gone through from before it."
+#type over {
+    o-id : num  o-name : str  o-within : (opt str)  o-cands : (list centry)
+    o-eff : eff  o-closed : bool  o-shaped : bool};
+#; "what is known about which word an overloaded reference means: it is
+    this candidate; it waits, and these could still fit; none fits; these
+    fit and none of them will do"
+#type verdict {v-pick num | v-wait (list num) | v-nofit | v-ambig (list num)};
+#; "the values that laying one stack on another tries, of variables and of
+    row variables; the candidate's own variables are those above lo-from;
+    and whether a variable of the context was given a value"
+#type loc {lo-vals : (map num typ)  lo-rows : (map num cstk)  lo-from : num  lo-bound : bool};
+#; "What inference knows of overloaded words: the candidates of each
+    reference, by the name it was given; the references that have each word
+    as a candidate; the word that each reference turned out to mean; the
+    words whose type is not even guessed yet (first pass), and those of
+    them that a reference could have meant in this pass; how many uses on
+    the list are not settled; for each set of words being inferred, how
+    long the list was before; how many uses there have been; and the words
+    whose definitions the code being inferred is in, the innermost first."
+#type ovs {
+    ov-table : (map str (list str))  ov-by : (map str (list str))  ov-res : (map str str)
+    ov-unknown : (map str bool)  ov-blind : (map str bool)  ov-waiting : num
+    ov-floor : (list num)  ov-uses : num  ov-defining : (list str)};
 #; "a use of such a word: what is taken, the type it is taken from and the
     type of what is taken"
 #type pend {pend taken typ typ};
@@ -1282,7 +1366,7 @@
 #type tc {
     tc-count : num  tc-vsub : (map num typ)  tc-rsub : (map num cstk)
     tc-used : (map num bool)  tc-pending : (list pend)  tc-solved : (map str (opt binding))
-    tc-guess : guess  tc-age : age  tc-top : top};
+    tc-guess : guess  tc-age : age  tc-top : top  tc-ov : ovs};
 #; "The program's own line (see own-word): the stack that a program starts
     with (below zero before its first word has been met), the stack that
     each statement outside all brackets left with the names that the
@@ -1320,15 +1404,15 @@
 
 \tc-fresh [st ->
     \n + st.tc-count 1;
-    n tc n st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
-\bind-var [v t st -> tc st.tc-count (st.tc-vsub.put v t) st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
-\bind-row [r s st -> tc st.tc-count st.tc-vsub (st.tc-rsub.put r s) st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
-\set-pending [p st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used p st.tc-solved st.tc-guess st.tc-age st.tc-top];
-\set-solved [s st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending s st.tc-guess st.tc-age st.tc-top];
-\set-used [id st -> tc st.tc-count st.tc-vsub st.tc-rsub (st.tc-used.put id #t) st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top];
-\set-guess [g st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved g st.tc-age st.tc-top];
-\set-top [t st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age t];
-\set-age [a st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess a st.tc-top];
+    n tc n st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top st.tc-ov];
+\bind-var [v t st -> tc st.tc-count (st.tc-vsub.put v t) st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top st.tc-ov];
+\bind-row [r s st -> tc st.tc-count st.tc-vsub (st.tc-rsub.put r s) st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top st.tc-ov];
+\set-pending [p st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used p st.tc-solved st.tc-guess st.tc-age st.tc-top st.tc-ov];
+\set-solved [s st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending s st.tc-guess st.tc-age st.tc-top st.tc-ov];
+\set-used [id st -> tc st.tc-count st.tc-vsub st.tc-rsub (st.tc-used.put id #t) st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top st.tc-ov];
+\set-guess [g st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved g st.tc-age st.tc-top st.tc-ov];
+\set-top [t st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age t st.tc-ov];
+\set-age [a st -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess a st.tc-top st.tc-ov];
 #; "the variable x is given a value whose free variables are free"
 \given [x free st ->
     if < x st.tc-age.a-oldest [if any-above x iter free [set-age (age x st.tc-age.a-since) st] [st]] [st]];
@@ -1750,7 +1834,8 @@
 \relate [a b sub st -> must solve (cons (j-rel a b sub) nil) first-step st];
 #; "the effect of running f and then g"
 \then [f g st -> #match {eff [fi fo -> #match {eff [gi go ->
-    (eff fi go) must solve (cons (j-stacks fo gi #t) nil) first-step st]} g]} f];
+    #; "(something an overloaded use waits for may be known now)"
+    (eff fi go) settle-after must solve (cons (j-stacks fo gi #t) nil) first-step st]} g]} f];
 #; "Begins a piece of code whose effect is to be joined to that of the
     code before it: what join-on needs (how many variables there are, and
     a-oldest, which is put back)."
@@ -1759,7 +1844,8 @@
     were count variables and a-oldest was oldest"
 \join-on [f g count oldest st -> #match {eff [fi fo -> #match {eff [gi go ->
     \st2 must solve (cons (j-top fo gi) nil) first-step set-age (age st.tc-age.a-oldest count) st;
-    (eff fi go) set-age (age (min oldest st2.tc-age.a-oldest) never) st2]} g]} f];
+    \st3 if > st2.tc-ov.ov-waiting 0 [settle-overloads set-age (age st2.tc-age.a-oldest never) st2] [st2];
+    (eff fi go) set-age (age (min oldest st3.tc-age.a-oldest) never) st3]} g]} f];
 
 #; "---------------------------------------------------------------- declared types, for inference
 
@@ -1982,6 +2068,551 @@
     tc-fresh st1; \row; \st2;
     decl-words 0 row d (dinfo types d.d-types #{} #{} #{}) table st2 d.d-decls];
 
+#; "---------------------------------------------------------------- overloaded words
+    (typechecker.rs, Overloaded words)
+
+    A reference that several words could be meant by takes and leaves
+    stacks that are not known yet, and is on the list of uses to settle
+    until it is known which word it means.  A candidate fits if what it
+    takes, with types put for its own variables, is the top of the stack
+    the use is on; it could fit if that may become so when more is known,
+    and cannot if what it takes or leaves can never be what the use takes
+    or leaves.  One candidate is more specific than another if what it
+    takes is an instance of what the other takes.
+
+    The uses are gone through after each piece of code is joined to the
+    code before it, wherever types are generalised, and at the end.  (The
+    compiler in Rust only looks at a use again when a variable that the
+    answer depends on has been given a value; the answers are the same.)"
+
+#; "a new variable for each of n, as types"
+\fresh-vars [n st -> fresh-list n st; \vs; \st2; (vars-of vs) st2];
+#; "the effect of a word that takes a from and leaves a to, on the row
+    given or else a new one"
+\cand-one [from to row st ->
+    (#match {some [r -> r st] | none [tc-fresh st]} row); \r; \st2;
+    (eff (cstk r cons from nil) (cstk r cons to nil)) st2];
+#; "the item on top of a stack, if one is known to be there"
+\top-item [s st -> #match {cstk [row items -> #match {
+    cons [h t -> some vprune h st]
+  | nil [if st.tc-rsub.has row [top-item (st.tc-rsub.get row) st] [none]]} items]} s];
+\tuple-items [#match {
+    some [t -> #match {c-app [name args -> if = name "tuple" [len args] [0]] | #else [x -> 0]} t]
+  | none [0]}];
+#; "What a candidate takes and leaves, with new variables for the ones it
+    is polymorphic in; row, if given, for its row.  top is what the use
+    has on top of the stack, if that is known: size of a tuple is of a
+    tuple of as many items as that one has."
+\cand-effect [c field row top st -> #match {
+    cd-bound [b -> #match {binding [type word qs varies id ->
+        instantiate qs st; \m; \st2;
+        #match {
+            c-func [a b2 ->
+                \m2 #match {cmap [mv mr -> #match {
+                    none [m]
+                  | some [r -> if mr.has (stack-row a) [cmap mv mr.put (stack-row a) r] [m]]} row]} m;
+                (eff (copy-stack a m2 st2) copy-stack b2 m2 st2) st2]
+          | #else [x -> internal "a word has a function type"]} type]} b]
+  | cd-field [dt ->
+        fresh-vars (len dt-params dt) st; \args; \st2;
+        cand-one (c-app (dt-name dt) args)
+            (copy ((dt-fields dt).get field) (zip-map #{} (dt-params dt) args) st2) row st2]
+  | cd-size [coll ->
+        tc-fresh st; \k; \st1;
+        tc-fresh st1; \v; \st2;
+        (if = coll 2 [(c-app "map" cons (c-var k) cons (c-var v) nil) st2]
+        [if = coll 1 [(c-app "vec" cons (c-var v) nil) st2]
+        [fresh-vars (tuple-items top) st2; \items; \st3; (c-app "tuple" items) st3]]); \from; \st4;
+        cand-one from (c-atom "num") row st4]
+  | cd-iter [coll ->
+        tc-fresh st; \k; \st1;
+        tc-fresh st1; \v; \st2;
+        if = coll 2
+            [cand-one (c-app "map" cons (c-var k) cons (c-var v) nil)
+                (c-app "cursor" cons (c-var k) cons (c-var v) nil) row st2]
+            [cand-one (c-app "vec" cons (c-var v) nil)
+                (c-app "cursor" cons (c-atom "num") cons (c-var v) nil) row st2]]} c];
+
+#; "Laying one stack on another: can two stacks be made the same, and does
+    that take giving values to variables of the first, the context, or only
+    to the second's own, which are the ones numbered above lo-from?  Nothing
+    is changed: the values tried are kept in a loc."
+
+\l-own [v l -> if < v 0 [#f] [> v l.lo-from]];
+\l-set [v t flag l -> loc (l.lo-vals.put v t) l.lo-rows l.lo-from (or l.lo-bound flag)];
+\l-prune [t l st -> #match {
+    c-var [v -> if l.lo-vals.has v [l-prune (l.lo-vals.get v) l st] [c-var v]]
+  | #else [x -> x]} vprune t st];
+#; "a stack with no items known, as what its row stands for here"
+\l-local [s l -> #match {cstk [row items ->
+    if and (empty items) l.lo-rows.has row [l-local (l.lo-rows.get row) l] [s]]} s];
+#; "and as what it stands for at all: it has an item, or ends in a row
+    variable without a value"
+\l-norm [s l st -> #match {cstk [row items ->
+    if empty items [
+        if l.lo-rows.has row [l-norm (l.lo-rows.get row) l st]
+        [if st.tc-rsub.has row [l-norm (st.tc-rsub.get row) l st] [s]]
+    ] [s]]} s];
+#; "is the row variable under the stack?  (A variable of the candidate
+    can only be under something that was made here.)"
+\l-under [row s own l st -> #match {cstk [r items ->
+    if = r row [#t]
+    [if l.lo-rows.has r [l-under row (l.lo-rows.get r) own l st]
+    [if and (not own) st.tc-rsub.has r [l-under row (st.tc-rsub.get r) own l st] [#f]]]]} s];
+#; "the row variable stands for a stack, if it may: not if it is rigid, or
+    fixed, or under that stack"
+\l-bind-row [row to fixed l st ->
+    \own l-own row l;
+    if and (not own) or (< row 0) fixed [#f l]
+    [if l-under row to own l st [#f l]
+        [#t loc l.lo-vals (l.lo-rows.put row to) l.lo-from (or l.lo-bound not own)]]];
+#; "Makes two stacks the same, if they can be: the pairs of items that
+    are to be the same are added to work.  fixed: the row that the first
+    ends in may not be given a value."
+\l-stacks [p q fixed work l st ->
+    \p1 l-local p l;
+    \q1 l-local q l;
+    if and (empty stack-items p1) and (empty stack-items q1) = (stack-row p1) stack-row q1 [#t work l] [
+        \p2 l-norm p1 l st;
+        \q2 l-norm q1 l st;
+        #match {
+            cons [a pt -> #match {
+                cons [b qt ->
+                    l-stacks (cstk (stack-row p2) pt) (cstk (stack-row q2) qt) fixed (cons #(a b) work) l st]
+              | nil [l-bind-row (stack-row q2) p1 #f l st; \ok; \l2; ok work l2]
+            } stack-items q2]
+          | nil [#match {
+                cons [b qt -> l-bind-row (stack-row p2) q1 fixed l st; \ok; \l2; ok work l2]
+              | nil [
+                    \rp stack-row p2;
+                    \rq stack-row q2;
+                    if = rp rq [#t work l] [
+                        (if l-own rp l [l-bind-row rp q1 #f l st]
+                        [if l-own rq l [l-bind-row rq p1 #f l st]
+                        [l-bind-row rq p1 #f l st; \ok; \l2;
+                         if ok [#t l2] [l-bind-row rp q1 fixed l st]]]); \ok; \l2;
+                        ok work l2]]
+            } stack-items q2]
+        } stack-items p2]];
+\l-occurs [v t l st -> #match {
+    c-var [x -> = x v]
+  | c-app [name args -> l-occurs-list v args l st]
+  | c-func [a b -> if l-occurs-stack v a l st [#t] [l-occurs-stack v b l st]]
+  | #else [x -> #f]} l-prune t l st];
+\l-occurs-list [v items l st -> #match {
+    nil [#f]
+  | cons [h t -> if l-occurs v h l st [#t] [l-occurs-list v t l st]]} items];
+\l-occurs-stack [v s l st -> #match {cstk [row items ->
+    if empty items [#f]
+       [if l-occurs-list v items l st [#t] [l-occurs-stack v (cstk row nil) l st]]]} l-norm s l st];
+\pair-up [xs ys work -> #match {
+    nil [work]
+  | cons [x t -> #match {
+        nil [work]
+      | cons [y t2 -> pair-up t t2 cons #(x y) work]} ys]} xs];
+#; "Makes the types of each pair the same, if they can be.  The first of
+    a pair is from the context and the second from the candidate."
+\l-run [work l st -> #match {
+    nil [#t l st]
+  | cons [pair rest -> l-pair (l-prune (#0 pair) l st) (l-prune (#1 pair) l st) rest l st]} work];
+\l-var [v t own rest l st ->
+    if l-occurs v t l st [#f l st] [l-run rest (l-set v t (not own) l) st]];
+\l-pair [a b rest l st -> #match {
+    c-var [x -> #match {
+        c-var [y ->
+            if = x y [l-run rest l st]
+            [if l-own x l [l-run rest (l-set x b #f l) st]
+            [if l-own y l [l-run rest (l-set y a #f l) st]
+            [l-run rest (l-set x b #t l) st]]]]
+      | #else [t -> l-var x b (l-own x l) rest l st]} b]
+  | #else [t -> #match {
+        c-var [y -> l-var y a (l-own y l) rest l st]
+      | #else [u -> l-same a b rest l st]} b]} a];
+\l-funcs [ai ao bi bo rest l st ->
+    l-stacks ai bi #f rest l st; \ok; \work; \l2;
+    if not ok [#f l2 st] [
+        l-stacks ao bo #f work l2 st; \ok2; \work2; \l3;
+        if not ok2 [#f l3 st] [l-run work2 l3 st]]];
+#; "(a polymorphic function is whichever of its types is wanted; where a
+    polymorphic one is wanted, it must be at least that)"
+\l-same [a b rest l st -> #match {
+    c-atom [m -> #match {c-atom [n -> if = m n [l-run rest l st] [#f l st]] | #else [x -> #f l st]} b]
+  | c-rigid [m -> #match {c-rigid [n -> if = m n [l-run rest l st] [#f l st]] | #else [x -> #f l st]} b]
+  | c-app [name args -> #match {
+        c-app [name2 args2 ->
+            if and (= name name2) = (len args) len args2 [l-run (pair-up args args2 rest) l st] [#f l st]]
+      | #else [x -> #f l st]} b]
+  | c-func [ai ao -> #match {
+        c-func [bi bo -> l-funcs ai ao bi bo rest l st]
+      | c-all [vars bi bo ->
+            instantiate vars st; \m; \st2;
+            l-funcs ai ao (copy-stack bi m st2) (copy-stack bo m st2) rest l st2]
+      | #else [x -> #f l st]} b]
+  | c-all [vars ai ao -> #match {
+        c-all [vars2 bi bo ->
+            instantiate vars st; \m; \st2;
+            rigid-map vars2 #{} #{} nil st2; \m2; \rigids; \st3;
+            l-funcs (copy-stack ai m st3) (copy-stack ao m st3)
+                (copy-stack bi m2 st3) (copy-stack bo m2 st3) rest l st3]
+      | c-func [bi bo ->
+            instantiate vars st; \m; \st2;
+            l-funcs (copy-stack ai m st2) (copy-stack ao m st2) bi bo rest l st2]
+      | #else [x -> #f l st]} b]
+  | c-var [v -> internal "a variable has been dealt with"]} a];
+
+#; "Can the stack cand, whose own variables are those numbered above from,
+    be laid on the top of the stack ctx?  0 if not; 2 if it fits as things
+    are; 1 if it would only if more were known about ctx.  closed: nothing
+    more will be known of what lies under ctx.  outs, if given, is what the
+    use and the candidate leave (as an effect): if those cannot be the
+    same, the answer is 0 too."
+\overlay [ctx cand from closed outs st ->
+    l-stacks ctx cand closed nil (loc #{} #{} from #f) st; \ok; \work; \l;
+    if not ok [0 st] [
+        l-run work l st; \ok2; \l2; \st2;
+        if not ok2 [0 st2] [
+            \code if l2.lo-bound [1] [2];
+            #match {
+                none [code st2]
+              | some [o ->
+                    #; "(what lies under the use may not be taken by it, but
+                        it may well be known by what is left on it)"
+                    l-stacks (eff-in o) (eff-out o) #f nil l2 st2; \ok3; \work3; \l3;
+                    if not ok3 [0 st2] [
+                        l-run work3 l3 st2; \ok4; \l4; \st3;
+                        (if ok4 [code] [0]) st3]]} outs]]];
+#; "are the two types, which have no variables, the same?"
+\same-type [a b st ->
+    l-run (cons #(a b) nil) (loc #{} #{} never #f) st; \ok; \l; \st2;
+    (and ok not l.lo-bound) st2];
+
+#; "How the candidates compare.  le has i * n + j if what i takes is an
+    instance of what j takes; hidden has j if a candidate before j takes
+    just what j takes: a word hides the ones before it that take the same."
+\le-at [c d n le -> get-or (+ (* c n) d) #f le];
+\le-cols [ci i j n rest field le st -> #match {
+    nil [le st]
+  | cons [e t -> #match {centry [c name ->
+        if = i j [le-cols ci i (+ j 1) n t field le st] [
+            \from st.tc-count;
+            cand-effect c field none none st; \cj; \st2;
+            overlay (eff-in ci) (eff-in cj) from #t none st2; \code; \st3;
+            le-cols ci i (+ j 1) n t field (le.put (+ (* i n) j) (= code 2)) st3]]} e]} rest];
+\le-rows [i n rest all field le st -> #match {
+    nil [le st]
+  | cons [e t -> #match {centry [c name ->
+        cand-effect c field none none st; \ci; \st2;
+        le-cols ci i 0 n all field le st2; \le2; \st3;
+        le-rows (+ i 1) n t all field le2 st3]} e]} rest];
+\hides [i j n le hid ->
+    if < i j [
+        if and (not get-or i #f hid) and (le-at i j n le) le-at j i n le [#t] [hides (+ i 1) j n le hid]
+    ] [#f]];
+\hidden-from [j n le hid -> if < j n [hidden-from (+ j 1) n le (hid.put j hides 0 j n le hid)] [hid]];
+\over-order [cands field st ->
+    \n len cands;
+    le-rows 0 n cands cands field #{} st; \le; \st2;
+    le (hidden-from 0 n le #{}) st2];
+
+#; "the candidates that could fit a use that takes ctx and leaves leaves,
+    and those of them that fit, by their places.  rigid: nothing will be
+    known of the types in ctx (it is a type that was written)."
+\could-fit [rest i hid field ctx leaves closed rigid top could fitting st -> #match {
+    nil [(rev could) (rev fitting) st]
+  | cons [e t -> #match {centry [c name ->
+        if get-or i #f hid [could-fit t (+ i 1) hid field ctx leaves closed rigid top could fitting st] [
+            \from st.tc-count;
+            cand-effect c field none top st; \ci; \st2;
+            overlay ctx (eff-in ci) from closed
+                (#match {none [none] | some [mine -> some eff mine eff-out ci]} leaves) st2; \code; \st3;
+            if = code 2
+                [could-fit t (+ i 1) hid field ctx leaves closed rigid top (cons i could) (cons i fitting) st3]
+            [if and (= code 1) not rigid
+                [could-fit t (+ i 1) hid field ctx leaves closed rigid top (cons i could) fitting st3]
+                [could-fit t (+ i 1) hid field ctx leaves closed rigid top could fitting st3]]]]} e]} rest];
+\all-le [c ms n le -> #match {
+    nil [#t]
+  | cons [m t -> if or (= c m) le-at c m n le [all-le c t n le] [#f]]} ms];
+\any-below [cs fitting n le -> #match {
+    nil [#f]
+  | cons [c t -> if all-le c fitting n le [#t] [any-below t fitting n le]]} cs];
+\all-strict [c ds n le -> #match {
+    nil [#t]
+  | cons [d t -> if or (= d c) and (le-at c d n le) not le-at d c n le [all-strict c t n le] [#f]]} ds];
+\first-strict [cs could n le -> #match {
+    nil [none]
+  | cons [c t -> if all-strict c could n le [some c] [first-strict t could n le]]} cs];
+\first-least [cs could n le -> #match {
+    nil [none]
+  | cons [c t -> if all-le c could n le [some c] [first-least t could n le]]} cs];
+#; "Which candidate is meant.  If none could fit, that is an error; if
+    one could, it is the one; otherwise it is one that fits and is more
+    specific than every other that could, and if there can never be such a
+    one, because several fit and none that could fit is as specific as all
+    of them, that is an error.  default: nothing more will be known, and
+    the most specific of those that could fit will do."
+\verdict-of [could fitting n le default ->
+    if empty could [v-nofit]
+    [if = 1 len could [v-pick nth 0 could]
+    [if not any-below could fitting n le [v-ambig fitting]
+    [#match {
+        some [c -> v-pick c]
+      | none [
+            if default [#match {some [c -> v-pick c] | none [v-wait could]} first-least could could n le]
+                       [v-wait could]]
+    } first-strict fitting could n le]]]];
+\decide-use [o default st ->
+    \field before-colon o.o-name 0;
+    over-order o.o-cands field st; \le; \hid; \st2;
+    could-fit o.o-cands 0 hid field (eff-in o.o-eff) (some eff-out o.o-eff) o.o-closed #f
+        (top-item (eff-in o.o-eff) st2) nil nil st2;
+    \could; \fitting; \st3;
+    (verdict-of could fitting (len o.o-cands) le default) st3];
+
+\ov-with [st o -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top o];
+\ov-res-put [k v st -> \o st.tc-ov;
+    ov-with st ovs o.ov-table o.ov-by (o.ov-res.put k v) o.ov-unknown o.ov-blind o.ov-waiting o.ov-floor o.ov-uses o.ov-defining];
+\ov-waiting-add [d st -> \o st.tc-ov;
+    ov-with st ovs o.ov-table o.ov-by o.ov-res o.ov-unknown o.ov-blind (+ o.ov-waiting d) o.ov-floor o.ov-uses o.ov-defining];
+\ov-used [st -> \o st.tc-ov;
+    ov-with st ovs o.ov-table o.ov-by o.ov-res o.ov-unknown o.ov-blind (+ o.ov-waiting 1) o.ov-floor (+ o.ov-uses 1) o.ov-defining];
+\ov-blind-set [b st -> \o st.tc-ov;
+    ov-with st ovs o.ov-table o.ov-by o.ov-res o.ov-unknown b o.ov-waiting o.ov-floor o.ov-uses o.ov-defining];
+\ov-floor-set [f st -> \o st.tc-ov;
+    ov-with st ovs o.ov-table o.ov-by o.ov-res o.ov-unknown o.ov-blind o.ov-waiting f o.ov-uses o.ov-defining];
+\ov-defining-set [d st -> \o st.tc-ov;
+    ov-with st ovs o.ov-table o.ov-by o.ov-res o.ov-unknown o.ov-blind o.ov-waiting o.ov-floor o.ov-uses d];
+\put-nth [i x -> #match {
+    nil [nil]
+  | cons [h t -> if = i 0 [cons x t] [cons h put-nth (- i 1) x t]]}];
+\done-pend [pend tk-done (c-atom "num") c-atom "num"];
+
+#; "the use o means its candidate k"
+\commit [o k st -> #match {centry [c name ->
+    \field before-colon o.o-name 0;
+    \mine eff-in o.o-eff;
+    #; "(a candidate of the shape they all have is given the use's own
+        row, so that settling it gives no row a value: the row may have
+        been generalised)"
+    cand-effect c field (if o.o-shaped [some stack-row mine] [none]) (top-item mine st) st; \inst; \st2;
+    #; "(item by item, the top one first, where the rows are the same row)"
+    \st4 if o.o-shaped [
+        relate-each #f (stack-items eff-out inst) (stack-items eff-out o.o-eff)
+            relate-each #t (stack-items mine) (stack-items eff-in inst) st2
+    ] [
+        must solve (cons (j-stacks (eff-out inst) (eff-out o.o-eff) #f) nil) first-step
+            must solve (cons (j-stacks mine (eff-in inst) #t) nil) first-step st2];
+    ov-waiting-add -1 ov-res-put o.o-name name st4]} nth k o.o-cands];
+\relate-each [sub xs ys st -> #match {
+    nil [st]
+  | cons [x t -> #match {
+        nil [st]
+      | cons [y t2 -> relate-each sub t t2 relate x y sub st]} ys]} xs];
+#; "and it is taken off the list, where it is number i"
+\commit-at [i o k st -> \st2 commit o k st; set-pending (put-nth i done-pend st2.tc-pending) st2];
+
+\cand-effects [cands field top ks st -> #match {
+    nil [nil st]
+  | cons [k t -> #match {centry [c name ->
+        cand-effect c field none top st; \e; \st2;
+        cand-effects cands field top t st2; \more; \st3;
+        (cons e more) st3]} nth k cands]} ks];
+\no-vars [t st -> = 0 size ftv t st #{}];
+\imp-same [first at rest st -> #match {
+    nil [#t st]
+  | cons [s t ->
+        \other nth at stack-items s;
+        if not no-vars other st [#f st] [
+            same-type first other st; \same; \st2;
+            if same [imp-same first at t st2] [#f st2]]]} rest];
+\imp-side [mine theirs at depth told st ->
+    if < at depth [
+        \item nth at mine;
+        if not is-var vprune item st [imp-side mine theirs (+ at 1) depth told st] [
+            \first nth at stack-items nth 0 theirs;
+            if not no-vars first st [imp-side mine theirs (+ at 1) depth told st] [
+                imp-same first at (tail theirs) st; \same; \st2;
+                if same [imp-side mine theirs (+ at 1) depth #t relate item first #f st2]
+                        [imp-side mine theirs (+ at 1) depth told st2]]]
+    ] [told st]];
+\least-len [n -> #match {nil [n] | cons [s t -> least-len (min n len stack-items s) t]}];
+\sprune-ins [st -> #match {nil [nil] | cons [e t -> cons (sprune (eff-in e) st) sprune-ins st t]}];
+\sprune-outs [st -> #match {nil [nil] | cons [e t -> cons (sprune (eff-out e) st) sprune-outs st t]}];
+#; "What all the candidates could of a use take in one place, or leave in
+    one place, the use takes or leaves there, if it is a type without
+    variables and nothing is known of what the use has there.  The answer
+    is whether that told anything."
+\improve [o could st ->
+    \mine eff-in o.o-eff;
+    cand-effects o.o-cands (before-colon o.o-name 0) (top-item mine st) could st; \effects; \st2;
+    \ins sprune-ins st2 effects;
+    \outs sprune-outs st2 effects;
+    imp-side (stack-items mine) ins 0 (least-len (len stack-items mine) ins) #f st2; \told; \st3;
+    if o.o-shaped [
+        \left stack-items eff-out o.o-eff;
+        imp-side left outs 0 (least-len (len left) outs) told st3
+    ] [told st3]];
+
+#; "the types of the candidates of a use, for a message"
+\cand-list [o ks st -> #match {
+    nil [nil]
+  | cons [k t -> #match {centry [c name ->
+        cand-effect c (before-colon o.o-name 0) none none st; \e; \st2;
+        cons (show (c-func (eff-in e) eff-out e) st2) cand-list o t st2]} nth k o.o-cands]} ks];
+\up-to [i n -> if < i n [cons i up-to (+ i 1) n] [nil]];
+\where-of [o -> #match {some [w -> " in %s" before-colon w 0] | none [""]} o.o-within];
+\no-fit [o st ->
+    type-error "No %s fits %s%s: there are %s" (before-colon o.o-name 0)
+        (show (c-func (eff-in o.o-eff) eff-out o.o-eff) st) (where-of o)
+        join ", " cand-list o (up-to 0 len o.o-cands) st];
+\ambiguous [o which st ->
+    type-error "Cannot tell which %s is meant%s for %s: %s fit and none of them is more specific than the others"
+        (before-colon o.o-name 0) (where-of o) (show-stack (eff-in o.o-eff) st)
+        join ", " cand-list o which st];
+\undecided [o st ->
+    type-error "Cannot tell which %s is meant%s (%s); declare the type of the value"
+        (before-colon o.o-name 0) (where-of o) join ", " cand-list o (up-to 0 len o.o-cands) st];
+
+#; "Settles the overloaded uses that can be now, among those met since
+    the innermost set of words being inferred was begun, and again for as
+    long as settling one finds something out.  (That a use is ambiguous is
+    told at the end of the code it is in.)"
+\sweep [i floor any rest st -> #match {
+    nil [any st]
+  | cons [p t -> #match {pend [what from to -> #match {
+        tk-over [o ->
+            if < i floor [sweep (+ i 1) floor any t st] [
+                decide-use o #f st; \v; \st2;
+                #match {
+                    v-pick [k -> sweep (+ i 1) floor #t t commit-at i o k st2]
+                  | v-wait [could -> improve o could st2; \told; \st3; sweep (+ i 1) floor (or any told) t st3]
+                  | v-nofit [no-fit o st2]
+                  | v-ambig [which -> sweep (+ i 1) floor any t st2]} v]]
+      | #else [x -> sweep (+ i 1) floor any t st]} what]} p]} rest];
+\settle-overloads [st ->
+    sweep 0 (#match {nil [0] | cons [f t -> f]} st.tc-ov.ov-floor) #f st.tc-pending st; \any; \st2;
+    if any [settle-overloads st2] [st2]];
+\settle-after [st -> if > st.tc-ov.ov-waiting 0 [settle-overloads st] [st]];
+#; "nothing outside parentheses or the brackets of a literal is an
+    argument inside them: what lies under an overloaded use met since they
+    were opened, when there were fields uses on the list, is never known"
+\close-from [i fields -> #match {
+    nil [nil]
+  | cons [p t -> cons (#match {pend [what from to -> #match {
+        tk-over [o -> if < i fields [p] [pend (tk-over over-closed o) from to]]
+      | #else [x -> p]} what]} p) close-from (+ i 1) fields t]}];
+\over-closed [o -> over o.o-id o.o-name o.o-within o.o-cands o.o-eff #t o.o-shaped];
+\close-since [fields st -> set-pending (close-from 0 fields st.tc-pending) st];
+
+\has-colon [s i -> if < i s.length [if = 58 s.char-at i [#t] [has-colon s + i 1]] [#f]];
+\field-cands [name -> #match {
+    nil [nil]
+  | cons [dt t -> cons (centry (cd-field dt) name) field-cands name t]}];
+\types-of [di -> #match {nil [nil] | cons [n t -> cons (type-of n di) types-of di t]}];
+#; "the candidates of a reference, from their names: the words in scope,
+    and what the name means everywhere, a field that several types have
+    being several.  blind are the ones whose type is not even guessed yet."
+\gather [names en cands blind st -> #match {
+    nil [(rev cands) blind st]
+  | cons [name t ->
+        \bare not has-colon name 0;
+        if and bare en.e-di.di-shared.has name [
+            gather t en (rev-onto cands field-cands name types-of en.e-di en.e-di.di-shared.get name) blind st
+        ] [if and bare not en.e-table.has name [
+            gather t en
+                (if = name "size" [cons (centry (cd-size 2) name) cons (centry (cd-size 1) name) cons (centry (cd-size 0) name) cands]
+                [if = name "iter" [cons (centry (cd-iter 2) name) cons (centry (cd-iter 1) name) cands] [cands]])
+                blind st
+        ] [#match {
+            none [type-error "Internal compiler error: %s is not in scope" name]
+          | some [b -> #match {binding [type word qs varies id ->
+                gather t en (cons (centry (cd-bound b) name) cands)
+                    (if get-or name #f st.tc-ov.ov-unknown [cons name blind] [blind])
+                    if > id 0 [set-used id st] [st]]} b]} find name en.e-table]]]} names];
+\shape-in [e st -> len stack-items sprune (eff-in e) st];
+#; "how many items an effect leaves on the row it takes from, or -1 if it
+    leaves another row"
+\shape-out [e st ->
+    \i sprune (eff-in e) st;
+    \o sprune (eff-out e) st;
+    if = (stack-row i) stack-row o [len stack-items o] [-1]];
+\same-shapes [takes leaves st -> #match {
+    nil [#t]
+  | cons [e t -> if and (= takes shape-in e st) = leaves shape-out e st [same-shapes takes leaves st t] [#f]]}];
+\least-in [n st -> #match {nil [n] | cons [e t -> least-in (min n shape-in e st) st t]}];
+#; "The effect of a reference to a name that several words have."
+\overloaded [w type names en st ->
+    \source before-colon w 0;
+    gather names en nil nil st; \cands; \blind; \st1;
+    if not empty blind [
+        #; "nothing is known yet of what one of them takes: this pass is
+            only to find that out"
+        tc-fresh st1; \i; \st2;
+        tc-fresh st2; \o; \st3;
+        (eff (cstk i nil) (cstk o nil)) ov-blind-set (add-all st3.tc-ov.ov-blind blind) st3
+    ] [#match {
+        some [written ->
+            #; "a type written for the use is what it is chosen by"
+            over-order cands source st1; \le; \hid; \st2;
+            annot written nil #{} en.e-di st2; \ct; \names2; \st3;
+            (#match {
+                c-func [a b -> a st3]
+              | c-all [vars a b -> a st3]
+              | #else [x -> tc-fresh st3; \r; \st9; (cstk r nil) st9]} ct); \ctx; \st4;
+            could-fit cands 0 hid source ctx none #t #t (top-item ctx st4) nil nil st4; \could; \fitting; \st5;
+            #match {
+                v-pick [k -> #match {centry [c name ->
+                    cand-effect c source none (top-item ctx st5) ov-res-put w name st5]} nth k cands]
+              | v-nofit [type-error "No %s takes %s, as the type written for it says" source show-stack ctx st5]
+              | #else [x -> type-error "Cannot tell which %s is meant by the type written for it" source]
+            } verdict-of could fitting (len cands) le #f]
+      | none [
+            #; "what all the candidates have in common is known at once"
+            cand-effects cands source none (up-to 0 len cands) st1; \effects; \st2;
+            \takes least-in (shape-in (nth 0 effects) st2) st2 effects;
+            \leaves shape-out (nth 0 effects) st2;
+            \shaped and (> leaves -1) same-shapes (shape-in (nth 0 effects) st2) leaves st2 effects;
+            tc-fresh st2; \row; \st3;
+            fresh-vars takes st3; \ins; \st4;
+            (if shaped [fresh-vars leaves st4; \outs; \st9; (cstk row outs) st9]
+                       [tc-fresh st4; \r; \st9; (cstk r nil) st9]); \out; \st5;
+            \e eff (cstk row ins) out;
+            \o over st5.tc-ov.ov-uses w
+                (#match {nil [none] | cons [d t -> some d]} st5.tc-ov.ov-defining) cands e #f shaped;
+            e ov-used set-pending
+                (append st5.tc-pending cons (pend (tk-over o) (c-func (cstk row ins) out) c-atom "num") nil) st5]
+    } type]];
+
+#; "The program's main, where several words are called main: the call
+    chooses among them as any call of an overloaded word on a known stack
+    does, the one that fits it, the most specific if several do.  The
+    answer is its name, or nothing if none can be called so."
+\split-words [s i from ->
+    if < i s.length [
+        if = 32 s.char-at i [cons (s.slice from i) split-words s (+ i 1) + i 1] [split-words s (+ i 1) from]
+    ] [cons (s.slice from i) nil]];
+\main-cands [en -> #match {
+    nil [nil]
+  | cons [name t -> #match {
+        some [b -> #match {binding [type word qs varies id ->
+            if word [cons (centry (cd-bound b) name) main-cands en t] [main-cands en t]]} b]
+      | none [main-cands en t]} find name en.e-table]}];
+\choose-main [names en st ->
+    if = 1 len names [(some nth 0 names) st] [
+        \cands main-cands en names;
+        \ground st.tc-top.tp-ground;
+        \ctx cstk ground cons (c-app "vec" cons (c-atom "str") nil) cons (c-atom "num") nil;
+        over-order cands "main" st; \le; \hid; \st2;
+        could-fit cands 0 hid "main" ctx (some cstk ground cons (c-atom "num") nil) #t #f
+            (top-item ctx st2) nil nil st2;
+        \could; \fitting; \st3;
+        #match {
+            v-pick [k -> #match {centry [c name -> (some name) st3]} nth k cands]
+          | v-nofit [none st3]
+          | #else [x -> type-error
+                "Cannot tell which main is the program's: more than one can be called with the number of arguments and the arguments"]
+        } verdict-of could fitting (len cands) le #t]];
+
 #; "---------------------------------------------------------------- inference"
 
 \eff-in [#match {eff [a b -> a]}];
@@ -1997,9 +2628,17 @@
   | cons [b t -> #match {binding [type w qs v id ->
         env-free st (if empty qs [ftv (fits type st) st acc]
                                  [minus acc (set-of qs) iter ftv (fits type st) st #{}]) t]} b]}];
+#; "(the row under an overloaded use whose candidates all reach equally
+    deep is generalised once it is closed: nothing is waited for there)"
 \pending-free [st acc -> #match {
     nil [acc]
-  | cons [p t -> #match {pend [f from to -> pending-free st (ftv (fits to st) st ftv (fits from st) st acc) t]} p]}];
+  | cons [p t -> #match {pend [f from to -> pending-free st (#match {
+        tk-done [acc]
+      | tk-over [o ->
+            if and o.o-closed o.o-shaped
+                [ftv-list (stack-items eff-out o.o-eff) st ftv-list (stack-items eff-in o.o-eff) st acc]
+                [ftv (fits to st) st ftv (fits from st) st acc]]
+      | #else [x -> ftv (fits to st) st ftv (fits from st) st acc]} f) t]} p]}];
 \not-in [out c -> if done c [nil] [next c; \k; \v; \rest; if out.has k [not-in out rest] [cons k not-in out rest]]];
 \generalizable [e en st ->
     not-in (pending-free st (env-free st #{} en.e-open) st.tc-pending) iter ftv-eff e st #{}];
@@ -2116,7 +2755,11 @@
             (eff (cstk left nil) (cstk t.tp-ground nil)) #t
             set-top (top t.tp-ground (cons (mk left names) t.tp-marks) t.tp-entry) st1]
     ] [
-        \st1 if > w.length 6 [find-main (w.slice 6 w.length) en st] [st];
+        #; "(what main is given may settle overloaded uses in it)"
+        \st1 if > w.length 6 [
+            choose-main (split-words (w.slice 6 w.length) 0 0) en st; \chosen; \st0;
+            #match {none [st0] | some [name -> settle-after find-main name en st0]} chosen
+        ] [st];
         identity st1; \e; \st2;
         e #t st2]]];
 #; "Every statement outside all brackets left the stack as empty as the
@@ -2262,14 +2905,21 @@
     (#match {
         none [args en]
       | some [b -> (tail args) add-binding (bnd-name nth 0 args) b en]} bound); \rest; \en1;
+    \fields len st.tc-pending;
     scope-args rest nil en1 nil st; \en2; \argtypes; \st2;
-    infer-opt body en2 st2; \e; \st3;
+    infer-opt body en2 st2; \e; \st3a;
+    \st3 if and (> st3a.tc-ov.ov-waiting 0) or (= kind 1) or (= kind 3) is-literal kind
+        [settle-overloads close-since fields st3a] [st3a];
     if is-literal kind [collect kind e st3] [(scope-exit kind argtypes e st3) st3]];
 \infer-opt [body en st -> #match {none [identity st] | some [node -> infer node en st]} body];
 \is-quote [#match {n-scope [kind args body -> = kind 0] | #else [x -> #f]}];
 
 \infer [node en st -> #match {
-    n-word [w type -> leaf-word w en st; \e; \runs; \st2; declared-opt e type runs en st2]
+    n-word [w type ->
+        if st.tc-ov.ov-table.has w [
+            overloaded w type (st.tc-ov.ov-table.get w) en st; \e; \st2;
+            declared-opt e type #t en st2
+        ] [leaf-word w en st; \e; \runs; \st2; declared-opt e type runs en st2]]
   | n-num [v type -> produce (c-atom "num") st; \e; \st2; declared-opt e type #f en st2]
   | n-str [s type -> produce (c-atom "str") st; \e; \st2; declared-opt e type #f en st2]
   | n-fmt [s type -> format-effect s st; \e; \st2; declared-opt e type #t en st2]
@@ -2294,7 +2944,7 @@
             #; "the type of a quote is generalised on the spot"
             \mark len st.tc-pending;
             infer-scope 0 args body none en st; \e; \st2;
-            \st3 settle-fields mark #f en.e-di st2;
+            \st3 settle-fields mark #f en st2;
             \qt copy-eff (fits-eff e st3) no-map st3;
             \qvars generalizable qt en st3;
             produce (#match {eff [a b -> if empty qvars [c-func a b] [c-all qvars a b]]} qt) st3
@@ -2363,7 +3013,8 @@
             if = name "vec" [relate (c-app "cursor" cons (c-atom "num") args) to #t st]
             [if = name "map" [relate (c-app "cursor" args) to #t st]
                [type-error "iter: %s is not a vector or a map" show from st]]]
-      | #else [x -> type-error "iter: %s is not a vector or a map" show from st]} vprune from st]} what];
+      | #else [x -> type-error "iter: %s is not a vector or a map" show from st]} vprune from st]
+  | #else [x -> st]} what];
 \settle-field [field from to di st ->
     \bad [type-error "%s has no field %s" (show from st) field];
     #match {
@@ -2377,18 +3028,67 @@
                 } find field dt-fields dt]
         } find name di.di-numbers]
       | #else [x -> bad]} vprune from st];
+#; "is the row under the stack about to be generalised: is it free in
+    nothing that outer has, the types of what is in scope and the uses
+    before the mark?"
+\row-closes [s outer st ->
+    \row stack-row sprune s st;
+    if < row 0 [#f] [not outer.has row]];
 #; "kept are the uses passed over, the last first"
-\settle-pass [i mark kept settled di st -> #match {
+\settle-pass [i mark last outer kept settled di st -> #match {
     nil [(rev kept) settled st]
   | cons [p rest -> #match {pend [field from to ->
-        if or < i mark is-var vprune from st [settle-pass + i 1 mark (cons p kept) settled di st rest]
-           [settle-pass + i 1 mark kept #t di (settle-one field from to di st) rest]]} p]}];
-\settle-fields [mark last di st ->
+        if < i mark [settle-pass + i 1 mark last outer (cons p kept) settled di st rest] [#match {
+            tk-done [settle-pass + i 1 mark last outer kept settled di st rest]
+          | tk-over [o0 ->
+                \o if or last or o0.o-closed row-closes (eff-in o0.o-eff) outer st [over-closed o0] [o0];
+                decide-use o #f st; \v; \st2;
+                #match {
+                    v-pick [k -> settle-pass + i 1 mark last outer kept #t di (commit o k st2) rest]
+                  | v-wait [could ->
+                        improve o could st2; \told; \st3;
+                        settle-pass + i 1 mark last outer (cons (pend (tk-over o) from to) kept) (or settled told) di st3 rest]
+                  | v-nofit [no-fit o st2]
+                  | v-ambig [which -> ambiguous o which st2]} v]
+          | #else [x ->
+                if is-var vprune from st [settle-pass + i 1 mark last outer (cons p kept) settled di st rest]
+                   [settle-pass + i 1 mark last outer kept #t di (settle-one field from to di st) rest]]} field]]} p]}];
+#; "Nothing more will be known.  The first overloaded use still waiting
+    that has one takes the most specific of the candidates that could fit:
+    the list without it, or none"
+\default-one [i mark before st -> #match {
+    nil [none st]
+  | cons [p rest -> #match {pend [what from to -> #match {
+        tk-over [o ->
+            if < i mark [default-one + i 1 mark (cons p before) st rest] [
+                decide-use o #t st; \v; \st2;
+                #match {
+                    v-pick [k -> (some rev-onto rest before) commit o k st2]
+                  | #else [x -> default-one + i 1 mark (cons p before) st2 rest]} v]]
+      | #else [x -> default-one + i 1 mark (cons p before) st rest]} what]} p]}];
+\first-over [i mark -> #match {
+    nil [none]
+  | cons [p t -> #match {pend [what from to -> #match {
+        tk-over [o -> if < i mark [first-over + i 1 mark t] [some o]]
+      | #else [x -> first-over + i 1 mark t]} what]} p]}];
+\settle-fields [mark last en st ->
+    \di en.e-di;
     if > len st.tc-pending mark [
-        settle-pass 0 mark nil #f di st st.tc-pending; \left; \settled; \st2;
+        \outer if > st.tc-ov.ov-waiting 0
+            [pending-free st (env-free st #{} en.e-open) take mark st.tc-pending] [#{}];
+        settle-pass 0 mark last outer nil #f di st st.tc-pending; \left; \settled; \st2;
         \st3 set-pending left st2;
-        if settled [settle-fields mark last di st3]
-        [if and last > len left mark [
+        if settled [settle-fields mark last en st3]
+        [if and last > st3.tc-ov.ov-waiting 0 [
+            default-one 0 mark nil st3 left; \found; \st4;
+            #match {
+                some [left2 -> settle-fields mark last en set-pending left2 st4]
+              | none [#match {
+                    some [o -> undecided o st4]
+                  | none [settle-fields-end mark left di st4]} first-over 0 mark left]} found]
+        [if and last > len left mark [settle-fields-end mark left di st3] [st3]]]
+    ] [st]];
+\settle-fields-end [mark left di st3 ->
             #match {pend [what from to -> #match {
                 tk-field [field ->
                     \types sort-strs map [n -> dt-name type-of n di] get-or field nil di.di-shared;
@@ -2398,9 +3098,8 @@
               | tk-size [type-error "Cannot tell whether size is given a tuple, a vector or a map; declare the type of the value"]
               | tk-item [at -> type-error "Cannot tell which tuple #%d is taken from; declare the type of the value" at]
               | tk-iter [type-error "Cannot tell whether iter is given a vector or a map; declare the type of the value"]
-            } what]} nth mark left
-        ] [st3]]
-    ] [st]];
+              | #else [x -> st3]
+            } what]} nth mark left];
 
 #; "---------------------------------------------------------------- #match"
 
@@ -2478,22 +3177,27 @@
       | #else [x -> internal "a binder is a scope"]} binder]
       | #else [x -> internal "a definition is a quote"]} quote];
 
-\refs [node pos acc -> #match {
-    n-word [w type -> #match {none [acc] | some [i -> acc.put i #t]} find w pos]
-  | n-seq [kind l r -> refs r pos refs l pos acc]
-  | n-scope [kind args body -> refs-opt body pos acc]
-  | n-match [arms -> refs-arms arms pos acc]
-  | n-typed [inner type -> refs inner pos acc]
-  | #else [x -> acc]} node];
-\refs-opt [body pos acc -> #match {none [acc] | some [b -> refs b pos acc]} body];
-\refs-arms [arms pos acc -> #match {
+#; "(an overloaded reference is to every one of its candidates: tbl)"
+\ref-cands [pos acc -> #match {
     nil [acc]
-  | cons [a t -> #match {arm [ctor args body -> refs-arms t pos refs-opt body pos acc]} a]} arms];
+  | cons [c t -> ref-cands pos (#match {none [acc] | some [i -> acc.put i #t]} find c pos) t]}];
+\refs [node pos tbl acc -> #match {
+    n-word [w type ->
+        ref-cands pos (#match {none [acc] | some [i -> acc.put i #t]} find w pos) get-or w nil tbl]
+  | n-seq [kind l r -> refs r pos tbl refs l pos tbl acc]
+  | n-scope [kind args body -> refs-opt body pos tbl acc]
+  | n-match [arms -> refs-arms arms pos tbl acc]
+  | n-typed [inner type -> refs inner pos tbl acc]
+  | #else [x -> acc]} node];
+\refs-opt [body pos tbl acc -> #match {none [acc] | some [b -> refs b pos tbl acc]} body];
+\refs-arms [arms pos tbl acc -> #match {
+    nil [acc]
+  | cons [a t -> #match {arm [ctor args body -> refs-arms t pos tbl refs-opt body pos tbl acc]} a]} arms];
 \positions [i pos -> #match {nil [pos] | cons [m t -> positions + i 1 (pos.put (m-name m) i) t]}];
-\group-deps [pos i deps -> #match {
+\group-deps [pos tbl i deps -> #match {
     nil [deps]
   | cons [m t -> #match {member [name type qargs qbody ->
-        group-deps pos + i 1 (deps.put i (members iter refs-opt qbody pos #{})) t]} m]}];
+        group-deps pos tbl + i 1 (deps.put i (members iter refs-opt qbody pos tbl #{})) t]} m]}];
 
 #; "strongly connected components, each after the ones it leads to"
 #type scc {
@@ -2558,27 +3262,30 @@
 \infer-quotes [ms en st -> #match {
     nil [nil st]
   | cons [m t -> #match {member [name type qargs qbody ->
-        infer-scope 0 qargs qbody none en st; \e; \st2;
-        infer-quotes t en st2; \more; \st3;
+        infer-scope 0 qargs qbody none en (ov-defining-set (cons name st.tc-ov.ov-defining) st); \e; \st2;
+        infer-quotes t en (ov-defining-set (tail st2.tc-ov.ov-defining) st2); \more; \st3;
         (cons e more) st3]} m]} ms];
 \was-used [b st -> #match {binding [type w qs v id -> st.tc-used.has id]} b];
 \to-guess [#match {c-all [vars a b -> assume #f vars a b] | #else [x -> internal "a found type is polymorphic"]}];
 #; "Each quote must have the type assumed of its word.  A guess that does
     not hold is replaced by what was found, to be tried again."
-\settle-all [types assumed recs settled en st -> #match {
+\settle-all [types assumed recs settled blind en st -> #match {
     nil [nil settled st]
   | cons [e t -> #match {assume [sig vars a b ->
         \qt copy-eff (fits-eff e st) no-map st;
         \found c-all (generalizable qt en st) (eff-in qt) eff-out qt;
         \rest [as s st9 ->
-            settle-all t (tail assumed) (tail recs) s en st9; \more; \s2; \st10;
+            settle-all t (tail assumed) (tail recs) s blind en st9; \more; \s2; \st10;
             (cons as more) s2 st10];
         if sig [rest (nth 0 assumed) settled must solve (cons (j-poly found c-all vars a b) nil) first-step st]
+        #; "(a pass that left a reference open, because nothing was known
+            of a word of this set, only supplies guesses)"
+        [if blind [rest (to-guess found) #f st]
         [if not was-used (nth 0 recs) st [rest (to-guess found) settled st]
         [#match {
             s-ok [st2 -> rest (nth 0 assumed) settled st2]
           | s-err [msg st2 -> rest (to-guess found) #f st2]
-        } solve (cons (j-poly found c-all vars a b) nil) first-step st]]]} nth 0 assumed]} types];
+        } solve (cons (j-poly found c-all vars a b) nil) first-step st]]]]} nth 0 assumed]} types];
 \union [a -> #match {nil [a] | cons [h t -> union (if among h a [a] [cons h a]) t]}];
 \make-lets [en st -> #match {
     nil [nil]
@@ -2590,23 +3297,52 @@
     nil [nil]
   | cons [x t -> #match {assume [sig vars a b ->
         if sig [stuck (tail ms) t] [cons (before-colon (m-name nth 0 ms) 0) stuck (tail ms) t]]} x]}];
+#; "how many overloaded uses on a list are not settled"
+\count-overs [n -> #match {
+    nil [n]
+  | cons [p t -> #match {pend [what from to ->
+        count-overs (#match {tk-over [o -> + n 1] | #else [x -> n]} what) t]} p]}];
+#; "the words of a set that have no declared type are not known at all in
+    the first pass, and are in every other"
+\note-unknown [first unknown ms -> #match {
+    nil [unknown]
+  | cons [x t -> #match {assume [sig vars a b ->
+        note-unknown first
+            (if sig [unknown] [if first [unknown.put (m-name nth 0 ms) #t] [unknown.put (m-name nth 0 ms) #f]])
+            (tail ms) t]} x]}];
+\any-blind [blind -> #match {nil [#f] | cons [m t -> if get-or (m-name m) #f blind [#t] [any-blind blind t]]}];
+\clear-names [set -> #match {nil [set] | cons [m t -> clear-names (set.put (m-name m) #f) t]}];
 \run-pass [passes ms assumed entry en st ->
     #; "after a pass that failed, the words are assumed to have types that
-        a pass found (see guess)"
+        a pass found (see guess); the overloaded uses of that pass are gone"
+    \kept take (len entry.tc-pending) st.tc-pending;
+    \o st.tc-ov;
     make-recs assumed
         (tc st.tc-count entry.tc-vsub entry.tc-rsub st.tc-used
-            (take (len entry.tc-pending) st.tc-pending) st.tc-solved
+            kept st.tc-solved
             (if = passes 0 [entry.tc-guess] [guess (join ", " stuck ms assumed) entry.tc-guess.g-most 0])
-            st.tc-age st.tc-top);
+            st.tc-age st.tc-top
+            (ovs o.ov-table o.ov-by o.ov-res (note-unknown (= passes 0) o.ov-unknown ms assumed) o.ov-blind
+                (count-overs 0 kept) o.ov-floor o.ov-uses o.ov-defining));
     \recs; \st1;
     infer-quotes ms (bind-recs ms recs en) st1; \types; \st2;
-    settle-all types assumed recs #t en settle-fields (len entry.tc-pending) #f en.e-di st2;
+    \st2b settle-fields (len entry.tc-pending) #f en st2;
+    settle-all types assumed recs #t (any-blind st2b.tc-ov.ov-blind ms) en
+        ov-blind-set (clear-names st2b.tc-ov.ov-blind ms) st2b;
     \assumed2; \settled; \st3;
-    if settled [(make-lets en st3 assumed2) set-guess entry.tc-guess st3]
-    [if = passes 7
+    if settled [
+        \o3 st3.tc-ov;
+        (make-lets en st3 assumed2) set-guess entry.tc-guess
+            ov-with st3 ovs o3.ov-table o3.ov-by o3.ov-res (clear-names o3.ov-unknown ms) o3.ov-blind
+                o3.ov-waiting (tail o3.ov-floor) o3.ov-uses o3.ov-defining]
+    #; "(a pass in which overloaded references were left open found less
+        than a pass does otherwise)"
+    [if = passes (if = 0 size st3.tc-ov.ov-table [7] [15])
         [type-error "Cannot infer a type for the recursive word(s) %s; declare one" join ", " stuck ms assumed2]
         [run-pass + passes 1 ms assumed2 entry en st3]]];
-\solve-component [ms en st -> init-assumed ms en st; \assumed; \st1; run-pass 0 ms assumed st1 en st1];
+\solve-component [ms en st ->
+    init-assumed ms en st; \assumed; \st1;
+    run-pass 0 ms assumed st1 en ov-floor-set (cons (len st1.tc-pending) st1.tc-ov.ov-floor) st1];
 \define [ms lets en st -> #match {
     nil [en st]
   | cons [m t ->
@@ -2626,7 +3362,7 @@
     \n len members;
     solve-comps
         (if = n 1 [cons (cons 0 nil) nil]
-                  [components n group-deps (positions 0 #{} members) 0 #{} members])
+                  [components n group-deps (positions 0 #{} members) st.tc-ov.ov-table 0 #{} members])
         (index-members 0 #{} members) en st];
 
 #; "the type of a program, as it is written"
@@ -2666,16 +3402,40 @@
         ] [add-forward t (table.put name b) di st2]]} fwd];
 #; "checks a program; the answer is the new name of its main, if it has
     one to call"
-\typecheck [code d fwd ->
+#; "the references that have each word as a candidate"
+\add-by [p acc -> #match {nil [acc] | cons [c t -> add-by p (acc.put c cons p get-or c nil acc) t]}];
+\by-cands [c acc -> if done c [acc] [next c; \k; \v; \rest; by-cands rest add-by k acc v]];
+#; "The answer is the program's main, if it has one, and the word that
+    each overloaded reference (over: its candidates) means."
+\typecheck [code d fwd over ->
     \st0 tc 3 #{} #{} #{} nil #{} (guess "" (+ 131072 * 4 opt-size code) 0) (age never never)
-        (top -1 nil none);
+        (top -1 nil none) (ovs over (by-cands (iter over) #{}) #{} #{} #{} 0 nil 0 nil);
     (if empty d.d-decls [(dinfo #{} #{} #{} #{} #{}) builtin-table st0]
                         [declare d builtin-table st0]);
     \di; \table; \st1;
     add-forward fwd table di st1; \table2; \st1b;
     infer-opt code (env table2 nil di) st1b; \e; \st2;
-    \st3 grounded #t settle-fields 0 #t di grounded #f st2;
-    st3.tc-top.tp-entry];
+    \st3 grounded #t settle-fields 0 #t (env table2 nil di) grounded #f st2;
+    st3.tc-top.tp-entry st3.tc-ov.ov-res];
+#; "each overloaded reference becomes the word it means"
+\settled-node [res node -> #match {
+    n-word [w type ->
+        if has-colons w 0 [
+            if res.has w [n-word (res.get w) type]
+               [type-error "Internal compiler error: the overloaded word %s was not settled" w]
+        ] [node]]
+  | n-seq [kind l r -> n-seq kind (settled-node res l) settled-node res r]
+  | n-scope [kind args body -> n-scope kind args settled-opt res body]
+  | n-match [arms -> n-match settled-arms res arms]
+  | n-typed [inner type -> n-typed (settled-node res inner) type]
+  | #else [x -> x]} node];
+\settled-opt [res -> #match {none [none] | some [b -> some settled-node res b]}];
+\settled-arms [res -> #match {
+    nil [nil]
+  | cons [a t -> #match {arm [ctor args body -> cons (arm ctor args settled-opt res body) settled-arms res t]} a]}];
+#; "is there :: in the name, from i on?"
+\has-colons [s i ->
+    if < (+ i 1) s.length [if and (= 58 s.char-at i) = 58 s.char-at + i 1 [#t] [has-colons s + i 1]] [#f]];
 
 #; "---------------------------------------------------------------- flattening
     (simplify.rs)
@@ -3147,12 +3907,13 @@
               | cons [w t -> type-error
                     "The word %s has a declared type but no definition outside all brackets" wd-name w]
             } words;
-            none nil]
+            none nil #{}]
       | some [node ->
             declare-words node words; \node2; \fwd; \bound;
-            vary node2 d bound nil #{}; \renamed; \counts;
-            (some merge renamed) fwd]} code); \merged; \fwd;
-    \entry typecheck merged d fwd;
+            vary node2 d bound nil (vst #{} #{} 0); \renamed; \counts;
+            (some merge renamed) fwd counts.vs-over]} code); \merged0; \fwd; \over;
+    typecheck merged0 d fwd over; \entry; \res;
+    \merged #match {none [none] | some [node -> some settled-node res node]} merged0;
     #match {
         f-func [vars usage access body ->
             homes 1 0 2 0 #{} vars usage; \csize; \sym1;

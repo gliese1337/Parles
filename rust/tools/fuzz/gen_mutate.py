@@ -299,6 +299,46 @@ dup dup dup dup 1 ; swap swap ; drop drop drop
 ''',
     # bindings in the value of a binding (`\a \b f x ;` binds two results) and after a `|`:
     # which code is in whose scope, and which value each name takes
+    # several words of one name: unrelated types, a general word and a special case, overlap,
+    # different numbers of arguments, built-in words, fields and constructors, nested scopes,
+    # written types, results that decide, and words of one name that use each other
+    'overload': r'''
+\show [n : num -> "%d" n]; \show [s : str -> s]; show 5; show "a"
+\show [n : num -> "%d" n]; \show [s : str -> s]; \both [a b -> "%s %s" show a show b]; both 1 "x"
+\show [n : num -> "%d" n]; \show [s : str -> s]; \disp [x -> show x]; disp 5
+\show [n : num -> "%d" n]; \show [s : str -> s]; \disp [show]; disp "a"
+\show [x -> "?"]; \show [n : num -> "%d" n]; show 5; show "a"; show : (A any -> A str) 5
+\show [x -> "?"]; \show [n : num -> "%d" n]; \twice [f : (A num -> A str) x -> f x]; twice [show] 1
+\f [a : num b -> 1]; \f [a b : num -> 2]; \f [a : num b : num -> 3]; f 1 "a"; f "a" 1; f 1 1
+\area [r -> * r r]; \area [w h -> * w h]; area 3 4; (area 3); + (area 2) 4
+\area [r -> * r r]; \area [w h -> * w h]; \f [x -> + x area 3]; f 1; f 2
+\area [r -> * r r]; \area [w h -> * w h]; #( area 3 area 2 5 ); #[ (area 1) (area 2) ]
+\+ [a : str b : str -> "%s%s" a b]; + "a" "b"; + 1 2; \add [+]; add 1 2
+\= [a : str b : num -> #f]; = 1 1; = "a" 1; = "a" "a"
+#type point {x : num y : num}; #type size {x : num y : num}; \x [s : str -> s]; x point 1 2; x "s"; x size 3 4
+#type point {x : num y : num}; \point [s : str -> 0]; point 1 2; point "a"
+#type (list 'a) {nil | cons 'a (list 'a)}; \length [#match {nil [0] | cons [h t -> + 1 length t]}]; length cons 1 cons 2 nil; length "abc"
+#type (list 'a) {nil | cons 'a (list 'a)}; \show [n : num -> "%d" n]; \show [s : str -> s]; \show [#match {nil [""] | cons [h t -> "%s %s" show h show t]}]; show cons 1 cons 2 nil
+#type (list 'a) {nil | cons 'a (list 'a)}; #type tree {leaf num | node (list tree)}; \sum [#match {leaf [n -> n] | node [kids -> sum kids]}]; \sum [#match {nil [0] | cons [h t -> + sum h sum t]}]; sum node cons leaf 1 cons node (cons leaf 2 cons leaf 3 nil) nil
+#type (list 'a) {nil | cons 'a (list 'a)}; #type ty {tv num | fn stk stk}; #type stk {stk num (list ty)}; \ftv [t acc -> #match {tv [n -> cons n acc] | fn [i o -> ftv o ftv i acc]} t]; \ftv [items acc -> #match {nil [acc] | cons [h t -> ftv t ftv h acc]} items]; \ftv [s acc -> #match {stk [row items -> ftv items cons row acc]} s]; ftv (fn (stk 1 cons tv 2 nil) (stk 3 nil)) nil
+\even [n -> if = n 0 [#t] [odd - n 1]]; \odd [n -> if = n 0 [#f] [even - n 1]]; \even [s : str -> #f]; even 10; even "x"
+\f [n -> if = n 0 [0] [f - n 1]]; \f [s : str -> f 3]; f "a"; f 2
+\size [s : str -> length s]; size "abc"; size #[1 2]; size #{1 2}
+\iter [n : num -> n]; iter 3; done iter #[1 2]
+\get [s : str i -> char-at s i]; get "abc" 1; get #{1 2} 1
+\f [x : num -> 1]; { \f [x : str -> 2]; f 1; f "a" }; f 3
+\f [x : num -> 1]; \g [ \f [x : str -> 2]; f 1 f "a" ]; g
+\f [n : num -> \f [s : str -> length s]; + f "abc" if < n 1 [0] [f - n 1]]; f 2
+\pair [a : num b : num -> #(a b)]; \pair [a : str b : str -> #(a b)]; #0 pair 1 2; #1 pair "a" "b"
+\app [f : (A num -> A num) -> f 1]; \app [s : str -> s]; app [+ 1]; app "a"
+\sh [v : (vec num) -> size v]; \sh [m : (map num num) -> size m]; sh #[1 2]; sh #{1 2}
+\neg [n : num -> - 0 n]; \neg [b : bool -> not b]; neg 1; neg #t; \both [neg neg]; both 2; if neg #f [1] [2]
+#type (list 'a) {nil | cons 'a (list 'a)}; #type box {box num}; \un [b -> #match {box [n -> n]} b]; \un [l -> #match {nil [0] | cons [h t -> h]} l]; \f [x -> #match {box [n -> n]} un2 x]; \un2 [b : box -> b]; un box 1; un cons 2 nil
+#type a {a num}; #type b {b num}; \norm [x -> #match {a [n -> a + n 1]} x]; \norm [x -> #match {b [n -> b + n 2]} x]; \use [x -> #match {a [n -> n]} norm x]; use a 1; \use2 [x -> #match {b [n -> n]} norm x]; use2 b 1
+\id2 [x : num -> x]; \id2 [x : str -> x]; \f [x -> + 1 id2 x]; f 2; \g [x -> length id2 x]; g "ab"
+\mk [n : num -> #[n]]; \mk [s : str -> #{s 1}]; size mk 1; size mk "a"; iter mk 1; iter mk "a"
+\t [a : num b : num -> + a b]; \t [a : str -> a]; \t [-> 7]; t 1 2; (t "a"); (t)
+''',
     'bindings': r'''
 \f [x -> + x 1 * x 2] ; \a \b f 5 ; print "%d %d" a b
 \a \b \c 1 "two" 3 ; print "%d %s %d" c b a

@@ -83,10 +83,12 @@ pub fn compile_as(source: &str, mode: Mode) -> Result<Compiled, Error> {
     let data = Data::new(&parsed.types)?;
     timer.pass("parse");
     let mut forward = Vec::new();
+    let mut overloads = HashMap::new();
     let mut ast = match parsed.code {
         Some(node) => {
-            let (renamed, declared) = alphavary(&node, &data, &parsed.words)?;
+            let (renamed, declared, found) = alphavary(&node, &data, &parsed.words)?;
             forward = declared;
+            overloads = found;
             drop(node);
             timer.pass("alphavary");
             let merged = merge(renamed);
@@ -104,7 +106,7 @@ pub fn compile_as(source: &str, mode: Mode) -> Result<Compiled, Error> {
             None
         }
     };
-    let (ty, main) = typecheck(&mut ast, &builtin_env(typetable()), &data, &forward)?;
+    let (ty, main) = typecheck(&mut ast, &builtin_env(typetable()), &data, &forward, overloads)?;
     timer.pass("typecheck");
     let func = flatten(ast.as_ref());
     timer.pass("flatten");

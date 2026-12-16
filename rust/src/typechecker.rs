@@ -40,7 +40,8 @@ use crate::format::{self, ArgType};
 use crate::types::{FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet};
 use crate::Error;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use crate::alphavary::Overloads;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 // Nothing in this module recurses along the nesting of the program or of a
@@ -434,30 +435,52 @@ enum Cand {
     Bound(Rc<Binding>),
     /// the field, of the name referred to, of this declared type
     Field(usize),
-    /// `size` of a vector (false) or of a map (true)
-    Size(bool),
-    /// `iter` likewise
-    Iter(bool),
+    /// `size` of a tuple, a vector or a map
+    Size(Coll),
+    /// `iter` of a vector or a map
+    Iter(Coll),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Coll {
+    Tuple,
+    Vector,
+    Map,
 }
 
 /// A use of a name that several words have, which is not settled yet.
-#[derive(Clone)]
 struct Over {
+    /// its number: the uses are numbered in the order they are met
+    id: usize,
     /// the name `alphavary` gave the reference
     name: String,
+    /// the word whose definition it is in, if it is in one
+    within: Option<String>,
     /// the words it could mean, each with the name the reference is given
     /// if it is that one; the innermost (or last defined) first
-    cands: Vec<(Cand, String)>,
+    cands: Rc<Vec<(Cand, String)>>,
+    /// which of them take what another takes or something more special
+    /// (`Order`), if that cannot change
+    order: Option<Rc<Order>>,
     /// what the use takes and leaves
     effect: FuncType,
     /// Is what lies under the items it is known to take never going to be
-    /// known?  (Its row has been generalised, or the program has ended.)
+    /// known?  (Its row has been generalised, the brackets it is in have
+    /// been closed, or the program has ended.)
     closed: bool,
     /// Do all the candidates take the same number of items and leave the
     /// same number on the same row?  Then `effect` has that shape.
     shaped: bool,
     /// settled, and waiting to be taken off the list
     done: bool,
+}
+
+/// How the candidates of a use compare.
+struct Order {
+    /// le[i][j]: what i takes is an instance of what j takes
+    le: Vec<Vec<bool>>,
+    /// hidden[j]: a candidate before j takes just what j takes
+    hidden: Vec<bool>,
 }
 
 /// What is known about which word an overloaded reference means.
@@ -469,22 +492,32 @@ enum Verdict {
     Ambiguous(Vec<usize>),
 }
 
+/// A place in a stack: the items of the value of the row variable below
+/// the one at the index, and whatever is under them.
+type Place = (Name, usize);
+
 /// The bindings that `overlay` tries: of variables to types and of row
 /// variables to stacks, on top of the substitution, which is not changed.
 struct Local {
     vals: HashMap<Name, Type>,
-    rows: HashMap<Name, StackType>,
+    /// a row variable that stands for the stack from a place down
+    rows: HashMap<Name, Place>,
+    /// the stacks being compared, each under a name of its own
+    parts: HashMap<Name, StackType>,
     /// variables numbered above this are the candidate's own
     own_from: usize,
-    /// the row under the context, if it may not be given a value
-    closed: Option<Name>,
     /// was a variable of the context given a value?
     bound: bool,
+    /// the variables without a value that the answer was found to depend on
+    met: Vec<Key>,
 }
 
-/// A use of a field name that several types have, or of a word for tuples,
-/// vectors and maps that has no one type: `to` is what is `taken` from a
-/// value of type `from`.
+/// What `Checker::l_walk` has still to look through.
+enum Look {
+    Type(Type),
+    Stack(Place),
+}
+
 struct Pending {
     taken: Taken,
     from: Type,
@@ -606,9 +639,24 @@ pub struct Checker {
     /// how many overloaded uses on `pending` are not settled
     waiting: usize,
     /// for each set of words being inferred, how long `pending` was before
-    pend_floor: Vec<usize>,
-    /// counts for PARLES_OVL_STATS
-    stats: [usize; 6],
+    /// and how many overloaded uses there had been
+    pend_floor: Vec<(usize, usize)>,
+    /// the numbers of the overloaded uses that are to be looked at again:
+    /// something they were waiting for has become known
+    dirty: BTreeSet<usize>,
+    /// for a variable without a value, the uses that wait for it
+    watch: HashMap<Key, Vec<usize>>,
+    /// how much of `trail` has been gone through for `watch`
+    seen: usize,
+    /// how many overloaded uses there have been
+    uses: usize,
+    /// where on `pending` each overloaded use is, by its number
+    over_at: HashMap<usize, usize>,
+    /// the numbers of the uses that are neither settled nor closed
+    open: BTreeSet<usize>,
+    /// the words whose definitions the code being inferred is in, the
+    /// innermost last
+    defining: Vec<String>,
     /// the sets of recursive words being inferred with a guess that a pass
     /// came up with, each inside the one before: the names of their words
     /// without a declared type
@@ -743,7 +791,13 @@ impl Checker {
             blind: HashSet::new(),
             waiting: 0,
             pend_floor: Vec::new(),
-            stats: [0; 6],
+            dirty: BTreeSet::new(),
+            watch: HashMap::new(),
+            seen: 0,
+            uses: 0,
+            over_at: HashMap::new(),
+            open: BTreeSet::new(),
+            defining: Vec::new(),
             oldest: usize::MAX,
             short: RefCell::new(HashMap::new()),
             cuts: Cell::new(false),
@@ -850,6 +904,7 @@ impl Checker {
             let (i, level) = self.lowered.pop().expect("the list is longer than the mark");
             self.levels[i] = level;
         }
+        self.seen = self.seen.min(self.trail.len());
     }
 
     fn vprune<'a>(&'a self, t: &'a Type) -> &'a Type {
@@ -2469,9 +2524,11 @@ impl Checker {
         // its `Drop` in types.rs)
         std::mem::swap(&mut f.output, &mut g.output);
         if self.waiting > 0 {
+            // (something an overloaded use waits for may be known now)
             let since = std::mem::replace(&mut self.since, Began::NEVER);
-            self.settle_overloads()?;
+            let settled = self.settle_overloads();
             self.since = since;
+            settled?;
         }
         Ok(f)
     }
@@ -2537,31 +2594,21 @@ impl Checker {
         kind: ScopeKind,
         argtypes: Vec<Type>,
         mut body: FuncType,
+        fields: usize,
     ) -> Check<FuncType> {
         if self.waiting > 0 && (kind == ScopeKind::Paren || kind == ScopeKind::Value || kind.literal()) {
             // nothing outside these brackets is an argument inside them:
             // what lies under an overloaded use in them is never known
-            let row = self.stack_items(&body.input).0.clone();
-            for i in 0..self.pending.len() {
-                let under = match &self.pending[i].over {
-                    Some(over) if !over.done => self.stack_items(&over.effect.input).0 == &row,
-                    _ => false,
-                };
-                if under {
-                    self.pending[i].over.as_mut().expect("an overloaded use").closed = true;
+            let inside = self.open.split_off(&fields);
+            for id in inside {
+                if let Some(over) = self.over_at.get(&id).and_then(|&i| self.pending[i].over.as_mut()) {
+                    over.closed = true;
+                    self.dirty.insert(id);
                 }
             }
             self.settle_overloads()?;
         }
         let mut inp = self.sprune(&body.input);
-        if kind == ScopeKind::Paren && !inp.top.is_empty() && std::env::var_os("PARLES_OVL_DEBUG").is_some() {
-            eprintln!("PAREN takes {} waiting {} unknown {:?}", self.show_stack(&inp), self.waiting, self.unknown);
-            for u in &self.pending {
-                if let Some(o) = &u.over {
-                    eprintln!("  use {} done {} closed {} shaped {} : {}", o.name, o.done, o.closed, o.shaped, self.show(&Type::func(o.effect.clone())));
-                }
-            }
-        }
         if kind == ScopeKind::Paren && !inp.top.is_empty() {
             return Err("Paren bodies cannot require arguments".to_string());
         }
@@ -2788,8 +2835,8 @@ impl Checker {
     /// the program has no `main`: a word called `main` that cannot be
     /// called like that is a word like any other, and nothing is changed.
     ///
-    /// Where several words are called `main` (PROTOTYPE, see "Overloaded
-    /// words"), the call chooses among them as any call of an overloaded
+    /// Where several words are called `main` (see "Overloaded words"), the
+    /// call chooses among them as any call of an overloaded
     /// word on a known stack does: the one that fits it, the most specific
     /// if several do; a later one hides an earlier one that takes the same.
     /// Only if two fit and neither is the more specific is it an error.
@@ -2812,7 +2859,9 @@ impl Checker {
             }
             let ctx = StackType { row: ground.clone(), top: given.clone() };
             let leaves = StackType { row: ground.clone(), top: vec![Type::atom("num")] };
-            match self.decide(&cands, "main", &ctx, Some(&leaves), true, false, true) {
+            let (order, _) = self.order(&cands, "main");
+            let mut met = Vec::new();
+            match self.decide(&cands, "main", &order, &ctx, Some(&leaves), true, false, true, &mut met) {
                 Verdict::Pick(k) => cands[k].1.clone(),
                 Verdict::NoFit => return Ok(()),
                 Verdict::Wait(_) | Verdict::Ambiguous(_) => {
@@ -2824,6 +2873,10 @@ impl Checker {
         };
         if self.main_fits(&name, &ground, given) {
             self.entry = Some(name);
+            if self.waiting > 0 {
+                // (what main is given may settle overloaded uses in it)
+                self.settle_overloads()?;
+            }
         }
         Ok(())
     }
@@ -2849,10 +2902,10 @@ impl Checker {
             output: StackType { row: ground.clone(), top: given },
         };
         let wanted = StackType { row: ground.clone(), top: vec![Type::atom("num")] };
-        let fits = match self.then(given, effect) {
-            Ok(ran) => self.solve(Job::Stacks(ran.output.clone(), wanted, Relation::Subsume)).is_ok(),
-            Err(_) => false,
-        };
+        // (nothing else is done on the way: the overloaded uses that this
+        // settles are looked at once the word is known to be the main)
+        let fits = self.solve(Job::Stacks(given.output.clone(), effect.input.clone(), Relation::Subsume)).is_ok()
+            && self.solve(Job::Stacks(effect.output.clone(), wanted, Relation::Subsume)).is_ok();
         // (a word that takes more than it is given would take it from the
         // empty stack)
         if fits && self.sprune(&bare(ground)).top.is_empty() {
@@ -2947,13 +3000,51 @@ impl Checker {
         Some(self.takes(taken, row, from, to))
     }
 
-    // Overloaded words (PROTOTYPE)
+    // Overloaded words
     //
-    // A reference that `alphavary` found several words for takes and leaves
-    // stacks that are not known yet, and goes on the list of uses to settle
-    // (`Pending`), like a use of a field that several types have.  It is
-    // settled as soon as it can be: after each piece of code is joined to
-    // the one before it, wherever types are generalised, and at the end.
+    // Several words may have one name.  A reference to such a name is given
+    // the words it could mean, its candidates, by `alphavary`, and which of
+    // them it means is decided here, from the stack it is used on.
+    //
+    // A candidate fits if what it takes, with types put for its own
+    // variables, is the top of that stack.  It could fit if that may become
+    // so when more is known: a type that is still a variable, or what lies
+    // under the items that are known to be there.  It cannot if what it
+    // takes or what it leaves can never be what the use takes or leaves.
+    // One candidate is more specific than another if what it takes is an
+    // instance of what the other takes; of two that take the same, the
+    // later definition is the only one that counts.
+    //
+    // If no candidate could fit, that is an error.  If one could, it is the
+    // one meant.  Otherwise the one meant is a candidate that fits and is
+    // more specific than every other that could; until there is such a one
+    // the use waits, and if there can never be one, because several fit and
+    // none that could fit is as specific as all of them, that is an error.
+    // A decision is therefore never changed by what is found out later, and
+    // it does not matter when a use is looked at: that is done after each
+    // piece of code is joined to the code before it, for the uses that
+    // something has been found out about (`watch`), wherever types are
+    // generalised, and at the end.
+    //
+    // The use is on the list of uses to settle (`Pending`) until then, like
+    // a use of a field that several types have.  What all the candidates
+    // that could fit agree on is known at once: how many items they take
+    // and leave, and the type in a place where they all have the same one.
+    //
+    // A type that is still not known when the use's surroundings are
+    // generalised is not generalised, as with fields.  What lies under the
+    // use is different: once its row is generalised, or the brackets that
+    // nothing reaches out of are closed, the candidates that need more than
+    // is known to be there are out.  At the end of the program a use still
+    // waiting takes the most specific candidate that could fit, if one is.
+    //
+    // A use with a type written for it is settled where it is met, from
+    // what that type takes, with its variables standing for themselves.
+    //
+    // The words of a set that is being inferred have no types in the first
+    // pass.  A reference that could mean one of them is left open in that
+    // pass, which is then only good for guesses (`blind`); from the second
+    // pass on the guesses are the candidates' types.
 
     /// The variables that a use on the list keeps from being generalised.
     fn pending_vars(&self, use_: &Pending, acc: &mut VarSet) {
@@ -2962,10 +3053,8 @@ impl Checker {
             // (the row under a use whose candidates all reach equally deep
             // is generalised: nothing is waited for there)
             Some(over) if over.closed && over.shaped => {
-                for s in [&over.effect.input, &over.effect.output] {
-                    for item in self.stack_items(s).1 {
-                        self.ftv(item, acc);
-                    }
+                for item in over.effect.input.top.iter().chain(&over.effect.output.top) {
+                    self.ftv(item, acc);
                 }
             }
             _ => {
@@ -2981,9 +3070,22 @@ impl Checker {
         !self.row_skolems.contains(row) && self.level_of(row) >= self.level
     }
 
+    /// The item on top of a stack, if one is known to be there.
+    fn top_item(&self, s: &StackType) -> Option<Type> {
+        let mut s = s;
+        loop {
+            if let Some(item) = s.top.last() {
+                return Some(self.vprune(item).clone());
+            }
+            s = self.row_value(&s.row)?;
+        }
+    }
+
     /// What a candidate takes and leaves, with new variables for the ones
-    /// it is polymorphic in; `row`, if given, for its row.
-    fn cand_effect(&mut self, cand: &Cand, field: &str, row: Option<&Name>) -> FuncType {
+    /// it is polymorphic in; `row`, if given, for its row.  `top` is what
+    /// the use has on top of the stack, if that is known: `size` of a tuple
+    /// is of a tuple of as many items as that one has.
+    fn cand_effect(&mut self, cand: &Cand, field: &str, row: Option<&Name>, top: Option<&Type>) -> FuncType {
         let one = |c: &mut Checker, from: Type, to: Type| {
             let r = row.cloned().unwrap_or_else(|| c.fresh());
             FuncType {
@@ -3014,19 +3116,24 @@ impl Checker {
                 let m: HashMap<Key, Type> =
                     params.into_iter().map(|p| (Kind::Value, p)).zip(args.iter().cloned()).collect();
                 let to = self.copy(&written, &m);
-                let from = Type::app(&name, args);
-                one(self, from, to)
+                one(self, Type::app(&name, args), to)
             }
-            Cand::Size(map) | Cand::Iter(map) => {
+            Cand::Size(coll) | Cand::Iter(coll) => {
                 let (k, v) = (Type::Var(self.fresh()), Type::Var(self.fresh()));
-                let from = if *map {
-                    Type::app("map", vec![k.clone(), v.clone()])
-                } else {
-                    Type::app("vec", vec![v.clone()])
+                let from = match coll {
+                    Coll::Map => Type::app("map", vec![k.clone(), v.clone()]),
+                    Coll::Vector => Type::app("vec", vec![v.clone()]),
+                    Coll::Tuple => {
+                        let items = match top {
+                            Some(Type::App(a)) if &*a.name == "tuple" => a.args.len(),
+                            _ => 0,
+                        };
+                        Type::app("tuple", (0..items).map(|_| Type::Var(self.fresh())).collect())
+                    }
                 };
-                let to = match cand {
-                    Cand::Size(_) => Type::atom("num"),
-                    _ if *map => Type::app("cursor", vec![k, v]),
+                let to = match (cand, coll) {
+                    (Cand::Size(_), _) => Type::atom("num"),
+                    (_, Coll::Map) => Type::app("cursor", vec![k, v]),
                     _ => Type::app("cursor", vec![Type::atom("num"), v]),
                 };
                 one(self, from, to)
@@ -3034,174 +3141,263 @@ impl Checker {
         }
     }
 
+    // Laying one stack on another
+    //
+    // `overlay` finds out whether two stacks can be made the same, and
+    // whether that takes giving values to variables of the first, the
+    // context, or only to the second's own.  It changes nothing: the values
+    // it tries are kept in a `Local`.  It looks no further into either
+    // stack than it has to, so that a use on a high stack costs no more
+    // than one on a low stack, and it notes the variables without a value
+    // that it came to: the answer can only be another once one of those has
+    // a value.
+
     fn l_own(&self, l: &Local, name: &Name) -> bool {
         !self.row_skolems.contains(name) && Checker::number(name).map_or(false, |i| i > l.own_from)
     }
 
-    fn l_prune(&self, l: &Local, t: &Type) -> Type {
-        let mut t = t;
-        while let Type::Var(name) = t {
+    /// The type, or the type that the variable it is stands for.
+    fn l_prune(&self, l: &mut Local, t: &Type) -> Type {
+        let mut t = self.vprune(t).clone();
+        while let Type::Var(name) = &t {
             match l.vals.get(name) {
-                Some(value) => t = value,
-                None => break,
+                Some(value) => t = self.vprune(value).clone(),
+                None => {
+                    if !self.l_own(l, name) {
+                        l.met.push((Kind::Value, name.clone()));
+                    }
+                    break;
+                }
             }
         }
-        t.clone()
+        t
     }
 
-    fn l_stack(&self, l: &Local, s: &StackType) -> (Name, Vec<Type>) {
-        let mut parts: Vec<&[Type]> = vec![&s.top];
-        let mut row = &s.row;
-        while let Some(value) = l.rows.get(row) {
-            parts.push(&value.top);
-            row = &value.row;
-        }
-        let mut items = Vec::new();
-        for part in parts.into_iter().rev() {
-            items.extend(part.iter().cloned());
-        }
-        (row.clone(), items)
+    /// The stack that a row variable stands for, if it has a value.
+    fn l_part<'a>(&'a self, l: &'a Local, row: &Name) -> Option<&'a StackType> {
+        l.parts.get(row).or_else(|| self.row_value(row))
     }
 
-    fn l_occurs(&self, l: &Local, name: &Name, t: &Type) -> bool {
-        let mut work = vec![t.clone()];
-        while let Some(t) = work.pop() {
-            match self.l_prune(l, &t) {
-                Type::Var(n) => {
-                    if &n == name {
-                        return true;
+    /// The place where the stack `s` begins.
+    fn l_start(&self, l: &mut Local, s: &StackType) -> Place {
+        let name: Name = format!("${}", l.parts.len()).into();
+        l.parts.insert(name.clone(), s.clone());
+        (name, s.top.len())
+    }
+
+    /// The same place, as the one where the next item down is, or as the
+    /// row variable without a value that the stack ends in.
+    fn l_norm(&self, l: &Local, place: Place) -> Place {
+        let (mut row, mut upto) = place;
+        loop {
+            if let Some(to) = l.rows.get(&row) {
+                (row, upto) = to.clone();
+                continue;
+            }
+            match self.l_part(l, &row) {
+                Some(part) if upto == 0 => {
+                    let under = part.row.clone();
+                    upto = match l.rows.get(&under) {
+                        Some(_) => 0,
+                        None => self.l_part(l, &under).map_or(0, |part| part.top.len()),
+                    };
+                    row = under;
+                }
+                _ => return (row, upto),
+            }
+        }
+    }
+
+    /// The item at a place that `l_norm` gave, if there is one.
+    fn l_item(&self, l: &Local, place: &Place) -> Option<Type> {
+        self.l_part(l, &place.0).map(|part| part.top[place.1 - 1].clone())
+    }
+
+    /// Is the variable in the type, or the row variable in the stack?
+    fn l_walk(&self, l: &mut Local, key: &Key, first: Look) -> bool {
+        let mut work = vec![first];
+        while let Some(next) = work.pop() {
+            match next {
+                Look::Type(t) => match self.l_prune(l, &t) {
+                    Type::Var(name) => {
+                        if key.0 == Kind::Value && name == key.1 {
+                            return true;
+                        }
+                    }
+                    Type::App(a) => work.extend(a.args.iter().cloned().map(Look::Type)),
+                    Type::Func(f) => {
+                        let (i, o) = (self.l_start(l, &f.input), self.l_start(l, &f.output));
+                        work.push(Look::Stack(i));
+                        work.push(Look::Stack(o));
+                    }
+                    _ => {}
+                },
+                Look::Stack(place) => {
+                    let place = self.l_norm(l, place);
+                    match self.l_item(l, &place) {
+                        Some(item) => {
+                            work.push(Look::Type(item));
+                            work.push(Look::Stack((place.0, place.1 - 1)));
+                        }
+                        None => {
+                            if key.0 == Kind::Row && place.0 == key.1 {
+                                return true;
+                            }
+                            // (only what was made here can have a variable
+                            // of the candidate under it)
+                            if key.0 == Kind::Row && !self.l_own(l, &place.0) {
+                                continue;
+                            }
+                        }
                     }
                 }
-                Type::App(a) => work.extend(a.args.iter().cloned()),
-                Type::Func(f) => {
-                    work.extend(f.input.top.iter().cloned());
-                    work.extend(f.output.top.iter().cloned());
-                }
-                _ => {}
             }
         }
         false
     }
 
-    fn l_bind_row(&self, l: &mut Local, row: &Name, value: StackType) -> bool {
-        // (a stack is not part of itself)
-        if &value.row == row {
+    /// The row variable stands for the stack from `to` down, if it may:
+    /// not if it is rigid, or `fixed`, or is in that stack.
+    fn l_bind_row(&self, l: &mut Local, row: &Name, to: &Place, fixed: bool) -> bool {
+        let own = self.l_own(l, row);
+        if !own && (self.row_skolems.contains(row) || fixed) {
             return false;
         }
-        if self.l_own(l, row) {
-            l.rows.insert(row.clone(), value);
-            true
-        } else if !self.row_skolems.contains(row) && l.closed.as_ref() != Some(row) {
-            l.rows.insert(row.clone(), value);
-            l.bound = true;
-            true
-        } else {
-            false
+        // (a stack is not part of itself; a variable of the candidate can
+        // only be under something that was made here)
+        let mut at = self.l_norm(l, to.clone());
+        loop {
+            if &at.0 == row {
+                return false;
+            }
+            let under = match self.l_part(l, &at.0) {
+                Some(part) if l.parts.contains_key(&at.0) || !own => part.row.clone(),
+                _ => break,
+            };
+            at = self.l_norm(l, (under, 0));
+            if self.l_part(l, &at.0).is_some() && !l.parts.contains_key(&at.0) && own {
+                break;
+            }
         }
+        if !own {
+            l.bound = true;
+        }
+        l.rows.insert(row.clone(), to.clone());
+        true
     }
 
-    fn l_stacks(&self, l: &mut Local, p: &StackType, q: &StackType, work: &mut Vec<(Type, Type)>) -> bool {
-        let (rp, ip) = self.l_stack(l, p);
-        let (rq, iq) = self.l_stack(l, q);
-        let k = ip.len().min(iq.len());
-        for i in 1..=k {
-            work.push((ip[ip.len() - i].clone(), iq[iq.len() - i].clone()));
-        }
-        if ip.len() == iq.len() {
-            if rp == rq {
+    /// Makes two stacks the same from the places given down, if they can
+    /// be: the pairs of items that are to be the same are added to `work`.
+    /// `fixed`: the row that the first ends in may not be given a value.
+    fn l_stacks(&self, l: &mut Local, p: Place, q: Place, fixed: bool, work: &mut Vec<(Type, Type)>) -> bool {
+        let (mut p, mut q) = (p, q);
+        loop {
+            p = self.l_norm(l, p);
+            q = self.l_norm(l, q);
+            if p == q {
                 return true;
             }
-            let none = |row: &Name| StackType { row: row.clone(), top: Vec::new() };
-            if self.l_own(l, &rp) {
-                self.l_bind_row(l, &rp, none(&rq))
-            } else if self.l_own(l, &rq) {
-                self.l_bind_row(l, &rq, none(&rp))
-            } else {
-                self.l_bind_row(l, &rp, none(&rq)) || self.l_bind_row(l, &rq, none(&rp))
+            match (self.l_item(l, &p), self.l_item(l, &q)) {
+                (Some(a), Some(b)) => {
+                    work.push((a, b));
+                    p.1 -= 1;
+                    q.1 -= 1;
+                }
+                (Some(_), None) => {
+                    if !self.l_own(l, &q.0) {
+                        l.met.push((Kind::Row, q.0.clone()));
+                    }
+                    return self.l_bind_row(l, &q.0, &p, false);
+                }
+                (None, Some(_)) => {
+                    if !self.l_own(l, &p.0) {
+                        l.met.push((Kind::Row, p.0.clone()));
+                    }
+                    return self.l_bind_row(l, &p.0, &q, fixed);
+                }
+                (None, None) => {
+                    for row in [&p.0, &q.0] {
+                        if !self.l_own(l, row) {
+                            l.met.push((Kind::Row, row.clone()));
+                        }
+                    }
+                    return if self.l_own(l, &p.0) {
+                        self.l_bind_row(l, &p.0, &q, false)
+                    } else if self.l_own(l, &q.0) {
+                        self.l_bind_row(l, &q.0, &p, false)
+                    } else {
+                        self.l_bind_row(l, &q.0, &p, false) || self.l_bind_row(l, &p.0, &q, fixed)
+                    };
+                }
             }
-        } else if ip.len() > k {
-            self.l_bind_row(l, &rq, StackType { row: rp, top: ip[..ip.len() - k].to_vec() })
-        } else {
-            self.l_bind_row(l, &rp, StackType { row: rq, top: iq[..iq.len() - k].to_vec() })
         }
     }
 
-    /// Can the stack `cand`, whose own variables are those numbered above
-    /// `own_from`, be laid on the top of the stack `ctx`?  `None` if not;
-    /// `Some(true)` if it fits as things are; `Some(false)` if it would
-    /// only if more were known about `ctx`.  Nothing is changed.
-    ///
-    /// `outs`, if given, is what the use and the candidate leave: if those
-    /// cannot be the same, the answer is `None` too.
-    fn overlay(
-        &mut self,
-        ctx: &StackType,
-        cand: &StackType,
-        own_from: usize,
-        closed: bool,
-        outs: Option<(&StackType, &StackType)>,
-    ) -> Option<bool> {
-        let (ctx, cand) = (self.resolve_stack(ctx), self.resolve_stack(cand));
-        let closed = if closed { Some(ctx.row.clone()) } else { None };
-        let mut l = Local { vals: HashMap::new(), rows: HashMap::new(), own_from, closed, bound: false };
-        let mut work: Vec<(Type, Type)> = Vec::new();
-        if !self.l_stacks(&mut l, &ctx, &cand, &mut work) || !self.l_run(&mut l, work) {
-            return None;
-        }
-        let fits = !l.bound;
-        if let Some((mine, theirs)) = outs {
-            // (what lies under the use may not be taken by it, but it may
-            // well be known by what is left on it)
-            l.closed = None;
-            let (mine, theirs) = (self.resolve_stack(mine), self.resolve_stack(theirs));
-            let mut work: Vec<(Type, Type)> = Vec::new();
-            if !self.l_stacks(&mut l, &mine, &theirs, &mut work) || !self.l_run(&mut l, work) {
-                return None;
-            }
-        }
-        Some(fits)
-    }
-
-    /// Makes the pairs of types the same, if they can be.
+    /// Makes the types of each pair the same, if they can be.  The first of
+    /// a pair is from the context and the second from the candidate.
     fn l_run(&mut self, l: &mut Local, mut work: Vec<(Type, Type)>) -> bool {
         while let Some((a, b)) = work.pop() {
             let (a, b) = (self.l_prune(l, &a), self.l_prune(l, &b));
-            if a == b {
-                continue;
-            }
-            let own = |c: &Checker, l: &Local, t: &Type| matches!(t, Type::Var(n) if c.l_own(l, n));
-            let (var, other) = if own(self, l, &a) {
-                (Some(&a), &b)
-            } else if own(self, l, &b) {
-                (Some(&b), &a)
-            } else if matches!(a, Type::Var(_)) {
-                l.bound = true;
-                (Some(&a), &b)
-            } else if matches!(b, Type::Var(_)) {
-                l.bound = true;
-                (Some(&b), &a)
-            } else {
-                (None, &b)
-            };
-            if let Some(Type::Var(name)) = var {
-                if self.l_occurs(l, name, other) {
-                    return false;
-                }
-                l.vals.insert(name.clone(), other.clone());
-                continue;
-            }
             match (&a, &b) {
-                (Type::App(p), Type::App(q)) if p.name == q.name && p.args.len() == q.args.len() => {
-                    work.extend(p.args.iter().cloned().zip(q.args.iter().cloned()));
-                }
-                (Type::Func(f), Type::Func(g)) => {
-                    if !self.l_stacks(l, &f.input, &g.input, &mut work)
-                        || !self.l_stacks(l, &f.output, &g.output, &mut work)
+                (Type::Var(x), Type::Var(y)) if x == y => {}
+                (Type::Var(_), _) | (_, Type::Var(_)) => {
+                    let own = |c: &Checker, l: &Local, t: &Type| matches!(t, Type::Var(n) if c.l_own(l, n));
+                    let (var, other) = if own(self, l, &a) {
+                        (&a, &b)
+                    } else if own(self, l, &b) {
+                        (&b, &a)
+                    } else {
+                        l.bound = true;
+                        if matches!(a, Type::Var(_)) {
+                            (&a, &b)
+                        } else {
+                            (&b, &a)
+                        }
+                    };
+                    let name = match var {
+                        Type::Var(name) => name.clone(),
+                        _ => unreachable!("one of the two is a variable"),
+                    };
+                    if !matches!(other, Type::Var(_))
+                        && self.l_walk(l, &(Kind::Value, name.clone()), Look::Type(other.clone()))
                     {
                         return false;
                     }
+                    l.vals.insert(name, other.clone());
                 }
-                // (a polymorphic function is whichever of its types is wanted)
+                (Type::Atom(m), Type::Atom(n)) | (Type::Skolem(m), Type::Skolem(n)) => {
+                    if m != n {
+                        return false;
+                    }
+                }
+                (Type::App(p), Type::App(q)) => {
+                    if p.name != q.name || p.args.len() != q.args.len() {
+                        return false;
+                    }
+                    work.extend(p.args.iter().cloned().zip(q.args.iter().cloned()));
+                }
+                (Type::Func(f), Type::Func(g)) => {
+                    if Rc::ptr_eq(f, g) {
+                        continue;
+                    }
+                    let (fi, gi) = (self.l_start(l, &f.input), self.l_start(l, &g.input));
+                    let (fo, go) = (self.l_start(l, &f.output), self.l_start(l, &g.output));
+                    if !self.l_stacks(l, fi, gi, false, &mut work) || !self.l_stacks(l, fo, go, false, &mut work) {
+                        return false;
+                    }
+                }
+                // (a polymorphic function is whichever of its types is
+                // wanted; where a polymorphic one is wanted, it must be at
+                // least that)
+                (Type::Forall(p), Type::Forall(q)) => {
+                    if Rc::ptr_eq(p, q) {
+                        continue;
+                    }
+                    let m = self.fresh_map(&p.vars);
+                    let given = Type::func(self.copy_func(&p.body, &m));
+                    let (wanted, _) = self.skolemize(&q.vars, &q.body);
+                    work.push((given, Type::func(wanted)));
+                }
                 (Type::Forall(p), Type::Func(_)) => {
                     let m = self.fresh_map(&p.vars);
                     work.push((Type::func(self.copy_func(&p.body, &m)), b.clone()));
@@ -3216,29 +3412,79 @@ impl Checker {
         true
     }
 
-    /// Which of the candidates a use that takes `ctx` means.  `closed`:
-    /// nothing more will be known of what lies under `ctx`.  `rigid`: nor of
-    /// the types in it (it is a type that was written).
-    fn decide(
+    /// Can the stack `cand`, whose own variables are those numbered above
+    /// `own_from`, be laid on the top of the stack `ctx`?  `None` if not;
+    /// `Some(true)` if it fits as things are; `Some(false)` if it would
+    /// only if more were known about `ctx`.  `closed`: nothing more will be
+    /// known of what lies under `ctx`.
+    ///
+    /// `outs`, if given, is what the use and the candidate leave: if those
+    /// cannot be the same, the answer is `None` too.
+    ///
+    /// The variables without a value that an answer other than `None`
+    /// depends on are added to `met`.
+    fn overlay(
         &mut self,
-        cands: &[(Cand, String)],
-        field: &str,
         ctx: &StackType,
-        leaves: Option<&StackType>,
+        cand: &StackType,
+        own_from: usize,
         closed: bool,
-        rigid: bool,
-        default: bool,
-    ) -> Verdict {
+        outs: Option<(&StackType, &StackType)>,
+        met: &mut Vec<Key>,
+    ) -> Option<bool> {
+        let mut l = Local {
+            vals: HashMap::new(),
+            rows: HashMap::new(),
+            parts: HashMap::new(),
+            own_from,
+            bound: false,
+            met: Vec::new(),
+        };
+        let (p, q) = (self.l_start(&mut l, ctx), self.l_start(&mut l, cand));
+        let mut work: Vec<(Type, Type)> = Vec::new();
+        if !self.l_stacks(&mut l, p, q, closed, &mut work) || !self.l_run(&mut l, work) {
+            return None;
+        }
+        let fits = !l.bound;
+        if let Some((mine, theirs)) = outs {
+            // (what lies under the use may not be taken by it, but it may
+            // well be known by what is left on it)
+            let (p, q) = (self.l_start(&mut l, mine), self.l_start(&mut l, theirs));
+            let mut work: Vec<(Type, Type)> = Vec::new();
+            if !self.l_stacks(&mut l, p, q, false, &mut work) || !self.l_run(&mut l, work) {
+                return None;
+            }
+        }
+        met.append(&mut l.met);
+        Some(fits)
+    }
+
+    /// Are the two types, which have no variables, the same?
+    fn same_type(&mut self, a: &Type, b: &Type) -> bool {
+        let mut l = Local {
+            vals: HashMap::new(),
+            rows: HashMap::new(),
+            parts: HashMap::new(),
+            own_from: usize::MAX,
+            bound: false,
+            met: Vec::new(),
+        };
+        self.l_run(&mut l, vec![(a.clone(), b.clone())]) && !l.bound
+    }
+
+    /// How the candidates compare, and whether that can change: it can if
+    /// the type of one is not all its own.
+    fn order(&mut self, cands: &[(Cand, String)], field: &str) -> (Order, bool) {
         let n = cands.len();
-        // le[i][j]: what i takes is an instance of what j takes
         let mut le = vec![vec![false; n]; n];
+        let mut met = Vec::new();
         for i in 0..n {
-            let ci = self.cand_effect(&cands[i].0, field, None);
+            let ci = self.cand_effect(&cands[i].0, field, None, None);
             for j in 0..n {
                 if i != j {
                     let from = self.count;
-                    let cj = self.cand_effect(&cands[j].0, field, None);
-                    le[i][j] = self.overlay(&ci.input, &cj.input, from, true, None) == Some(true);
+                    let cj = self.cand_effect(&cands[j].0, field, None, None);
+                    le[i][j] = self.overlay(&ci.input, &cj.input, from, true, None, &mut met) == Some(true);
                 }
             }
         }
@@ -3247,16 +3493,38 @@ impl Checker {
         for j in 0..n {
             hidden[j] = (0..j).any(|i| !hidden[i] && le[i][j] && le[j][i]);
         }
+        let open = cands.iter().any(|(c, _)| matches!(c, Cand::Bound(b) if b.varies));
+        (Order { le, hidden }, open)
+    }
+
+    /// Which of the candidates a use that takes `ctx` and leaves `leaves`
+    /// means.  `closed`: nothing more will be known of what lies under
+    /// `ctx`.  `rigid`: nor of the types in it (it is a type that was
+    /// written).  `default`: nor of anything (the program has ended).
+    fn decide(
+        &mut self,
+        cands: &[(Cand, String)],
+        field: &str,
+        order: &Order,
+        ctx: &StackType,
+        leaves: Option<&StackType>,
+        closed: bool,
+        rigid: bool,
+        default: bool,
+        met: &mut Vec<Key>,
+    ) -> Verdict {
+        let Order { le, hidden } = order;
+        let top = self.top_item(ctx);
         let mut could = Vec::new();
         let mut fits = Vec::new();
-        for i in 0..n {
+        for i in 0..cands.len() {
             if hidden[i] {
                 continue;
             }
             let from = self.count;
-            let ci = self.cand_effect(&cands[i].0, field, None);
+            let ci = self.cand_effect(&cands[i].0, field, None, top.as_ref());
             let outs = leaves.map(|mine| (mine, &ci.output));
-            match self.overlay(ctx, &ci.input, from, closed, outs) {
+            match self.overlay(ctx, &ci.input, from, closed, outs, met) {
                 Some(true) => {
                     could.push(i);
                     fits.push(i);
@@ -3264,18 +3532,6 @@ impl Checker {
                 Some(false) if !rigid => could.push(i),
                 _ => {}
             }
-        }
-        if std::env::var_os("PARLES_OVL_DEBUG").is_some() {
-            eprintln!(
-                "DECIDE {} ctx {} closed {} hidden {:?} could {:?} fits {:?} le {:?}",
-                field,
-                self.show_stack(ctx),
-                closed,
-                hidden,
-                could,
-                fits,
-                le
-            );
         }
         if could.is_empty() {
             return Verdict::NoFit;
@@ -3293,8 +3549,6 @@ impl Checker {
             }
         }
         if default {
-            // nothing more will be known: the most specific of those that
-            // could fit, if there is one
             for &c in &could {
                 if could.iter().all(|&d| d == c || le[c][d]) {
                     return Verdict::Pick(c);
@@ -3304,144 +3558,294 @@ impl Checker {
         Verdict::Wait(could)
     }
 
-    /// What all the candidates `could` of the use `i` take in one place, or
-    /// leave in one place, the use takes or leaves there.  Returns whether
-    /// that told anything new.
-    fn improve(&mut self, i: usize, could: &[usize]) -> Check<bool> {
-        let over = self.pending[i].over.as_deref().expect("an overloaded use").clone();
+    fn source_name(name: &str) -> &str {
+        name.split(':').next().unwrap_or(name)
+    }
+
+    /// Which candidate the use `i` on the list means, as things are.  If it
+    /// has to wait, it is looked at again when one of the variables that
+    /// the answer depends on has a value.
+    fn decide_use(&mut self, i: usize, default: bool) -> Verdict {
+        let over = self.pending[i].over.as_deref().expect("an overloaded use");
+        let (id, cands, closed) = (over.id, over.cands.clone(), over.closed);
+        let (input, output) = (over.effect.input.clone(), over.effect.output.clone());
         let field = Checker::source_name(&over.name).to_string();
-        let effects: Vec<FuncType> = could
-            .iter()
-            .map(|&k| {
-                let f = self.cand_effect(&over.cands[k].0, &field, None);
-                self.resolve_func(&f)
-            })
-            .collect();
-        let before = self.trail.len();
-        let sides: [(fn(&FuncType) -> &StackType, bool); 2] = [(|f| &f.input, true), (|f| &f.output, over.shaped)];
-        for (side, lined_up) in sides {
-            if !lined_up {
-                continue;
-            }
-            let mine = self.sprune(side(&over.effect));
-            let depth = effects.iter().map(|f| side(f).top.len()).min().unwrap_or(0).min(mine.top.len());
-            for at in 1..=depth {
-                let first = &side(&effects[0]).top[side(&effects[0]).top.len() - at];
-                let same = effects.iter().all(|f| &side(f).top[side(f).top.len() - at] == first);
-                if same && self.free(first).is_empty() {
-                    let item = mine.top[mine.top.len() - at].clone();
-                    // (only a type that is not known at all is told)
-                    if matches!(self.vprune(&item), Type::Var(_)) {
-                        self.solve(Job::Relate(item, first.clone(), Relation::Unify))?;
+        let order = match &over.order {
+            Some(order) => order.clone(),
+            None => Rc::new(self.order(&cands, &field).0),
+        };
+        let mut met = Vec::new();
+        let verdict = self.decide(&cands, &field, &order, &input, Some(&output), closed, false, default, &mut met);
+        if matches!(verdict, Verdict::Wait(_) | Verdict::Ambiguous(_)) {
+            for (c, _) in cands.iter() {
+                // (and the candidates' types, where they can change)
+                if let Cand::Bound(b) = c {
+                    if b.varies {
+                        let mut free = self.free(&b.ty);
+                        free.retain(|k| !b.quantified.contains(k));
+                        met.extend(free);
                     }
                 }
             }
+            for key in met {
+                let ids = self.watch.entry(key).or_default();
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                }
+            }
         }
-        Ok(self.trail.len() > before)
+        verdict
     }
 
-    fn source_name(name: &str) -> &str {
-        name.split("::").next().unwrap_or(name)
-    }
-
-    fn decide_use(&mut self, i: usize, default: bool) -> Check<Verdict> {
-        let over = self.pending[i].over.as_deref().expect("an overloaded use").clone();
-        self.stats[1] += 1;
-        let source = Checker::source_name(&over.name);
-        let leaves = Some(&over.effect.output);
-        Ok(self.decide(&over.cands, source, &over.effect.input, leaves, over.closed, false, default))
+    /// Notes which uses wait for a variable that has been given a value.
+    ///
+    /// A variable that now stands for another variable, or a row for
+    /// another row with nothing on it, tells a use nothing unless the use
+    /// waits for both, which are then known to be the same: the use waits
+    /// for the other one from here on.  (Without this, uses of an
+    /// overloaded word on one value of unknown type would each be looked at
+    /// again for every other.)
+    fn note_bound(&mut self) {
+        while self.seen < self.trail.len() {
+            let key = &self.trail[self.seen];
+            self.seen += 1;
+            let ids = match self.watch.remove(key) {
+                Some(ids) => ids,
+                None => continue,
+            };
+            // (the other one must be without a value itself: one that has
+            // a value will not be given one, and tells something)
+            let other = match key.0 {
+                Kind::Row => match self.rsub.get(&key.1) {
+                    Some(s)
+                        if s.top.is_empty()
+                            && !self.row_skolems.contains(&s.row)
+                            && !self.rsub.contains_key(&s.row) =>
+                    {
+                        Some((Kind::Row, s.row.clone()))
+                    }
+                    _ => None,
+                },
+                _ => match self.vsub.get(&key.1) {
+                    Some(Type::Var(name)) if !self.vsub.contains_key(name) => {
+                        Some((Kind::Value, name.clone()))
+                    }
+                    _ => None,
+                },
+            };
+            match other {
+                Some(other) => {
+                    let there = self.watch.entry(other).or_default();
+                    if there.is_empty() {
+                        *there = ids;
+                        continue;
+                    }
+                    let known: HashSet<usize> = there.iter().copied().collect();
+                    for id in ids {
+                        if known.contains(&id) {
+                            self.dirty.insert(id);
+                        } else {
+                            there.push(id);
+                        }
+                    }
+                }
+                None => self.dirty.extend(ids),
+            }
+        }
     }
 
     /// The use `i` on the list means its candidate `k`.
     fn commit(&mut self, i: usize, k: usize) -> Check<()> {
-        let over = self.pending[i].over.as_deref().expect("an overloaded use").clone();
+        let over = self.pending[i].over.as_deref().expect("an overloaded use");
+        let (cands, shaped) = (over.cands.clone(), over.shaped);
+        let (input, output) = (over.effect.input.clone(), over.effect.output.clone());
+        let (name, field) = (over.name.clone(), Checker::source_name(&over.name).to_string());
         // (a candidate of the shape they all have is given the use's own
         // row, so that settling it gives no row a value: the row may have
         // been generalised)
-        let row = if over.shaped { Some(over.effect.input.row.clone()) } else { None };
-        let field = Checker::source_name(&over.name).to_string();
-        let inst = self.cand_effect(&over.cands[k].0, &field, row.as_ref());
-        self.solve(Job::Stacks(over.effect.input.clone(), inst.input.clone(), Relation::Subsume))?;
-        self.solve(Job::Stacks(inst.output.clone(), over.effect.output.clone(), Relation::Unify))?;
-        self.resolved.insert(over.name.clone(), over.cands[k].1.clone());
+        let row = if shaped { Some(input.row.clone()) } else { None };
+        let top = self.top_item(&input);
+        let inst = self.cand_effect(&cands[k].0, &field, row.as_ref(), top.as_ref());
+        if shaped {
+            // (item by item, the top one first: the rows are the same row,
+            // and the stack under the use, which may be high, is left alone)
+            for (mine, theirs) in input.top.iter().rev().zip(inst.input.top.iter().rev()) {
+                self.solve(Job::Relate(mine.clone(), theirs.clone(), Relation::Subsume))?;
+            }
+            for (theirs, mine) in inst.output.top.iter().rev().zip(output.top.iter().rev()) {
+                self.solve(Job::Relate(theirs.clone(), mine.clone(), Relation::Unify))?;
+            }
+        } else {
+            self.solve(Job::Stacks(input, inst.input.clone(), Relation::Subsume))?;
+            self.solve(Job::Stacks(inst.output.clone(), output, Relation::Unify))?;
+        }
+        self.resolved.insert(name, cands[k].1.clone());
         if let Some(over) = &mut self.pending[i].over {
             over.done = true;
+            self.dirty.remove(&over.id);
+            self.open.remove(&over.id);
         }
         self.waiting -= 1;
-        self.stats[2] += 1;
         Ok(())
     }
 
+    /// What all the candidates `could` of the use `i` take in one place, or
+    /// leave in one place, the use takes or leaves there, if it is a type
+    /// without variables and nothing is known of what the use has there.
+    /// Returns whether that told anything.
+    fn improve(&mut self, i: usize, could: &[usize]) -> Check<bool> {
+        let over = self.pending[i].over.as_deref().expect("an overloaded use");
+        let (cands, shaped) = (over.cands.clone(), over.shaped);
+        let (input, output) = (over.effect.input.clone(), over.effect.output.clone());
+        let field = Checker::source_name(&over.name).to_string();
+        let top = self.top_item(&input);
+        let effects: Vec<FuncType> =
+            could.iter().map(|&k| self.cand_effect(&cands[k].0, &field, None, top.as_ref())).collect();
+        let mut told = false;
+        for (mine, lined_up, input_side) in [(&input, true, true), (&output, shaped, false)] {
+            if !lined_up {
+                continue;
+            }
+            let side = |f: &FuncType| -> StackType {
+                if input_side {
+                    self.sprune(&f.input)
+                } else {
+                    self.sprune(&f.output)
+                }
+            };
+            let theirs: Vec<StackType> = effects.iter().map(side).collect();
+            let depth = theirs.iter().map(|s| s.top.len()).min().unwrap_or(0).min(mine.top.len());
+            for at in 1..=depth {
+                let item = &mine.top[mine.top.len() - at];
+                if !matches!(self.vprune(item), Type::Var(_)) {
+                    continue;
+                }
+                let first = theirs[0].top[theirs[0].top.len() - at].clone();
+                if !self.free(&first).is_empty() {
+                    continue;
+                }
+                let mut same = true;
+                for s in &theirs[1..] {
+                    let other = s.top[s.top.len() - at].clone();
+                    same = same && self.free(&other).is_empty() && self.same_type(&first, &other);
+                }
+                if same {
+                    self.solve(Job::Relate(item.clone(), first, Relation::Unify))?;
+                    told = true;
+                }
+            }
+        }
+        Ok(told)
+    }
+
+    /// The types of the candidates `which` of a use, for a message.
     fn cand_list(&mut self, over: &Over, which: &[usize]) -> String {
         let field = Checker::source_name(&over.name).to_string();
         let shown: Vec<String> = which
             .iter()
             .map(|&k| {
-                let f = self.cand_effect(&over.cands[k].0, &field, None);
+                let f = self.cand_effect(&over.cands[k].0, &field, None, None);
                 self.show(&Type::func(f))
             })
             .collect();
         shown.join(", ")
     }
 
-    fn no_fit(&mut self, i: usize) -> String {
-        let over = self.pending[i].over.as_deref().expect("an overloaded use").clone();
-        if std::env::var_os("PARLES_OVL_DEBUG").is_some() {
-            eprintln!("NOFIT {} : {} unknown {:?} passes-floor {:?}", over.name, self.show(&Type::func(over.effect.clone())), self.unknown, self.pend_floor);
+    /// For a message about an overloaded use: the word it is in, if any.
+    fn where_(over: &Over) -> String {
+        match &over.within {
+            Some(word) => format!(" in {}", Checker::source_name(word)),
+            None => String::new(),
         }
+    }
+
+    fn over_at(&mut self, i: usize) -> Over {
+        let over = self.pending[i].over.as_deref().expect("an overloaded use");
+        Over {
+            id: over.id,
+            name: over.name.clone(),
+            within: over.within.clone(),
+            cands: over.cands.clone(),
+            order: None,
+            effect: over.effect.clone(),
+            closed: over.closed,
+            shaped: over.shaped,
+            done: over.done,
+        }
+    }
+
+    fn no_fit(&mut self, i: usize) -> String {
+        let over = self.over_at(i);
         let all: Vec<usize> = (0..over.cands.len()).collect();
         format!(
-            "No {} takes {}: there are {}",
+            "No {} fits {}{}: there are {}",
             Checker::source_name(&over.name),
-            self.show_stack(&over.effect.input),
+            self.show(&Type::func(over.effect.clone())),
+            Checker::where_(&over),
             self.cand_list(&over, &all)
         )
     }
 
     fn ambiguous(&mut self, i: usize, which: &[usize]) -> String {
-        let over = self.pending[i].over.as_deref().expect("an overloaded use").clone();
+        let over = self.over_at(i);
         format!(
-            "Cannot tell which {} is meant for {}: {} fit and none of them is more specific than the others",
+            "Cannot tell which {} is meant{} for {}: {} fit and none of them is more specific than the others",
             Checker::source_name(&over.name),
+            Checker::where_(&over),
             self.show_stack(&over.effect.input),
             self.cand_list(&over, which)
         )
     }
 
     fn undecided(&mut self, i: usize) -> String {
-        let over = self.pending[i].over.as_deref().expect("an overloaded use").clone();
+        let over = self.over_at(i);
         let all: Vec<usize> = (0..over.cands.len()).collect();
         format!(
-            "Cannot tell which {} is meant ({}); declare the type of the value",
+            "Cannot tell which {} is meant{} ({}); declare the type of the value",
             Checker::source_name(&over.name),
+            Checker::where_(&over),
             self.cand_list(&over, &all)
         )
     }
 
-    /// Settles the overloaded uses that can be, among those met since the
-    /// innermost set of words being inferred was begun.
+    /// Settles the overloaded uses that can be now, among those met since
+    /// the innermost set of words being inferred was begun: the ones that
+    /// something has been found out about, in the order they were met, and
+    /// again for as long as settling one finds something out about another.
     fn settle_overloads(&mut self) -> Check<()> {
-        let floor = self.pend_floor.last().copied().unwrap_or(0);
-        loop {
-            let mut any = false;
-            let mut i = floor;
-            while i < self.pending.len() {
-                if matches!(&self.pending[i].over, Some(over) if !over.done) {
-                    match self.decide_use(i, false)? {
-                        Verdict::Pick(k) => {
-                            self.commit(i, k)?;
-                            any = true;
-                        }
-                        Verdict::NoFit => return Err(self.no_fit(i)),
-                        Verdict::Wait(could) => any |= self.improve(i, &could)?,
-                        // (told at the end of the code the use is in)
-                        Verdict::Ambiguous(_) => {}
+        self.note_bound();
+        let first = self.pend_floor.last().map_or(0, |floor| floor.1);
+        while self.dirty.range(first..).next().is_some() {
+            let mut from = first;
+            while let Some(&id) = self.dirty.range(from..).next() {
+                self.dirty.remove(&id);
+                from = id + 1;
+                // (a number that no use on the list has any more is dropped)
+                let i = match self.over_at.get(&id) {
+                    Some(&i) if matches!(self.pending.get(i).and_then(|p| p.over.as_deref()), Some(o) if o.id == id && !o.done) => i,
+                    _ => continue,
+                };
+                match self.decide_use(i, false) {
+                    Verdict::Pick(k) => self.commit(i, k)?,
+                    Verdict::Wait(could) => {
+                        self.improve(i, &could)?;
                     }
+                    Verdict::NoFit => return Err(self.no_fit(i)),
+                    // (told at the end of the code the use is in)
+                    Verdict::Ambiguous(_) => {}
                 }
-                i += 1;
+                self.note_bound();
             }
-            if !any {
-                return Ok(());
+        }
+        Ok(())
+    }
+
+    /// Notes where on the list the overloaded uses from `mark` on are,
+    /// after some before them have been taken off it.
+    fn place_overs(&mut self, mark: usize) {
+        for i in mark..self.pending.len() {
+            if let Some(over) = &self.pending[i].over {
+                self.over_at.insert(over.id, i);
             }
         }
     }
@@ -3453,17 +3857,20 @@ impl Checker {
         let mut blind = Vec::new();
         for name in names {
             if !name.contains(':') {
+                // what the name means everywhere
                 if let Some(types) = self.declared.shared.get(name).cloned() {
                     cands.extend(types.into_iter().map(|t| (Cand::Field(t), name.clone())));
                     continue;
                 }
                 if self.lookup(name).is_none() {
                     if name == SIZE {
-                        cands.push((Cand::Size(false), name.clone()));
-                        cands.push((Cand::Size(true), name.clone()));
+                        for coll in [Coll::Tuple, Coll::Vector, Coll::Map] {
+                            cands.push((Cand::Size(coll), name.clone()));
+                        }
                     } else if name == ITER {
-                        cands.push((Cand::Iter(false), name.clone()));
-                        cands.push((Cand::Iter(true), name.clone()));
+                        for coll in [Coll::Vector, Coll::Map] {
+                            cands.push((Cand::Iter(coll), name.clone()));
+                        }
                     }
                     continue;
                 }
@@ -3480,15 +3887,14 @@ impl Checker {
             }
             cands.push((Cand::Bound(b), name.clone()));
         }
-        self.stats[0] += 1;
         if !blind.is_empty() {
             // nothing is known yet of what one of them takes: this pass is
             // only to find that out
             self.blind.extend(blind);
-            self.stats[3] += 1;
             let (i, o) = (self.fresh(), self.fresh());
             return Ok(FuncType { input: bare(&i), output: bare(&o) });
         }
+        let (order, open) = self.order(&cands, &source);
         if let Some(written) = &w.ty {
             // a type written for the use is what it is chosen by
             let declared = self.annot(Some(written), &mut HashMap::new())?;
@@ -3497,11 +3903,12 @@ impl Checker {
                 Type::Forall(p) => p.body.input.clone(),
                 _ => bare(&self.fresh()),
             };
-            self.stats[4] += 1;
-            return match self.decide(&cands, &source, &ctx, None, true, true, false) {
+            let mut met = Vec::new();
+            return match self.decide(&cands, &source, &order, &ctx, None, true, true, false, &mut met) {
                 Verdict::Pick(k) => {
                     self.resolved.insert(w.val.clone(), cands[k].1.clone());
-                    Ok(self.cand_effect(&cands[k].0, &source, None))
+                    let top = self.top_item(&ctx);
+                    Ok(self.cand_effect(&cands[k].0, &source, None, top.as_ref()))
                 }
                 Verdict::NoFit => Err(format!(
                     "No {} takes {}, as the type written for it says",
@@ -3512,7 +3919,8 @@ impl Checker {
             };
         }
         // what all the candidates have in common is known at once
-        let effects: Vec<FuncType> = cands.iter().map(|(c, _)| self.cand_effect(c, &source, None)).collect();
+        let effects: Vec<FuncType> =
+            cands.iter().map(|(c, _)| self.cand_effect(c, &source, None, None)).collect();
         let shape = |c: &Checker, f: &FuncType| {
             let (i, o) = (c.sprune(&f.input), c.sprune(&f.output));
             (i.top.len(), if i.row == o.row { Some(o.top.len()) } else { None })
@@ -3529,14 +3937,29 @@ impl Checker {
             _ => bare(&self.fresh()),
         };
         let effect = FuncType { input, output };
-        let over = Over { name: w.val.clone(), cands, effect: effect.clone(), closed: false, shaped, done: false };
+        let id = self.uses;
+        self.uses += 1;
+        let over = Over {
+            id,
+            name: w.val.clone(),
+            within: self.defining.last().cloned(),
+            cands: Rc::new(cands),
+            order: if open { None } else { Some(Rc::new(order)) },
+            effect: effect.clone(),
+            closed: false,
+            shaped,
+            done: false,
+        };
         self.pending.push(Pending {
             taken: Taken::Over,
             from: Type::func(effect.clone()),
             to: Type::atom("num"),
             over: Some(Box::new(over)),
         });
+        self.over_at.insert(id, self.pending.len() - 1);
         self.waiting += 1;
+        self.dirty.insert(id);
+        self.open.insert(id);
         Ok(effect)
     }
 
@@ -3556,6 +3979,16 @@ impl Checker {
         if self.pending.len() <= mark {
             return Ok(());
         }
+        if self.uses > 0 {
+            // (the overloaded uses that were settled as they were met go at
+            // once: there may be many)
+            let mut rest = self.pending.split_off(mark);
+            rest.retain(|use_| !matches!(&use_.over, Some(over) if over.done));
+            self.pending.append(&mut rest);
+            if self.pending.len() <= mark {
+                return Ok(());
+            }
+        }
         // (settling one can make the type of another known)
         loop {
             let mut settled = false;
@@ -3567,10 +4000,15 @@ impl Checker {
                         continue;
                     }
                     let closed = last || over.closed || self.row_closes(&over.effect.input);
+                    let id = over.id;
                     if let Some(over) = &mut self.pending[i].over {
                         over.closed = closed;
                     }
-                    match self.decide_use(i, false)? {
+                    if closed {
+                        self.open.remove(&id);
+                    }
+                    self.dirty.remove(&id);
+                    match self.decide_use(i, false) {
                         Verdict::Pick(k) => {
                             self.commit(i, k)?;
                             self.pending.remove(i);
@@ -3664,14 +4102,16 @@ impl Checker {
                 self.solve(Job::Relate(actual, to, Relation::Subsume))?;
             }
             if !settled && last {
-                // the first overloaded use that is still waiting
+                // Nothing more will be known.  The first overloaded use
+                // still waiting that has one takes the most specific of the
+                // candidates that could fit, and what that tells is looked
+                // into before the next one is given the same.
                 let mut defaulted = false;
                 for i in mark..self.pending.len() {
                     if self.pending[i].over.is_some() {
-                        if let Verdict::Pick(k) = self.decide_use(i, true)? {
+                        if let Verdict::Pick(k) = self.decide_use(i, true) {
                             self.commit(i, k)?;
                             self.pending.remove(i);
-                            self.stats[3] += 1000;
                             defaulted = true;
                             break;
                         }
@@ -3684,6 +4124,9 @@ impl Checker {
             if !settled {
                 break;
             }
+        }
+        if self.waiting > 0 {
+            self.place_overs(mark);
         }
         if let (true, Some(use_)) = (last, self.pending.get(mark)) {
             if let Some(i) = (mark..self.pending.len()).find(|&i| self.pending[i].over.is_some()) {
@@ -3746,7 +4189,7 @@ impl Checker {
         let (bindings, argtypes) = self.scope_bindings(scope, bound)?;
         let mark = self.scopes.mark();
         self.scopes.enter(bindings);
-        frames.push(Frame::Scope { kind: scope.kind, argtypes, mark });
+        frames.push(Frame::Scope { kind: scope.kind, argtypes, mark, fields: self.uses });
         Ok(Step::Enter(scope.body.as_deref()))
     }
 
@@ -3914,8 +4357,8 @@ impl Checker {
                 }
                 Ok(Step::Return(acc))
             }
-            Frame::Scope { kind, argtypes, mark } => {
-                let effect = self.scope_exit(kind, argtypes, effect(value))?;
+            Frame::Scope { kind, argtypes, mark, fields } => {
+                let effect = self.scope_exit(kind, argtypes, effect(value), fields)?;
                 self.scopes.leave(mark);
                 Ok(Step::Return(effect))
             }
@@ -4021,7 +4464,9 @@ impl Checker {
             }
             Frame::Component(mut component) => {
                 component.types.push(effect(value));
-                if let Some(&(quote, _)) = component.members.get(component.types.len()) {
+                self.defining.pop();
+                if let Some(&(quote, binder)) = component.members.get(component.types.len()) {
+                    self.defining.push(binder.args[0].val.clone());
                     frames.push(Frame::Component(component));
                     return self.enter_scope(quote, None, frames);
                 }
@@ -4032,7 +4477,6 @@ impl Checker {
                             self.guessing.pop();
                         }
                         self.pend_floor.pop();
-                        self.stats[5] = self.stats[5].max(component.passes + 1);
                         for (_, binder) in &component.members {
                             self.unknown.remove(&binder.args[0].val);
                         }
@@ -4078,7 +4522,13 @@ impl Checker {
                             .filter(|(i, _)| component.guesses[*i].is_some())
                             .map(|(_, (_, b))| b.args[0].val.split(':').next().unwrap_or(""))
                             .collect();
-                        let limit = std::env::var("PARLES_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.overloads.is_empty() { RECURSION_PASSES } else { 2 * RECURSION_PASSES });
+                        // (a pass in which overloaded references were left
+                        // open found less than a pass does otherwise)
+                        let limit = if self.overloads.is_empty() {
+                            RECURSION_PASSES
+                        } else {
+                            2 * RECURSION_PASSES
+                        };
                         if component.passes == limit {
                             return Err(format!(
                                 "Cannot infer a type for the recursive word(s) {}; declare one",
@@ -4608,7 +5058,7 @@ impl Checker {
                 guesses[i] = Some((vars, body));
             }
         }
-        self.pend_floor.push(self.pending.len());
+        self.pend_floor.push((self.pending.len(), self.uses));
         Ok(Component {
             members,
             sigs,
@@ -4636,7 +5086,13 @@ impl Checker {
         // each pass starts again from the substitution as it was on entry
         self.undo(component.entry);
         self.pending.truncate(component.fields);
+        // (the overloaded uses of the pass before are gone)
         self.waiting = self.pending.iter().filter(|p| matches!(&p.over, Some(o) if !o.done)).count();
+        if let Some(&(_, first)) = self.pend_floor.last() {
+            self.dirty.split_off(&first);
+            self.open.split_off(&first);
+        }
+        self.defining.push(component.members[0].1.args[0].val.clone());
         for (i, (_, binder)) in component.members.iter().enumerate() {
             if component.sigs[i].is_none() {
                 if component.passes == 0 {
@@ -4843,8 +5299,9 @@ enum Frame<'a> {
     /// infer, and the effect of those before it; `began` is for the member
     /// under way, if it is to be joined to them (see "High stacks").
     Seq { items: Vec<&'a Node>, next: usize, acc: FuncType, began: Option<Began> },
-    /// A scope, whose body is being inferred.
-    Scope { kind: ScopeKind, argtypes: Vec<Type>, mark: Mark },
+    /// A scope, whose body is being inferred.  `fields` is how many
+    /// overloaded uses there had been before it.
+    Scope { kind: ScopeKind, argtypes: Vec<Type>, mark: Mark, fields: usize },
     /// A quote literal, whose scope is being inferred.  `fields` is how
     /// many uses of shared field names were unsettled before it.
     Quote { fields: usize },
@@ -5250,11 +5707,15 @@ pub fn show(t: &FuncType) -> String {
 /// names and the declared types.  The words that the parser put after the
 /// statements of a program are replaced by nothing, and its call of `main`
 /// by the call, if the program has a `main` to call, which is also returned.
+///
+/// `overloads` is what `alphavary` found: the references that several words
+/// could be meant by.  Each is replaced by the name of the word it means.
 pub fn typecheck(
     node: &mut Option<Node>,
     env: &Rc<Env>,
     data: &Data,
     forward: &[(String, Type)],
+    overloads: Overloads,
 ) -> Result<(FuncType, bool), Error> {
     let mut checker = Checker::new();
     checker.builtins = Some(if data.is_empty() {
@@ -5262,7 +5723,7 @@ pub fn typecheck(
     } else {
         checker.declare(data, env).map_err(Error::Type)?
     });
-    crate::alphavary::OVERLOADS.with(|o| checker.overloads = o.borrow().clone());
+    checker.overloads = overloads;
     for (placeholder, cands) in &checker.overloads {
         for cand in cands {
             checker.over_by_cand.entry(cand.clone()).or_default().push(placeholder.clone());
@@ -5348,18 +5809,6 @@ pub fn typecheck(
     }
     // (freed without recursion: see `Chunk`)
     drop(Chunk(records));
-    if std::env::var_os("PARLES_OVL_STATS").is_some() {
-        let s = checker.stats;
-        eprintln!(
-            "OVLSTATS uses {} decisions {} settled {} blind {} annotated {} passes {}",
-            s[0], s[1], s[2], s[3], s[4], s[5]
-        );
-        let mut all: Vec<_> = checker.resolved.iter().collect();
-        all.sort();
-        for (k, v) in all {
-            eprintln!("OVLPICK {} {}", k, v);
-        }
-    }
     if let Some(node) = node {
         set_types(node, &types, &checker.resolved, checker.entry.as_deref()).map_err(Error::Type)?;
     }

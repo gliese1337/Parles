@@ -1,0 +1,42 @@
+#; "Several words of one name: each use is the one that fits."
+
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type tree {leaf num | node (list tree)};
+#type point {x : num  y : num};
+
+\show [n : num -> "%d" n];
+\show [s : str -> s];
+\show [p : point -> "(%s, %s)" (show p.x) show p.y];
+\show [b : bool -> if b ["yes"] ["no"]];
+
+#; "words of one name that use each other"
+\sum [#match {leaf [n -> n] | node [kids -> sum kids]}];
+\sum [#match {nil [0] | cons [h t -> + sum h sum t]}];
+
+#; "a built-in word and a constructor are words of their names too"
+\+ [a : str b : str -> "%s%s" a b];
+\point [s : str -> point length s length s];
+
+#; "different numbers of arguments"
+\area [r -> * 3 * r r];
+\area [w h -> * w h];
+
+#; "a word for anything, and the special case"
+\kind [x -> "something"];
+\kind [n : num -> "a number"];
+
+print show 5;
+print show "five";
+print show point 1 2;
+print show point "ab";
+print show = 1 1;
+print show sum node cons leaf 1 cons node (cons leaf 2 cons leaf 3 nil) nil;
+print + "over" "loaded";
+print show + 1 2;
+print show area 3 4;
+print show + (area 3) 4;
+print kind 5;
+print kind "five";
+print kind : (A any -> A str) 5;
+\twice [x -> + show x show x];
+print twice 4
