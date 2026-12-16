@@ -32,6 +32,9 @@ SHAPES = {
     'blocks':        ('{{{1}}}', lambda n: '{' * n + '1' + '}' * n),
     'parens':        ('(((1)))', lambda n: '(' * n + '1' + ')' * n),
     'mixed':         ('[{([{(1)}])}]', lambda n: '[{(' * n + '1' + ')}]' * n),
+    'tuples':        ('#(#(#(1)))', lambda n: '#(' * n + '1' + ')' * n),
+    'vectors':       ('#[#[#[1]]]', lambda n: '#[' * n + '1' + ']' * n),
+    'maps':          ('#{1 #{1 #{1 1}}}', lambda n: '#{1 ' * n + '1' + '}' * n),
     'block-first':   ('a block that runs first in its line: + 1 {+ 1 {0}}', lambda n: '+ 1 {' * n + '0' + '}' * n),
     'block-last':    ('a block that runs last in its line: {{1} 1} 1', lambda n: '{' * n + '1' + '} 1' * n),
     # ---- quotes that run

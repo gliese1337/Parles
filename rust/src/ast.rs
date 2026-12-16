@@ -39,6 +39,33 @@ pub enum ScopeKind {
     /// The value of a field in `#struct name {field : value}`: runs in
     /// place, may not reach below itself and leaves exactly one value.
     Value,
+    /// `#(...)`: runs in place, may not reach below itself, and what it
+    /// leaves is made into one value, a tuple.
+    Tuple,
+    /// `#[...]`: likewise, a vector; the values all have one type.
+    Vector,
+    /// `#{...}`: likewise, a map; the values are keys and what they stand
+    /// for, by turns.
+    Map,
+}
+
+impl ScopeKind {
+    /// Is this the contents of a literal, `#(...)`, `#[...]` or `#{...}`?
+    pub fn literal(self) -> bool {
+        matches!(self, ScopeKind::Tuple | ScopeKind::Vector | ScopeKind::Map)
+    }
+
+    /// The brackets of a literal, as messages show them.
+    pub fn brackets(self) -> &'static str {
+        match self {
+            ScopeKind::Quote => "[ ]",
+            ScopeKind::Paren => "( )",
+            ScopeKind::Block | ScopeKind::Value => "{ }",
+            ScopeKind::Tuple => "#( )",
+            ScopeKind::Vector => "#[ ]",
+            ScopeKind::Map => "#{ }",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -364,6 +391,12 @@ pub enum Flat {
     Pop(Word),
     /// Push a function.
     Func(Func),
+    /// The start of a literal, `#(`, `#[` or `#{`: what is on the stack now
+    /// is not part of it.
+    Mark,
+    /// The end of that literal: everything put on the stack since the mark
+    /// is taken off and made into one value.
+    Collect(ScopeKind),
     /// Take a value of a declared type off the stack and run the arm for
     /// its constructor.
     Match(Vec<FlatArm>),

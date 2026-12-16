@@ -1,0 +1,33 @@
+#; "Tuples, vectors and maps."
+
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type point {x : num y : num};
+
+\origin [#(0 0)];
+\square [n -> #[n * n n]];
+\squares [n -> if = n 0 [nil] [cons square n squares - n 1]];
+\yes [b -> if b ["yes"] ["no"]];
+
+print yes = origin #(0 0);
+print yes = square 3 #[3 9];
+print yes = #{"one" 1 "two" 2} #{"two" 2 "one" 1};
+print yes = #{"one" 1} #{"one" 2};
+print yes = #[] #[1];
+
+\names : (map num str) #{
+    3 "three"
+    1 "one"
+    2 "%s%s" "t" "wo"
+};
+\nothing : (vec (tuple num str)) #[];
+\rows #[
+    #(1 "a" point 1 2);
+    #(2 "b" point 3 4)
+];
+
+squares 3;
+names;
+nothing;
+rows;
+#{#(1 2) #[origin] #(0 0) #[]};
+#(#[#{}])

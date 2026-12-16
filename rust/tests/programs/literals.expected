@@ -1,0 +1,6 @@
+yes
+yes
+yes
+no
+no
+Final Stack: [#(#[#{}]), #{#(0 0) #[] #(1 2) #[#(0 0)]}, #[#(2 'b' (point 3 4)) #(1 'a' (point 1 2))], #[], #{1 'one' 2 'two' 3 'three'}, (cons #[3 9] (cons #[2 4] (cons #[1 1] nil)))]

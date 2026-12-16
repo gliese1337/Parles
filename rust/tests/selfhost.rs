@@ -58,6 +58,7 @@ fn compiles_programs_as_parlesc_does() {
         r#"#type (list 'a) {nil | cons 'a (list 'a)}; \len [#match {nil [0] | cons [h t -> + 1 len t]}]; len cons "a" nil"#,
         r#"#type point {x : num y : num}; #type size {x : num y : num}; \p #struct point {y : 4 x : 3}; "%d %s" p.x "λ→""#,
         r"\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; ap [+ 1]",
+        r#"\pair [a b -> #(a b)]; #[pair 1 "s"]; #{"k" #[1 2] "j" #[]} : (map str (vec num)); #()"#,
         // rejected: by the parser, by the declarations, by the type checker
         "[1",
         r#""%q""#,
@@ -69,6 +70,14 @@ fn compiles_programs_as_parlesc_does() {
         "#type shape {circle r : num | empty}; #match {circle [r -> r]} empty",
         r"\f [n -> if = n 0 [] [1 f - n 1]]; f 3",
         "undefined 1",
+        "#[1 2)",
+        "#(x -> x)",
+        "#type vec {v}; 1",
+        r#"#[1 "s"]"#,
+        "#{1 2 3}",
+        "5 #(drop)",
+        "[f -> #[call f]]",
+        "[v : (vec num str) -> v]",
     ];
     for src in programs.iter().map(|p| p.as_str()).chain(also) {
         assert_eq!(selfhosted(&compiler, src), native(src), "{}", src);

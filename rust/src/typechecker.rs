@@ -31,7 +31,7 @@
 //! where a less polymorphic one is wanted but not the reverse.
 
 use crate::ast::{flat, islet, letchain, node_id, Arm, Lit, Match, Node, Scope, ScopeKind, SeqKind};
-use crate::data::{Data, BUILTIN_TYPES};
+use crate::data::{builtin_app, Data, BUILTIN_TYPES};
 use crate::format::{self, ArgType};
 use crate::types::{FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet};
 use crate::Error;
@@ -1455,6 +1455,9 @@ impl Checker {
     fn named(&self, name: &str, args: usize) -> Check<bool> {
         let params = if BUILTIN_TYPES.contains(&name) {
             0
+        } else if let Some(params) = builtin_app(name) {
+            // (a tuple is of any number of types)
+            params.unwrap_or(args)
         } else {
             match self.declared.numbers.get(name) {
                 Some(&number) => self.declared.types[number].params.len(),
@@ -1807,6 +1810,10 @@ impl Checker {
         if kind == ScopeKind::Paren && !inp.top.is_empty() {
             return Err("Paren bodies cannot require arguments".to_string());
         }
+        if kind.literal() {
+            debug_assert!(argtypes.is_empty(), "a literal binds nothing");
+            return self.collect(kind, inp, &body.output);
+        }
         if kind == ScopeKind::Value {
             if !inp.top.is_empty() {
                 return Err("#struct: the value of a field cannot take arguments from outside it"
@@ -1820,6 +1827,68 @@ impl Checker {
         inp.top.extend(argtypes.into_iter().rev());
         body.input = inp;
         Ok(body)
+    }
+
+    /// The effect of a literal `#(...)`, `#[...]` or `#{...}`, whose
+    /// contents take `inp` and leave `out`: it takes nothing and leaves one
+    /// value, made of everything the contents leave.
+    ///
+    /// How many values that is has to be known here, since it is part of the
+    /// type of a tuple, and decides whether a map has a value for each key.
+    /// Each value is taken as a plain value is by a variable: a quote in a
+    /// literal has one type, like one that `dup` has moved.
+    fn collect(&mut self, kind: ScopeKind, inp: StackType, out: &StackType) -> Check<FuncType> {
+        let lit = kind.brackets();
+        if !inp.top.is_empty() {
+            return Err(format!("{}: the contents cannot take arguments from outside the brackets", lit));
+        }
+        let out = self.sprune(out);
+        if out.row != inp.row {
+            return Err(format!(
+                "{}: cannot tell how many values the contents leave; declare a type for the code \
+                 that leaves them",
+                lit
+            ));
+        }
+        // the values, the top one (the first written) first
+        let mut items = Vec::with_capacity(out.top.len());
+        for found in out.top.iter().rev() {
+            let item = Type::Var(self.fresh());
+            self.solve(Job::Relate(found.clone(), item.clone(), Relation::Subsume))?;
+            items.push(item);
+        }
+        let ty = match kind {
+            ScopeKind::Tuple => Type::app("tuple", items),
+            ScopeKind::Vector => {
+                let of = Type::Var(self.fresh());
+                for item in items {
+                    self.solve(Job::Relate(item, of.clone(), Relation::Unify)).map_err(|e| {
+                        format!("{}: the values must all have the same type ({})", lit, e)
+                    })?;
+                }
+                Type::app("vec", vec![of])
+            }
+            ScopeKind::Map => {
+                if items.len() % 2 != 0 {
+                    return Err(format!(
+                        "{}: the contents must leave a value for each key, and leave {} value{}",
+                        lit,
+                        items.len(),
+                        if items.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                let (key, value) = (Type::Var(self.fresh()), Type::Var(self.fresh()));
+                for (i, item) in items.into_iter().enumerate() {
+                    let (of, what) = if i % 2 == 0 { (&key, "keys") } else { (&value, "values") };
+                    self.solve(Job::Relate(item, of.clone(), Relation::Unify)).map_err(|e| {
+                        format!("{}: the {} must all have the same type ({})", lit, what, e)
+                    })?;
+                }
+                Type::app("map", vec![key, value])
+            }
+            _ => unreachable!("not a literal"),
+        };
+        Ok(FuncType { input: bare(&inp.row), output: StackType { row: inp.row, top: vec![ty] } })
     }
 
     /// The stack effect of a literal or a word.

@@ -35,11 +35,11 @@ Each writes one program per line and is repeatable from its seed.
 |---|---|---|
 | `gen_typed.py COUNT SEED [RECURSIVE]` | well-typed programs in which every expression is a number: closures capturing variables from several levels out, words with arguments, curried functions, blocks, polymorphic words used at two types, recursive words with further words defined inside | 60% |
 | `gen_loose.py COUNT SEED` | the same kinds of thing put together without regard to types, with type declarations | 9% |
-| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared`, `apart` and `growing` are built in; an old compiler needs a memory limit for `growing`: `ulimit -v`) | 10% |
+| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared`, `apart`, `literals` and `growing` are built in; an old compiler needs a memory limit for `growing`: `ulimit -v`) | 10% |
 | `gen_apart.py COUNT SEED [DEPTH]` | well-typed programs of recursive words inside recursive words, DEPTH deep (default 5), whose inner words use the arguments, values and words of the ones around them and call them: what the types kept for such words are tested with. Keep DEPTH under 8 for a compiler from before those | 50–70% |
 | `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the type test cases and the programs in `../tests`; reads them from the Python implementation's directory | 8% |
 | `gen_comments.py PROGRAMS SEED` | the programs of a file with `#;`, operators and brackets put in at random | 6% |
-| `gen_soup.py COUNT SEED` | random token sequences, for parsers | 20% parse |
+| `gen_soup.py COUNT SEED [literals]` | random token sequences, for parsers; with `literals`, the brackets `#(`, `#[` and `#{` among them | 20% parse |
 | `gen_data.py COUNT SEED [typed\|fields]` | programs with declared types: built by type over a fixed set of declarations (`typed`), or mutations and splices of seed programs about fields that several types have (`fields`) | 50%, 16% |
 
 The first is the test of the code generator and the machine, since its programs compile and
@@ -84,6 +84,9 @@ python3 tools/fuzz/gen_data.py 8000 2 fields > fields.txt
 python3 tools/fuzz/sound.py target/debug/examples/typeof target/release/parlesvm typed.txt
 python3 tools/fuzz/sound.py target/debug/examples/typeof target/release/parlesvm fields.txt
 ```
+
+For tuples, vectors and maps the programs are `gen_mutate.py COUNT SEED literals` (about one in
+eight compiles and runs).
 
 The programs have to run to be of use, so the generator matters more here than for `diff.py`:
 of 14,000 programs from the two modes of `gen_data.py`, about 4,500 compile and run.

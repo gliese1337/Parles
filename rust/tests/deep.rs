@@ -449,3 +449,48 @@ fn many_types() {
     let decls = lines(N, |i| format!("#type t{} {{c{} f{} : num g : num}}", i, i, i));
     assert_eq!(exec_types(format!("{};\ng c0 1 2; g c{} 3 4", decls, N - 1), false), "[4, 2]");
 }
+
+// ---------------------------------------------------------------- literals
+
+/// Tuples in tuples, vectors in vectors and maps in maps, as deep as it
+/// goes: compiled, run, shown and freed, none of it by recursion.
+#[test]
+fn nested_literals_run() {
+    for (open, close) in [("#(", ")"), ("#[", "]"), ("#{1 ", "}")] {
+        let shown = exec_types(levels(open, "7", close), true);
+        assert_eq!(shown, (LEVELS * (open.len() + close.len()) + "[7]".len()).to_string(), "{}", open);
+    }
+    // a type as deep, written out and checked against the value
+    let (ty, value) = (levels("(vec ", "num", ")"), levels("#[", "7", "]"));
+    assert_eq!(exec(format!("\\v : {} {}; 1", ty, value)), "[1]");
+    let message = compile_error(format!("\\v : {} {}; 1", ty, levels("#[", "\"s\"", "]")));
+    assert_eq!(message, "Type error: Cannot unify str with num");
+}
+
+/// Values as deep are compared, and put in order as the keys of a map.
+#[test]
+fn nested_literals_are_compared() {
+    let deep = |inside: &str| levels("#[", inside, "]");
+    let src = format!(
+        "\\a {}; \\b {}; \\c {};\n= a b = a c drop #{{a 1 c 2 b 3}}",
+        deep("7"),
+        deep("7"),
+        deep("8")
+    );
+    assert_eq!(exec(src), "[1, 0]");
+}
+
+/// A vector of many items, and a map of as many keys written in no order.
+/// (Not of N: the type of a stack n values high has n items, and inference
+/// copies them at every step, so a literal of n values takes time and
+/// memory that grow with the square of n, as `1 1 1 ...` does.)
+#[test]
+fn long_literals_run() {
+    const ITEMS: usize = 1_000;
+    let items: String = (0..ITEMS).map(|i| format!("{} ", (i * 7919) % 10_007)).collect();
+    let shown = exec_types(format!("= #[{}] #[{}]", items, items), false);
+    assert_eq!(shown, "[1]");
+    let pairs: String = (0..ITEMS).map(|i| format!("{} {} ", (i * 7919) % 10_007, i)).collect();
+    let back: String = (0..ITEMS).rev().map(|i| format!("{} {} ", (i * 7919) % 10_007, i)).collect();
+    assert_eq!(exec_types(format!("= #{{{}}} #{{{}}}", pairs, back), false), "[1]");
+}

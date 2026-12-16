@@ -15,6 +15,8 @@
 //! The words that begin with `#` and are syntax (`#type`, `#struct`,
 //! `#match`, `#else`) are read here too, by the same means: an arm of a
 //! `#match` and the value of a field of a `#struct` are lines like any other.
+//! So are the contents of the literals `#(...)`, `#[...]` and `#{...}`, which
+//! are scopes of three kinds of their own.
 
 use crate::ast::{
     Arm, Build, Field, Lit, Literal, Match, Node, Program, Scope, ScopeKind, SeqKind, TypeDecl,
@@ -44,6 +46,11 @@ enum Tok {
     CloseParen,
     OpenBlock,
     CloseBlock,
+    /// `#(`, `#[` and `#{`: the start of a tuple, a vector and a map.  Each
+    /// ends at the plain closing bracket of its kind.
+    OpenTuple,
+    OpenVector,
+    OpenMap,
     Seq,
     Pipe,
     Method,
@@ -75,6 +82,9 @@ impl fmt::Display for Tok {
             Tok::CloseParen => write!(f, ")"),
             Tok::OpenBlock => write!(f, "{{"),
             Tok::CloseBlock => write!(f, "}}"),
+            Tok::OpenTuple => write!(f, "#("),
+            Tok::OpenVector => write!(f, "#["),
+            Tok::OpenMap => write!(f, "#{{"),
             Tok::Seq => write!(f, ";"),
             Tok::Pipe => write!(f, "|"),
             Tok::Method => write!(f, "."),
@@ -169,6 +179,15 @@ fn tokenize(chars: &str) -> Vec<Tok> {
             continue;
         }
         let stop = match c {
+            // `#(`, `#[` and `#{` are one token each, like `#;`
+            '(' | '[' | '{' if wrd == "#" => {
+                wrd.clear();
+                Some(match c {
+                    '(' => Tok::OpenTuple,
+                    '[' => Tok::OpenVector,
+                    _ => Tok::OpenMap,
+                })
+            }
             '[' => Some(Tok::OpenQuote),
             ']' => Some(Tok::CloseQuote),
             '(' => Some(Tok::OpenParen),
@@ -241,9 +260,9 @@ fn skip_group(toks: &[Tok], open: usize) -> std::result::Result<usize, String> {
     let mut i = open;
     loop {
         let closer = match toks.get(i) {
-            Some(Tok::OpenQuote) => Some(Tok::CloseQuote),
-            Some(Tok::OpenParen) => Some(Tok::CloseParen),
-            Some(Tok::OpenBlock) => Some(Tok::CloseBlock),
+            Some(Tok::OpenQuote | Tok::OpenVector) => Some(Tok::CloseQuote),
+            Some(Tok::OpenParen | Tok::OpenTuple) => Some(Tok::CloseParen),
+            Some(Tok::OpenBlock | Tok::OpenMap) => Some(Tok::CloseBlock),
             _ => None,
         };
         match (closer, toks.get(i)) {
@@ -294,7 +313,14 @@ fn skip_node(toks: &[Tok], i: usize) -> std::result::Result<usize, String> {
         Some(
             Tok::Seq | Tok::Pipe | Tok::Method | Tok::Lambda | Tok::Bind | Tok::Type | Tok::ArgArrow,
         ) => return Ok(i + 1),
-        Some(Tok::OpenQuote | Tok::OpenParen | Tok::OpenBlock) => skip_group(toks, i)?,
+        Some(
+            Tok::OpenQuote
+            | Tok::OpenParen
+            | Tok::OpenBlock
+            | Tok::OpenTuple
+            | Tok::OpenVector
+            | Tok::OpenMap,
+        ) => skip_group(toks, i)?,
         Some(Tok::Unclosed) => return Err("Unclosed String".to_string()),
         Some(tok) => return Err(format!("Nothing to comment out: '#;' before '{}'", tok)),
         None => return Err("Nothing to comment out: '#;' before 'EOF'".to_string()),
@@ -496,9 +522,9 @@ impl FuncFrame {
 /// ended its last line.
 fn scope(kind: ScopeKind, args: Vec<Node>, body: Line, tok: &Tok) -> Result<Node> {
     let (close, shown) = match kind {
-        ScopeKind::Quote => (Tok::CloseQuote, ']'),
-        ScopeKind::Paren => (Tok::CloseParen, ')'),
-        ScopeKind::Block | ScopeKind::Value => (Tok::CloseBlock, '}'),
+        ScopeKind::Quote | ScopeKind::Vector => (Tok::CloseQuote, ']'),
+        ScopeKind::Paren | ScopeKind::Tuple => (Tok::CloseParen, ')'),
+        ScopeKind::Block | ScopeKind::Value | ScopeKind::Map => (Tok::CloseBlock, '}'),
     };
     if *tok != close {
         return syntax(format!("Expected '{}', saw '{}'", shown, tok));
@@ -844,6 +870,12 @@ impl Parser {
                     }
                 };
                 match (wait, ended.end(&tok)) {
+                    (Wait::Scope { kind, args: None }, Line::Args(_)) if kind.literal() => {
+                        return syntax(format!(
+                            "Unexpected '->': {} is a literal and has no arguments",
+                            kind.brackets()
+                        ));
+                    }
                     (Wait::Scope { kind, args: None }, Line::Args(args)) => {
                         // that was the argument list; the body is next
                         let wait = Wait::Scope { kind, args: Some(args) };
@@ -977,10 +1009,18 @@ impl Parser {
                     .items
                     .push(Node::Literal(Literal { val: Lit::Num(n), ty: None })),
                 Tok::Str(s) => line.items.push(string(&s)?),
-                Tok::OpenQuote | Tok::OpenParen | Tok::OpenBlock => {
+                Tok::OpenQuote
+                | Tok::OpenParen
+                | Tok::OpenBlock
+                | Tok::OpenTuple
+                | Tok::OpenVector
+                | Tok::OpenMap => {
                     let kind = match tok {
                         Tok::OpenQuote => ScopeKind::Quote,
                         Tok::OpenParen => ScopeKind::Paren,
+                        Tok::OpenTuple => ScopeKind::Tuple,
+                        Tok::OpenVector => ScopeKind::Vector,
+                        Tok::OpenMap => ScopeKind::Map,
                         _ => ScopeKind::Block,
                     };
                     let wait = Wait::Scope { kind, args: None };

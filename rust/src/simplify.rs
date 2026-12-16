@@ -22,8 +22,11 @@ fn hoist(node: Option<Node>) -> (Option<Node>, Vec<Word>) {
                 around.push((kind, right));
                 node = Some(left);
             }
-            // (the value of a field stays a scope: it is checked as one)
-            Some(Node::Scope(s)) if s.kind != ScopeKind::Quote && s.kind != ScopeKind::Value => {
+            // (the value of a field stays a scope: it is checked as one;
+            // so do the contents of a literal)
+            Some(Node::Scope(s))
+                if s.kind != ScopeKind::Quote && s.kind != ScopeKind::Value && !s.kind.literal() =>
+            {
                 let (_, bound, body) = s.into_parts();
                 args.extend(bound);
                 node = body;
@@ -60,6 +63,10 @@ pub fn merge(node: Node) -> Node {
                 tasks.push(Task::Visit(right));
                 tasks.push(Task::Visit(left));
             }
+            // (a literal binds nothing: what a scope that runs first in it
+            // binds would come from outside it, which the type checker is
+            // to find)
+            Task::Visit(Node::Scope(s)) if s.kind.literal() => done.push(Node::Scope(s)),
             Task::Visit(Node::Scope(s)) => {
                 let (kind, mut args, body) = s.into_parts();
                 let (body, inner) = hoist(body);
@@ -115,6 +122,8 @@ enum Work<'a> {
     ArmEnd,
     /// The end of the `#match`, whose arms are complete.
     MatchEnd(&'a Match),
+    /// The end of a literal.
+    Collect(ScopeKind),
 }
 
 /// A function that is being flattened.
@@ -228,8 +237,14 @@ pub fn flatten(node: Option<&Node>) -> Func {
             Some(Work::Node(Node::Scope(s))) => {
                 // dissolved: its variables are the function's
                 open.body.extend(pops(s));
+                if s.kind.literal() {
+                    // what the contents leave is gathered up after them
+                    open.body.push(Flat::Mark);
+                    open.work.push(Work::Collect(s.kind));
+                }
                 open.work.extend(s.body.as_deref().map(Work::Node));
             }
+            Some(Work::Collect(kind)) => open.body.push(Flat::Collect(kind)),
             Some(Work::Node(Node::Literal(l))) => open.body.push(Flat::Literal(l.val.clone())),
             Some(Work::Node(Node::Match(m))) => {
                 // the arms run in place: their variables are the function's

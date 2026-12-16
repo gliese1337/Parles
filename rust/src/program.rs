@@ -23,6 +23,20 @@
 //! it pops from the stack, and `fail rN` ends the run with the string as the
 //! message.
 //!
+//! `mark` begins a literal and `tup`, `vec` or `map` ends it: the second
+//! makes one value of everything that was pushed since the first and is
+//! still on the stack, the top of the stack being the first item:
+//!
+//! ```text
+//! n = mark
+//! s = mov #2
+//! s = mov #1
+//! s = vec              #[1 2]
+//! ```
+//!
+//! Literals nest, so the machine keeps a list of marks.  For `map` the items
+//! are keys and what they stand for, by turns.
+//!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
 //!
@@ -111,9 +125,18 @@ pub enum Op {
     /// position in the second and ends before the position that is popped
     /// from the stack.
     Slice,
+    /// The start of a literal: note how high the stack is.
+    Mark,
+    /// Make a tuple, a vector or a map of everything put on the stack since
+    /// the last mark that is still noted, which is then forgotten.  The top
+    /// of the stack is the first item; for a map the items are keys and
+    /// what they stand for, by turns.
+    Tup,
+    Vec,
+    Map,
 }
 
-const OPS: [(Op, &str); 29] = [
+const OPS: [(Op, &str); 33] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -143,6 +166,10 @@ const OPS: [(Op, &str); 29] = [
     (Op::Char, "char"),
     (Op::Fail, "fail"),
     (Op::Slice, "slice"),
+    (Op::Mark, "mark"),
+    (Op::Tup, "tup"),
+    (Op::Vec, "vec"),
+    (Op::Map, "map"),
 ];
 
 impl Op {

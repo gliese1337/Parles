@@ -1,11 +1,14 @@
 """Writes random sequences of tokens: brackets, bindings, pipes, method calls, arrows and type
 declarations, some of them then damaged.  Most are syntax errors.  For comparing two parsers:
 
-    python3 gen_soup.py COUNT SEED | sort -u > soup.txt
+    python3 gen_soup.py COUNT SEED [literals] | sort -u > soup.txt
 
-and then the syntax trees or error messages the two builds give for each line (see dump.rs)."""
+and then the syntax trees or error messages the two builds give for each line (see dump.rs).
+With `literals` the brackets of literals, `#(`, `#[` and `#{`, are among the tokens."""
 import random, sys
 rnd = random.Random(int(sys.argv[2]))
+literals = sys.argv[3:4] == ['literals']
+brackets = [('[', ']'), ('(', ')'), ('{', '}')] + ([('#(', ')'), ('#[', ']'), ('#{', '}')] if literals else [])
 atoms = ['a', 'b', 'c', '1', '-2', '"s"', '"%d"', '+', 'dup', 'x', 'y']
 types = ['num', 'str', "'t", 'any', '(A -> A)', '(A num -> A num)', '(forall A . A -> A)', "(forall A 't . A 't -> A)",
          '(A (B -> B num) -> A)', '(A num', '(forall . A -> A)', '(-> A)', "('t -> A)", '(A -> A', '(A (A (A -> A) -> A) (A -> A) -> A)']
@@ -15,7 +18,7 @@ def code(d):
         r = rnd.random()
         if r < 0.30 or d > 4: out.append(rnd.choice(atoms))
         elif r < 0.50:
-            o, c = rnd.choice(['[]', '()', '{}'])
+            o, c = rnd.choice(brackets)
             args = (rnd.sample(['x', 'y', 'z'], rnd.randint(0, 2)) + ['->']) if rnd.random() < 0.4 else []
             out += [o] + args + code(d + 1) + [c]
         elif r < 0.62: out += [rnd.choice(['\\', '!']), rnd.choice(['x', 'f', 'g'])] + ([':', rnd.choice(types)] if rnd.random() < 0.3 else [])
@@ -26,6 +29,7 @@ def code(d):
         else: out.append('->')
     return out
 junk = [';', '|', '.', '\\', '!', ':', '->', '[', ']', '(', ')', '{', '}', 'a', '1', 'forall', 'A', "'t"]
+if literals: junk += ['#(', '#[', '#{', '#;', '#']
 for _ in range(int(sys.argv[1])):
     t = code(0) + code(0)
     if rnd.random() < 0.5:

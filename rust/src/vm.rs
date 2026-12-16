@@ -16,12 +16,19 @@
 //!
 //! A value of a declared type is its constructor and its fields.  Such
 //! values cannot be changed, so they never form a cycle.
+//!
+//! A tuple, a vector and a map are each a list of values (`Group`), which
+//! cannot be changed either.  A map's list is its keys, each followed by
+//! what it stands for, in the order of the keys (see `order`), each key
+//! once: so two maps that are equal are equal item by item, and a key is
+//! found by halving.
 
 use crate::ast::Lit;
 use crate::base64;
 use crate::format::{self, ArgType, Piece};
 use crate::program::{Arg, CtorDef, Dest, Instr, Op, Quotation};
 use std::cell::{OnceCell, RefCell};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
@@ -83,9 +90,9 @@ impl Text {
             None => self.text.get(from..to),
             Some(starts) => {
                 let at = |position: usize| match position.cmp(&starts.len()) {
-                    std::cmp::Ordering::Less => Some(starts[position]),
-                    std::cmp::Ordering::Equal => Some(self.text.len()),
-                    std::cmp::Ordering::Greater => None,
+                    Ordering::Less => Some(starts[position]),
+                    Ordering::Equal => Some(self.text.len()),
+                    Ordering::Greater => None,
                 };
                 self.text.get(at(from)?..at(to)?)
             }
@@ -118,15 +125,77 @@ pub struct Data {
     fields: Vec<Value>,
 }
 
+/// What a `Group` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Shape {
+    Tuple,
+    Vector,
+    Map,
+}
+
+impl Shape {
+    fn open(self) -> &'static str {
+        match self {
+            Shape::Tuple => "#(",
+            Shape::Vector => "#[",
+            Shape::Map => "#{",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Shape::Tuple => ")",
+            Shape::Vector => "]",
+            Shape::Map => "}",
+        }
+    }
+}
+
+/// A tuple, a vector or a map: its items in the order they are written in
+/// (for a map, in the order of its keys, each followed by its value).
+pub struct Group {
+    shape: Shape,
+    items: Vec<Value>,
+}
+
+impl Group {
+    /// Makes a value of the items of a literal, the first written first.
+    fn new(shape: Shape, items: Vec<Value>) -> Result<Group, String> {
+        if shape != Shape::Map {
+            return Ok(Group { shape, items });
+        }
+        if items.len() % 2 != 0 {
+            return Err("map: a key has no value".to_string());
+        }
+        let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(items.len() / 2);
+        let mut items = items.into_iter();
+        while let (Some(key), Some(value)) = (items.next(), items.next()) {
+            pairs.push((key, value));
+        }
+        // in the order of the keys; of two that are equal the one written
+        // first, which was worked out last, stays
+        pairs.sort_by(|a, b| order(&a.0, &b.0));
+        pairs.dedup_by(|later, first| order(&later.0, &first.0) == Ordering::Equal);
+        let mut items = Vec::with_capacity(pairs.len() * 2);
+        for (key, value) in pairs {
+            items.push(key);
+            items.push(value);
+        }
+        Ok(Group { shape, items })
+    }
+}
+
 // Environments form chains as long as closures are nested, values of
 // declared types hold each other as deep as the program builds them (a list
-// is as deep as it is long), and each can hold the other.  So what is no
-// longer reachable is taken apart from a work list and not by recursion.
+// is as deep as it is long), tuples, vectors and maps likewise, and each
+// can hold the others.  So what is no longer reachable is taken apart from
+// a work list and not by recursion.
 
 /// Something that nothing may refer to any more.
 enum Garbage {
     Env(Rc<Env>),
     Data(Rc<Data>),
+    Group(Rc<Group>),
 }
 
 /// Moves what `value` holds to the work list, if freeing it here would free
@@ -135,12 +204,14 @@ fn detach(value: &mut Value, work: &mut Vec<Garbage>) {
     let last = match value {
         Value::Clos(_, env) => Rc::strong_count(env) == 1,
         Value::Data(data) => Rc::strong_count(data) == 1 && !data.fields.is_empty(),
+        Value::Group(group) => Rc::strong_count(group) == 1 && !group.items.is_empty(),
         _ => false,
     };
     if last {
         match std::mem::replace(value, Value::None) {
             Value::Clos(_, env) => work.push(Garbage::Env(env)),
             Value::Data(data) => work.push(Garbage::Data(data)),
+            Value::Group(group) => work.push(Garbage::Group(group)),
             _ => {}
         }
     }
@@ -170,7 +241,24 @@ fn dismantle(mut work: Vec<Garbage>) {
                     }
                 }
             }
+            Garbage::Group(group) => {
+                if let Ok(mut group) = Rc::try_unwrap(group) {
+                    for value in &mut group.items {
+                        detach(value, &mut work);
+                    }
+                }
+            }
         }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        for value in &mut self.items {
+            detach(value, &mut work);
+        }
+        dismantle(work);
     }
 }
 
@@ -204,6 +292,8 @@ pub enum Value {
     Clos(usize, Rc<Env>),
     /// a value of a declared type
     Data(Rc<Data>),
+    /// a tuple, a vector or a map
+    Group(Rc<Group>),
 }
 
 /// Values print as Python prints them, which is the format of the tests'
@@ -216,15 +306,17 @@ impl fmt::Display for Value {
             Value::Str(s) => write!(f, "{}", &***s),
             Value::Quot(_) => write!(f, "<quotation>"),
             Value::Clos(..) => write!(f, "<closure>"),
-            Value::Data(_) => write!(f, "{}", shown(self)),
+            Value::Data(_) | Value::Group(_) => write!(f, "{}", shown(self)),
         }
     }
 }
 
 /// A value as the final stack shows it: a string quoted, and a value of a
 /// declared type as its constructor followed by its fields, in brackets if
-/// it has any: `(cons 1 (cons 2 nil))`.  (Without recursion: a value can be
-/// as deep as the program made it.)
+/// it has any: `(cons 1 (cons 2 nil))`.  A tuple, a vector and a map are
+/// shown as they are written, `#(1 'a')`, `#[1 2 3]`, `#{'a' 1 'b' 2}`, a
+/// map in the order of its keys.  (Without recursion: a value can be as deep
+/// as the program made it.)
 fn shown(value: &Value) -> String {
     enum Piece<'a> {
         Value(&'a Value),
@@ -246,6 +338,16 @@ fn shown(value: &Value) -> String {
                 for field in data.fields.iter().rev() {
                     work.push(Piece::Value(field));
                     work.push(Piece::Text(" "));
+                }
+            }
+            Piece::Value(Value::Group(group)) => {
+                out.push_str(group.shape.open());
+                work.push(Piece::Text(group.shape.close()));
+                for (i, item) in group.items.iter().enumerate().rev() {
+                    work.push(Piece::Value(item));
+                    if i > 0 {
+                        work.push(Piece::Text(" "));
+                    }
                 }
             }
             Piece::Value(value) => out.push_str(&value.to_string()),
@@ -382,6 +484,17 @@ fn equal(a: &Value, b: &Value) -> bool {
                     false
                 }
             }
+            (Value::Group(a), Value::Group(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    true
+                } else if a.shape == b.shape && a.items.len() == b.items.len() {
+                    // (the items of a map are in the order of its keys)
+                    work.extend(a.items.iter().zip(&b.items));
+                    true
+                } else {
+                    false
+                }
+            }
             (Value::Clos(a, aenv), Value::Clos(b, benv)) => a == b && Rc::ptr_eq(aenv, benv),
             (Value::Quot(a), Value::Quot(b)) => a == b,
             (Value::None, Value::None) => true,
@@ -392,6 +505,70 @@ fn equal(a: &Value, b: &Value) -> bool {
         }
     }
     true
+}
+
+/// The order of two values of one type, which is the order of the keys of a
+/// map.  Two values are `Equal` here exactly if `equal` says they are.
+///
+/// Numbers are in their own order (so false is before true), strings in the
+/// order of their characters' code points, values of a declared type in the
+/// order of their constructors in the declaration and then of their fields,
+/// the first field first; tuples, vectors and maps are in the order of their
+/// lengths and then of their items.  Functions are in an order that holds
+/// for one run of a program and means nothing.  (Without recursion: a value
+/// can be as deep as the program made it.)
+fn order(a: &Value, b: &Value) -> Ordering {
+    /// Values of different kinds, which a program that passed the type
+    /// checker never compares.
+    fn rank(value: &Value) -> u8 {
+        match value {
+            Value::None => 0,
+            Value::Int(_) => 1,
+            Value::Str(_) => 2,
+            Value::Quot(_) => 3,
+            Value::Clos(..) => 4,
+            Value::Data(_) => 5,
+            Value::Group(_) => 6,
+        }
+    }
+    // the pairs still to compare, the next one last
+    let mut work = vec![(a, b)];
+    while let Some(pair) = work.pop() {
+        let found = match pair {
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Str(a), Value::Str(b)) => a.text.cmp(&b.text),
+            (Value::Data(a), Value::Data(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else if Rc::ptr_eq(&a.ctor, &b.ctor) {
+                    work.extend(a.fields.iter().zip(&b.fields).rev());
+                    Ordering::Equal
+                } else {
+                    (a.ctor.tag, &a.ctor.name).cmp(&(b.ctor.tag, &b.ctor.name))
+                }
+            }
+            (Value::Group(a), Value::Group(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    let first = (a.shape, a.items.len()).cmp(&(b.shape, b.items.len()));
+                    if first == Ordering::Equal {
+                        work.extend(a.items.iter().zip(&b.items).rev());
+                    }
+                    first
+                }
+            }
+            (Value::Clos(a, aenv), Value::Clos(b, benv)) => {
+                (a, Rc::as_ptr(aenv)).cmp(&(b, Rc::as_ptr(benv)))
+            }
+            (Value::Quot(a), Value::Quot(b)) => a.cmp(b),
+            (a, b) => rank(a).cmp(&rank(b)),
+        };
+        if found != Ordering::Equal {
+            return found;
+        }
+    }
+    Ordering::Equal
 }
 
 fn truth(b: bool) -> Value {
@@ -492,6 +669,8 @@ fn execute<W: Write>(
     let mut frames = vec![Frame::new(prog, entry, genv, 0)?];
     let mut ip: usize = 0;
     let mut stack: Vec<Value> = Vec::new();
+    // how high the stack was at the start of each literal under way
+    let mut marks: Vec<usize> = Vec::new();
     // the format strings met so far, parsed, by quotation and instruction
     let mut formats: HashMap<(usize, usize), Vec<Piece>> = HashMap::new();
 
@@ -667,6 +846,25 @@ fn execute<W: Write>(
             Op::Jtag => {
                 ip = jump(ip, data(&v1)?.ctor.tag as i64)?;
                 Value::None
+            }
+            Op::Mark => {
+                marks.push(stack.len());
+                Value::None
+            }
+            Op::Tup | Op::Vec | Op::Map => {
+                let at = marks.pop().ok_or("the end of a literal that was not begun")?;
+                if at > stack.len() {
+                    return Err("stack underflow".to_string());
+                }
+                // the top of the stack is the first item
+                let mut items = stack.split_off(at);
+                items.reverse();
+                let shape = match op {
+                    Op::Tup => Shape::Tuple,
+                    Op::Vec => Shape::Vector,
+                    _ => Shape::Map,
+                };
+                Value::Group(Rc::new(Group::new(shape, items)?))
             }
         };
 

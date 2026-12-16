@@ -29,6 +29,19 @@ pub const RESERVED: [&str; 4] = ["#type", "#struct", "#match", "#else"];
 /// The types that are built in.
 pub const BUILTIN_TYPES: [&str; 3] = ["num", "str", "bool"];
 
+/// The built-in types that are written with types as arguments, as a
+/// declared type with parameters is, and how many each takes: `(vec num)`,
+/// `(map str num)`, and `(tuple num str ...)`, which takes any number (and
+/// is written `tuple` with none).
+pub const BUILTIN_APPS: [(&str, Option<usize>); 3] =
+    [("tuple", None), ("vec", Some(1)), ("map", Some(2))];
+
+/// How many arguments the built-in type `name` takes, if it is one that
+/// takes arguments: `None` inside for any number.
+pub fn builtin_app(name: &str) -> Option<Option<usize>> {
+    BUILTIN_APPS.iter().find(|(n, _)| *n == name).map(|(_, params)| *params)
+}
+
 pub struct Ctor {
     pub name: String,
     /// the number of its type
@@ -113,6 +126,7 @@ impl Data {
         let mut data = Data::default();
         for decl in decls {
             let reserved = BUILTIN_TYPES.contains(&decl.name.as_str())
+                || builtin_app(&decl.name).is_some()
                 || decl.name == "any"
                 || decl.name == "forall";
             if reserved {

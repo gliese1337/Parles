@@ -87,6 +87,49 @@ if < 1 2 [1] : (A -> A num) [2] ; (if #t ["a"] ["b"]) : str
 \f [c -> if c [f f] [f]] ; \g [c -> if c [f g g]] ; g #t
 #type (lst 'a) {nil | cons 'a (lst 'a)}; \f [c l -> if c [f f cons l nil]] ; 1
 ''',
+    # literals: tuples `#( )`, vectors `#[ ]` and maps `#{ }`.  How many values the contents
+    # leave, what they may take, the types of the items, literals in words that are polymorphic
+    # or recursive, and the types `(tuple ...)`, `(vec 'a)` and `(map 'k 'v)` written out
+    'literals': r'''
+#(1 "a") ; #[1 2 3] ; #{"a" 1 "b" 2}
+#() ; #[] ; #{}
+\v #[1 2] ; = v #[1 2] ; = #(v "s") #(v "t")
+\pair [a b -> #(a b)] ; pair 1 "s" ; pair "s" 1
+\single [x -> #[x]] ; single 1 ; single "s"
+\e [#[]] ; = e #[1] ; = e #["s"]
+#[[+ 1] [* 2]] ; #[[dup] [x -> x x]]
+#{#(1 2) "a" #(3 4) "b"} ; #[#{} #{1 2}]
+#(+ 1 2 * 3 4) ; #[1 ; 2 ; 3] ; #[1 2 | +]
+#{\k "key" ; k 1 "%s2" k 2}
+\f [n -> if < n 1 [#[]] [f - n 1]] ; f 3
+\f [n acc -> if < n 1 [acc] [f - n 1 #(n acc)]] ; 1
+\dbl [x -> x x] ; #[dbl 1 dbl 2] ; #(dbl "s")
+\f [g : (A -> A num num) -> #(g)] ; f [1 2]
+[g -> #(call g)] ; [g : (A -> A num) -> #[call g 1]]
+#[1 2 3] : (vec num) ; #(1 "a") : (tuple num str) ; #{} : (map str num)
+\m : (map num (vec str)) #{1 #["a"]} ; \t : tuple #() ; m t
+[x : (vec 'a) -> #[x x]] ; [x : (tuple num 'a) y : (tuple num 'a) -> = x y]
+\w [v : (vec num) -> #(v v)] ; w #[1] ; w #[]
+#type p {x : num y : num}; #[p 1 2 p 3 4] ; #{p 1 2 "a"} ; #struct p {x : 1 y : 2} ; \q ; #(q.x q.y)
+#type (opt 'a) {none | some 'a}; #[none some 1] ; #match {none [#[]] | some [v -> #[v]]} some 2
+#type box {b (vec num)}; b #[1 2] ; #match {b [v -> #(v)]} b #[]
+#(1 2) | drop ; dup #[1] ; swap #() #{}
+if #t [#[1]] [#[]] ; if #f [#(1)] [#(2)]
+#(#(#())) ; #[#[#[1]]] ; #{#{} #{}}
+#("%d" 5) ; #["%s-%s" "a" "b" "c"]
+#(5 {a -> a}) ; 7 #(drop) ; #[+] 1 2
+\x 5 ; #(x ; \x "s" ; x) ; x
+\f [#(1 2)] ; \g [#(f f)] ; g
+= #{1 "a" 2 "b"} #{2 "b" 1 "a"} ; = #[1 2] #[2 1]
+#; #[1 2] 3 ; #(1 #; 2 3) ; #[#; (x)]
+#[1 2 3].dup ; (#(1)) : (tuple num)
+\f [n -> \g [m -> if < m 1 [#[n]] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
+\f [n v -> \g [m -> \h [k -> if < k 1 [#(v m)] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 [g 3] [f - n 1 v]]; f 2 #[1]
+\f [c -> if c [#[f #f]] [#[]]] ; 1
+\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; #[ap [+ 1] ap [* 2]] ; #([+ 1]) ; \t ; t
+#{[1] 1 [2] 2} ; #{#t "yes" #f "no"} ; #{"k" #[1] "j" #[]}
+\mk [k v -> #{k v}] ; mk 1 "a" ; mk "a" 1 ; = mk 1 2 #{1 2}
+''',
     # words defined inside recursive words: which types can be kept from one pass to the next
     'nested': r'''
 \f [n -> \g [m -> if < m 1 [0] [g - m 1]]; if < n 1 [g 3] [f - n 1]]; f 2
@@ -168,7 +211,7 @@ def main(argv):
         for group in rest:
             if group not in SEEDS: sys.exit('no group %s; the groups are %s' % (group, ', '.join(SEEDS)))
         seeds = [line for group in rest or SEEDS for line in SEEDS[group].strip().split('\n')]
-    token = re.compile(r'"[^"]*"|#;|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
+    token = re.compile(r'"[^"]*"|#;|#[\[({]|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
     corpus = [token.findall(s) for s in seeds]
     vocab = sorted({t for c in corpus for t in c}) + ['[', ']', ';', '\\', '->', 'call', 'if', 'dup', 'drop', 'swap', '1', '#t']
     for _ in range(count):

@@ -50,6 +50,9 @@ cargo test
   program, or the compiler's message.
 * `tests/data.rs`: declared types (`#type`, constructors, fields, `#struct`,
   `#match`), in the same form, and the compiled form of a `#match`.
+* `tests/literals.rs`: tuples, vectors and maps (`#(...)`, `#[...]`,
+  `#{...}`), in the same form; their compiled form; and what the machine
+  does with a literal that is not well formed.
 * `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
   program with its input, and what it leaves and prints or how it stops.
 * `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
@@ -109,6 +112,8 @@ them.
 * `#t`, `#f`, `and`, `or`. The first two are `s = mov #1` and `s = mov #0`;
   the others are the new instructions `and` and `or`.
 * Declared types: `#type`, `#struct`, `#match`. See "Declared types" below.
+* Tuples, vectors and maps: `#(...)`, `#[...]`, `#{...}`. See "Literals"
+  below.
 * Tail calls from every branch. A call is a tail call if nothing but jumps
   to the end of the quotation follows it, which is the case for a call that
   ends either branch of an `if`, or an arm of a `#match`, that ends a
@@ -295,6 +300,71 @@ on, runs every program that was accepted, and reports any that the VM stops
 for a reason that types should rule out. `tools/fuzz/gen_data.py` writes such
 files. See `tools/fuzz/README.md`.
 
+## Literals
+
+`#(...)`, `#[...]` and `#{...}` are described in the top-level README. This
+is how they are compiled.
+
+* **The tokenizer** makes one token of `#(`, `#[` and `#{`, as it does of
+  `#;`: only where the `#` is the whole of the word before the bracket, so
+  `# (` and `x#(` are what they were. **The parser** reads the contents as it
+  reads those of any bracket, into a scope of a kind of its own
+  (`ScopeKind::Tuple`, `Vector`, `Map`), which ends at the plain closing
+  bracket and has no argument list.
+* **`merge`** leaves these scopes alone. (It moves the arguments of a block
+  that runs first in a scope to that scope; here they would be taken from
+  outside the literal, and the type checker is to find that.)
+* **The type checker** infers the contents like those of a block and then
+  looks at their effect (`Checker::collect`): they may take nothing, and
+  what they leave must be known to be so many values on top of the stack
+  they began with. Each value is given a type variable of its own, as an
+  argument of a constructor is, so that a quote in a literal has a single
+  type; for a vector the variables are made equal, for a map every other
+  one. The types are `Type::App`, like declared types, under the names
+  `tuple` (with any number of arguments), `vec` and `map`, which is why
+  those names cannot be declared.
+* **The code generator** knows nothing of types, so it is not told how many
+  values there are. The contents are code of the function they are written
+  in, between two instructions:
+
+  ```text
+  n = mark              note how high the stack is
+  s = mov #2            the contents
+  s = mov #1
+  s = vec               make a vector of what is above the mark: #[1 2]
+  ```
+
+  `tup` and `map` are the other two. Literals nest and call functions that
+  have literals of their own, so the machine keeps the marks in a list.
+* **The VM** keeps each of the three as a list of values that cannot be
+  changed (`Value::Group`), reference counted, in the order they are written
+  in, which is the order of the stack from the top down. The list of a map
+  is its keys, each followed by its value, sorted by key in an order over
+  all values of one type (`order` in `vm.rs`), with each key once. So two
+  maps with the same keys and values are the same list, `=` compares them
+  item by item like vectors, and a key can be found by halving. Building a
+  map sorts its pairs; the sort keeps equal keys in the order of the stack,
+  and the first of them stays. Functions have an order too (by where they
+  are in memory), which means nothing but lets them be keys. Comparing,
+  ordering, showing and freeing these values is done from work lists, as
+  for the values of declared types.
+
+Measured with a 1 MiB stack: tuples nested 100,000 deep compile in 0.7 s,
+vectors in 1.6 s and maps in 1.8 s, in 100 to 210 MB, and run in 0.1 to
+0.2 s; at 1,000,000 deep tuples take 9 s and 0.8 GB and vectors 19 to 33 s
+and 1.0 GB. A program that compares two vectors nested 100,000 deep, and makes them
+two keys of one map, runs in 0.5 s.
+
+A literal with many values is another matter. Its contents leave n values
+on the stack before they are gathered up, and inference takes time and
+memory that grow with the square of that (see the last point under
+"Brackets nested to any depth" above): a vector of 1,000 numbers compiles
+in 0.07 s, of 4,000 in 1.1 s and 190 MB, of 8,000 in 5.4 s and 755 MB,
+exactly as `1 1 1 ...` of the same length does.
+
+There are no words that take these values apart yet, so the machine has no
+instructions for it either.
+
 ## The compiler in Parles
 
 `../selfhost/parlesc.par` is the compiler again, written in Parles: one file
@@ -357,8 +427,8 @@ For a program that uses none of the above, the compiled program is the same
 text, byte for byte, and type errors have the same messages, so the halves
 can be mixed: `python3 ParlesCompiler.py | parlesvm` and `parlesc | python3
 ParlesVM.py` both work. The Python VM does not have the instructions `fmt`,
-`and`, `or`, `new`, `get`, `fld`, `jtag`, `read`, `len`, `char`, `slice` and
-`fail`.
+`and`, `or`, `new`, `get`, `fld`, `jtag`, `read`, `len`, `char`, `slice`,
+`fail`, `mark`, `tup`, `vec` and `map`.
 One kind of old program is treated differently: `=` on two values that are
 not numbers is a type error in Python, and here it is accepted if they have
 the same type, or else rejected with a message that may name the two types
@@ -404,6 +474,10 @@ an escape or a directive, and `#;` is now a comment (it used to be the word
   is wrong, if anything, is found later (`Unknown type: A`).
 * `#type`, `#struct`, `#match` and `#else` are syntax. They used to be
   ordinary words.
+* `#(`, `#[` and `#{` begin literals. They used to be the word `#` followed
+  by a bracket, as `# (` with a space still is.
+* `tuple`, `vec` and `map` are types. They could be declared with `#type`
+  before, and were an `Unknown type` otherwise.
 * `λ` where a word would begin is the operator `\` (`λx 5` is `\x 5`). After
   the first character of a word it is part of the word, as every `λ` is in
   Python, where `λx` is an ordinary name.

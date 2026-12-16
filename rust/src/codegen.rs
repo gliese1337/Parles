@@ -34,7 +34,7 @@
 //! With a single arm there is nothing to choose and no table.  The `#else`
 //! arm gets the value itself in place of fields.
 
-use crate::ast::{Flat, FlatArm, Func, Lit, Usage, Word};
+use crate::ast::{Flat, FlatArm, Func, Lit, ScopeKind, Usage, Word};
 use crate::builtins;
 use crate::data::Data;
 use crate::program::{Arg, Dest, Instr, Op, Quotation};
@@ -469,6 +469,18 @@ fn gennode(
             vec![Instr::new(pop_dest(arg, symtable), Op::Pop, Arg::Unused, Arg::Unused)]
         }
         Flat::Match(_) => return Ok(None),
+        // a literal: note where the stack stands, and afterwards make one
+        // value of what has been put on it since
+        Flat::Mark => vec![Instr::new(Dest::None, Op::Mark, Arg::Unused, Arg::Unused)],
+        Flat::Collect(kind) => {
+            let op = match kind {
+                ScopeKind::Tuple => Op::Tup,
+                ScopeKind::Vector => Op::Vec,
+                ScopeKind::Map => Op::Map,
+                _ => return Err(Error::Internal("not a literal".to_string())),
+            };
+            vec![Instr::new(Dest::Stack, op, Arg::Unused, Arg::Unused)]
+        }
         Flat::Func(func) => {
             // check special cases- re-use known quotations
             if func.vars.is_empty() && func.body.len() == 1 {
