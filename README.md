@@ -449,6 +449,34 @@ So a word that only passes its argument to `size` or to `#0` works for the one t
 
 These are built-in words, not syntax: a variable, a constructor or a field of the same name is found first, so `\size 5` and a field called `size` are as they would be without them. Only a `#` followed by a number written as numbers are (`#0`, `#12`, not `#01`) is such a word.
 
+Going through them
+-----
+
+A vector or a map is gone through with a _cursor_, a value that stands for a place in it. `iter` is a cursor at the start, `done` says whether a cursor has come to the end, and `next` leaves the key and the value at the cursor's place, the key on top, over a cursor at the place after:
+
+    \c iter #["a" "b"];
+    done c                  _is_ #f
+    next c                  _leaves_ 0 "a" _and a cursor at_ "b"
+    done : (A (cursor 'k 'v) -> A bool)
+    next : (A (cursor 'k 'v) -> A 'k 'v (cursor 'k 'v))
+
+The keys of a vector are its positions, so the cursor of a `(vec 'a)` is a `(cursor num 'a)`, and that of a `(map 'k 'v)` is a `(cursor 'k 'v)`. A map is gone through in the order of its keys, which is the order it is shown in. `cursor` is a built-in type, as `vec` and `map` are, and cannot be declared with `#type`.
+
+The three things that `next` leaves can be bound by a block after `|`, or one at a time:
+
+    \sum [c acc -> if done c [acc] [next c | {k v rest -> sum rest + acc v}]];
+    sum iter #[1 2 3] 0                 _is_ 6
+    sum iter #{"a" 5 "b" 6} 0           _is_ 11
+
+    \each [f c -> if done c [] [next c; \k; \v; \rest; call f k v; each f rest]];
+    each [name age -> print "%s is %d" name age] iter ages
+
+`next` of a cursor that is at the end stops the program: test with `done` first.
+
+A cursor cannot be changed, any more than what it goes through: `next` leaves another cursor, and the one it was given is where it was, so a place can be kept and gone on from more than once. A cursor goes through the vector or the map that it was made from. A map made from that one with `put` is another map, with cursors of its own. Two cursors are equal if they are as far through equal vectors or equal maps. The stack that a program leaves shows a cursor as the number of places behind it and what it goes through: `<cursor 1 #['a' 'b']>`.
+
+Like `size`, `iter` works on values of more than one type, and each use of it is for the one type that its value turns out to have: `[v -> iter v]` alone is an error, and `[v : (vec 'a) -> iter v]` takes a vector of anything. `done` and `next` take a cursor and nothing else, so they have types like any other word. All three are built-in words, not syntax: a variable, a constructor or a field of the same name is found first.
+
 Comments
 =====
 

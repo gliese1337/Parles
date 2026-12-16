@@ -28,6 +28,12 @@
 //! one is added, in as many steps as the count of the keys has binary
 //! digits, however many maps were made from one another.  Two maps that are
 //! equal are equal key by key in order, whatever the shapes of their trees.
+//!
+//! A cursor is a vector or a map and how many of its items have been gone
+//! past (`Cursor`).  It cannot be changed either: `next` makes another one.
+//! Each node of a map's tree knows how many keys are under it, so the key
+//! at a place in the order is found from the top of the tree in as many
+//! steps as a key is looked up in.
 
 use crate::ast::Lit;
 use crate::base64;
@@ -163,6 +169,25 @@ pub struct Group {
     items: Vec<Value>,
 }
 
+/// A place in a vector or a map that is gone through from the start.
+pub struct Cursor {
+    /// the vector or the map
+    over: Value,
+    /// how many of its items, or of its keys in their order, are behind
+    at: usize,
+}
+
+impl Cursor {
+    /// How many items or keys there are in all.
+    fn length(&self) -> usize {
+        match &self.over {
+            Value::Group(group) => group.items.len(),
+            Value::Map(tree) => count(tree),
+            _ => 0,
+        }
+    }
+}
+
 /// A map: nothing, or the node of its search tree that all the others are
 /// under.
 pub type Tree = Option<Rc<Node>>;
@@ -240,6 +265,24 @@ fn lookup<'a>(tree: &'a Tree, key: &Value) -> Option<&'a Value> {
             Ordering::Less => tree = &node.left,
             Ordering::Greater => tree = &node.right,
             Ordering::Equal => return Some(&node.value),
+        }
+    }
+    None
+}
+
+/// The node of the key that has `before` keys before it in order, if the
+/// map has that many and one more.
+fn nth(tree: &Tree, before: usize) -> Option<&Node> {
+    let (mut tree, mut before) = (tree, before);
+    while let Some(node) = tree {
+        let left = count(&node.left);
+        match before.cmp(&left) {
+            Ordering::Less => tree = &node.left,
+            Ordering::Equal => return Some(node),
+            Ordering::Greater => {
+                before -= left + 1;
+                tree = &node.right;
+            }
         }
     }
     None
@@ -328,8 +371,9 @@ fn pairs(tree: &Tree) -> Vec<&Value> {
 // Environments form chains as long as closures are nested, values of
 // declared types hold each other as deep as the program builds them (a list
 // is as deep as it is long), tuples, vectors and maps likewise (a map by
-// way of the nodes of its tree), and each can hold the others.  So what is no longer reachable is taken apart from
-// a work list and not by recursion.
+// way of the nodes of its tree), a cursor holds what it goes through, and
+// each can hold the others.  So what is no longer reachable is taken apart
+// from a work list and not by recursion.
 
 /// Something that nothing may refer to any more.
 enum Garbage {
@@ -337,6 +381,7 @@ enum Garbage {
     Data(Rc<Data>),
     Group(Rc<Group>),
     Node(Rc<Node>),
+    Cursor(Rc<Cursor>),
 }
 
 /// Moves what `value` holds to the work list, if freeing it here would free
@@ -347,6 +392,7 @@ fn detach(value: &mut Value, work: &mut Vec<Garbage>) {
         Value::Data(data) => Rc::strong_count(data) == 1 && !data.fields.is_empty(),
         Value::Group(group) => Rc::strong_count(group) == 1 && !group.items.is_empty(),
         Value::Map(Some(node)) => Rc::strong_count(node) == 1,
+        Value::Cursor(cursor) => Rc::strong_count(cursor) == 1,
         _ => false,
     };
     if last {
@@ -355,6 +401,7 @@ fn detach(value: &mut Value, work: &mut Vec<Garbage>) {
             Value::Data(data) => work.push(Garbage::Data(data)),
             Value::Group(group) => work.push(Garbage::Group(group)),
             Value::Map(Some(node)) => work.push(Garbage::Node(node)),
+            Value::Cursor(cursor) => work.push(Garbage::Cursor(cursor)),
             _ => {}
         }
     }
@@ -404,6 +451,11 @@ fn dismantle(mut work: Vec<Garbage>) {
             Garbage::Node(node) => {
                 if let Ok(mut node) = Rc::try_unwrap(node) {
                     detach_node(&mut node, &mut work);
+                }
+            }
+            Garbage::Cursor(cursor) => {
+                if let Ok(mut cursor) = Rc::try_unwrap(cursor) {
+                    detach(&mut cursor.over, &mut work);
                 }
             }
         }
@@ -462,6 +514,8 @@ pub enum Value {
     Group(Rc<Group>),
     /// a map
     Map(Tree),
+    /// a place in a vector or a map
+    Cursor(Rc<Cursor>),
 }
 
 /// Values print as Python prints them, which is the format of the tests'
@@ -474,7 +528,9 @@ impl fmt::Display for Value {
             Value::Str(s) => write!(f, "{}", &***s),
             Value::Quot(_) => write!(f, "<quotation>"),
             Value::Clos(..) => write!(f, "<closure>"),
-            Value::Data(_) | Value::Group(_) | Value::Map(_) => write!(f, "{}", shown(self)),
+            Value::Data(_) | Value::Group(_) | Value::Map(_) | Value::Cursor(_) => {
+                write!(f, "{}", shown(self))
+            }
         }
     }
 }
@@ -483,18 +539,22 @@ impl fmt::Display for Value {
 /// declared type as its constructor followed by its fields, in brackets if
 /// it has any: `(cons 1 (cons 2 nil))`.  A tuple, a vector and a map are
 /// shown as they are written, `#(1 'a')`, `#[1 2 3]`, `#{'a' 1 'b' 2}`, a
-/// map in the order of its keys.  (Without recursion: a value can be as deep
+/// map in the order of its keys.  A cursor is shown as how many items it
+/// has gone past and what it goes through: `<cursor 1 #[1 2 3]>`.  (Without
+/// recursion: a value can be as deep
 /// as the program made it.)
 fn shown(value: &Value) -> String {
     enum Piece<'a> {
         Value(&'a Value),
         Text(&'static str),
+        Count(usize),
     }
     let mut out = String::new();
     let mut work = vec![Piece::Value(value)];
     while let Some(piece) = work.pop() {
         match piece {
             Piece::Text(text) => out.push_str(text),
+            Piece::Count(n) => out.push_str(&n.to_string()),
             Piece::Value(Value::Str(s)) => out.push_str(&quoted(s)),
             Piece::Value(Value::Data(data)) if data.fields.is_empty() => {
                 out.push_str(&data.ctor.name)
@@ -527,6 +587,13 @@ fn shown(value: &Value) -> String {
                         work.push(Piece::Text(" "));
                     }
                 }
+            }
+            Piece::Value(Value::Cursor(cursor)) => {
+                out.push_str("<cursor ");
+                work.push(Piece::Text(">"));
+                work.push(Piece::Value(&cursor.over));
+                work.push(Piece::Text(" "));
+                work.push(Piece::Count(cursor.at));
             }
             Piece::Value(value) => out.push_str(&value.to_string()),
         }
@@ -652,6 +719,13 @@ fn map(v: &Value) -> Result<&Tree, String> {
     }
 }
 
+fn cursor(v: &Value) -> Result<&Cursor, String> {
+    match v {
+        Value::Cursor(cursor) => Ok(cursor),
+        v => Err(format!("expected a cursor, found {}", v)),
+    }
+}
+
 fn text(v: &Value) -> Result<&Text, String> {
     match v {
         Value::Str(text) => Ok(text),
@@ -662,7 +736,8 @@ fn text(v: &Value) -> Result<&Text, String> {
 /// Are two values of one type equal?  Numbers, booleans and strings are if
 /// they are the same; values of a declared type if they were made by the
 /// same constructor from equal fields; functions only if they are one and
-/// the same closure.  (Without recursion: a value can be as deep as the
+/// the same closure; cursors if they are as far through equal vectors or
+/// equal maps.  (Without recursion: a value can be as deep as the
 /// program made it.)
 fn equal(a: &Value, b: &Value) -> bool {
     let mut work = vec![(a, b)];
@@ -701,6 +776,18 @@ fn equal(a: &Value, b: &Value) -> bool {
                     false
                 }
             }
+            (Value::Cursor(a), Value::Cursor(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    true
+                } else if a.at == b.at {
+                    // (a cursor of a vector and one of a map can have the
+                    // same type: they are not equal)
+                    work.push((&a.over, &b.over));
+                    true
+                } else {
+                    false
+                }
+            }
             (Value::Clos(a, aenv), Value::Clos(b, benv)) => a == b && Rc::ptr_eq(aenv, benv),
             (Value::Quot(a), Value::Quot(b)) => a == b,
             (Value::None, Value::None) => true,
@@ -729,7 +816,9 @@ fn same_tree(a: &Tree, b: &Tree) -> bool {
 /// order of their characters' code points, values of a declared type in the
 /// order of their constructors in the declaration and then of their fields,
 /// the first field first; tuples, vectors and maps are in the order of their
-/// lengths and then of their items.  Functions are in an order that holds
+/// lengths and then of their items, cursors in the order of how far through
+/// they are and then of what they go through, a vector before a map.
+/// Functions are in an order that holds
 /// for one run of a program and means nothing.  (Without recursion: a value
 /// can be as deep as the program made it.)
 fn order(a: &Value, b: &Value) -> Ordering {
@@ -745,6 +834,7 @@ fn order(a: &Value, b: &Value) -> Ordering {
             Value::Data(_) => 5,
             Value::Group(_) => 6,
             Value::Map(_) => 7,
+            Value::Cursor(_) => 8,
         }
     }
     // (the keys of most maps)
@@ -787,6 +877,17 @@ fn order(a: &Value, b: &Value) -> Ordering {
                     let first = count(a).cmp(&count(b));
                     if first == Ordering::Equal {
                         work.extend(pairs(a).into_iter().zip(pairs(b)).rev());
+                    }
+                    first
+                }
+            }
+            (Value::Cursor(a), Value::Cursor(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    let first = a.at.cmp(&b.at);
+                    if first == Ordering::Equal {
+                        work.push((&a.over, &b.over));
                     }
                     first
                 }
@@ -1116,6 +1217,36 @@ fn execute<W: Write>(
                 Value::Map(tree) => Value::Int(count(tree) as i64),
                 v => return Err(format!("expected a tuple, a vector or a map, found {}", v)),
             },
+            Op::Iter => match &v1 {
+                Value::Group(group) if group.shape == Shape::Tuple => {
+                    return Err("expected a vector or a map, found a tuple".to_string())
+                }
+                Value::Group(_) | Value::Map(_) => Value::Cursor(Rc::new(Cursor { over: v1, at: 0 })),
+                v => return Err(format!("expected a vector or a map, found {}", v)),
+            },
+            Op::Done => {
+                let cursor = cursor(&v1)?;
+                truth(cursor.at >= cursor.length())
+            }
+            Op::Next => {
+                let cursor = cursor(&v1)?;
+                let (key, value) = match &cursor.over {
+                    Value::Group(group) => {
+                        (Value::Int(cursor.at as i64), group.items.get(cursor.at).cloned())
+                    }
+                    Value::Map(tree) => match nth(tree, cursor.at) {
+                        Some(node) => (node.key.clone(), Some(node.value.clone())),
+                        None => (Value::None, None),
+                    },
+                    _ => (Value::None, None),
+                };
+                let value = value.ok_or("next: the cursor is at the end")?;
+                let after = Cursor { over: cursor.over.clone(), at: cursor.at + 1 };
+                stack.push(Value::Cursor(Rc::new(after)));
+                stack.push(value);
+                stack.push(key);
+                Value::None
+            }
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;
                 if at > stack.len() {

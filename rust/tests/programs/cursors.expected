@@ -1,0 +1,15 @@
+0: zero
+1: one
+2: two
+ann is 31
+bob is 27
+cy is 45
+and x2
+bat x1
+cat x1
+hat x1
+the x3
+103 in all
+after ann comes bob
+and still bob, with 1 to go
+Final Stack: [<cursor 1 #{'ann' 31 'bob' 27 'cy' 45}>, 0, #{27 'bob' 31 'ann' 45 'cy'}, (cons 'ann' (cons 'bob' (cons 'cy' nil)))]

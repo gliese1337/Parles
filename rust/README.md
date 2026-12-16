@@ -58,6 +58,10 @@ cargo test
   compiled form; maps made from one another with `put`;
   what the machine does when they are given something else; and keys found
   among many.
+* `tests/cursors.rs`: going through a vector or a map (`iter`, `done`,
+  `next`), in the same form; the compiled form; what the machine does when
+  the words are given something else; a map of 20,000 keys gone through in
+  order; and cursors inside what cursors go through, 100,000 deep.
 * `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
   program with its input, and what it leaves and prints or how it stops.
 * `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
@@ -411,6 +415,56 @@ stack itself, as `slice` does.) A map's keys are in a search tree, so `key`,
 vector does not have, and `key` with a key that the map does not have, stop
 the program: `at: no item 3 in a vector of 3 items`, `get: the map has no
 key 'c'`.
+
+### Cursors
+
+`iter` makes a cursor at the start of a vector or a map, `done` says whether
+a cursor is at the end, and `next` leaves the key and the value at its place
+and a cursor at the place after. The type is `(cursor 'k 'v)`, a fourth
+built-in type that takes arguments (`BUILTIN_APPS` in `data.rs`).
+
+`done` and `next` have types like any other word. `iter` has none of its
+own: it leaves a `(cursor num 'a)` for a `(vec 'a)`, whose keys are its
+positions, and a `(cursor 'k 'v)` for a `(map 'k 'v)`. It is a third kind of
+`Taken`, settled as `size` is: when the type of its value is known, the
+cursor type that goes with it is related to the type the use was given.
+
+```text
+r0 = pop
+s = iter r0           a cursor at the start of the vector or the map in r0
+s = done r0           whether the cursor in r0 is at the end
+n = next r0           pushes a cursor at the place after, the value, the key
+```
+
+(`next` leaves its three results itself, as `dmod` leaves its two.)
+
+In the VM a cursor is what it goes through and how many places are behind it
+(`Value::Cursor`, `Cursor` in `vm.rs`), and cannot be changed: `next` makes
+another. For a vector the place is the position. For a map it is the place
+in the order of the keys, and the key there is found from the top of the
+tree (`nth`): each node already had the count of the keys under it, for
+`size`. So a step in a map takes as many steps of the machine as `get`
+does, nothing is kept besides the map and a number, and a cursor is equal
+to another, has a place in the order of values and is shown by way of those
+two. A cursor holds the map it was made from, which `put` never changes, so
+going through a map while making others from it goes through what was
+there. `next` at the end stops the program: `next: the cursor is at the
+end`. Cursors are freed from the work list like the other values that hold
+values.
+
+Measured (times in this build environment vary by a quarter from run to
+run; each pair was run together): going through a map of 1,000,000 keys
+with `next` and adding up the values takes 1.7 s, and looking each key up
+with `get` 2.5 s; a vector of 200,000 numbers gone through ten times takes
+2.2 s with `next` and 2.7 s with `at` and a counter. The compiler in Parles
+compiles itself in the time it took before (13.8 s and 13.7 s). Of 33,000
+programs made by `gen_mutate.py` from the group `cursors`, 1,926 compile:
+none goes wrong when run, the debug build's checks hold on all of them, and
+the compiler in Parles writes the same code for each; it gives the same
+message for 9,800 rejected ones. On 19,844 older programs the compiler does
+what it did, but for four that used `next` without binding it (the message
+is another), and the machine runs the 3,467 of them that it was tried on as
+before.
 
 ## High stacks
 

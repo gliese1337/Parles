@@ -1,0 +1,32 @@
+#; "Going through vectors and maps with cursors: iter, done and next."
+
+#type (list 'a) {nil | cons 'a (list 'a)};
+
+#; "a function applied to each key and value in turn"
+\each [f c -> if done c [] [next c | {k v rest -> call f k v; each f rest}]];
+#; "one value made of all of them: f takes what there is so far, a key and its value"
+\fold [f : (A 'acc 'k 'v -> A 'acc) acc c ->
+    if done c [acc] [next c | {k v rest -> fold [f] (f acc k v) rest}]];
+\keys [c -> if done c [nil] [next c | {k v rest -> cons k keys rest}]];
+#; "the map in which each value of m stands for its key"
+\invert [m -> fold [acc k v -> acc.put v k] #{} iter m];
+#; "how many times each item of a vector is in it"
+\count [v -> fold [seen i w -> seen.put w + 1 if seen.has w [seen.get w] [0]] #{} iter v];
+
+\words #["the" "cat" "and" "the" "hat" "and" "the" "bat"];
+\ages #{"cy" 45 "ann" 31 "bob" 27};
+
+each [i w -> print "%d: %s" i w] iter #["zero" "one" "two"];
+each [name age -> print "%s is %d" name age] iter ages;
+each [w n -> print "%s x%d" w n] iter count words;
+print "%d in all" fold [acc k v -> + acc v] 0 iter ages;
+
+#; "a cursor is a value: this one is past the first key, whatever is done with it"
+\second next iter ages | {k v rest -> rest};
+next second | {k v rest -> print "after %s comes %s" (next iter ages | {k v rest -> k}) k};
+next second | {k v rest -> print "and still %s, with %d to go" k fold [n k v -> + n 1] 0 rest};
+
+keys iter ages;
+invert ages;
+done second;
+second

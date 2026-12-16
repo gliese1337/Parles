@@ -31,10 +31,10 @@ pub const BUILTIN_TYPES: [&str; 3] = ["num", "str", "bool"];
 
 /// The built-in types that are written with types as arguments, as a
 /// declared type with parameters is, and how many each takes: `(vec num)`,
-/// `(map str num)`, and `(tuple num str ...)`, which takes any number (and
-/// is written `tuple` with none).
-pub const BUILTIN_APPS: [(&str, Option<usize>); 3] =
-    [("tuple", None), ("vec", Some(1)), ("map", Some(2))];
+/// `(map str num)`, `(cursor str num)`, and `(tuple num str ...)`, which
+/// takes any number (and is written `tuple` with none).
+pub const BUILTIN_APPS: [(&str, Option<usize>); 4] =
+    [("tuple", None), ("vec", Some(1)), ("map", Some(2)), ("cursor", Some(2))];
 
 /// How many arguments the built-in type `name` takes, if it is one that
 /// takes arguments: `None` inside for any number.

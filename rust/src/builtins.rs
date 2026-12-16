@@ -85,6 +85,10 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         // the stack by the instruction
         "put" => binary(Dest::Stack, Op::Put),
         SIZE => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Size, 0)],
+        ITER => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Iter, 0)],
+        "done" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Done, 0)],
+        // the instruction leaves the cursor, the value and the key itself
+        "next" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Next, 0)],
         _ => {
             let at = item_word(name)?;
             let position = offset(at as i64);
@@ -97,6 +101,10 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
 /// a map.  It has no one type: see "Words for tuples, vectors and maps" in
 /// the type checker.
 pub const SIZE: &str = "size";
+
+/// The word for a cursor at the start of a vector or a map.  It has no one
+/// type either.
+pub const ITER: &str = "iter";
 
 /// The position that the word `name` takes from a tuple, if it is such a
 /// word: `#0` is the first item of a tuple, `#1` the second, and so on.
@@ -124,6 +132,7 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
     let branch = || Type::func(func("a", vec![], "b", vec![]));
     let vector = |of: Type| Type::app("vec", vec![of]);
     let map = || Type::app("map", vec![Type::var("b"), Type::var("c")]);
+    let cursor = || Type::app("cursor", vec![Type::var("b"), Type::var("c")]);
     vec![
         ("+", arith()),
         ("-", arith()),
@@ -166,5 +175,9 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         // the map on top, then the key and what it is to stand for:
         // `put m k v`, `m.put k v`
         ("put", func("a", vec![Type::var("c"), Type::var("b"), map()], "a", vec![map()])),
+        // whether a cursor has come to the end, and the key and the value
+        // it is at, the key on top, over a cursor at the place after
+        ("done", func("a", vec![cursor()], "a", vec![boolean()])),
+        ("next", func("a", vec![cursor()], "a", vec![cursor(), Type::var("c"), Type::var("b")])),
     ]
 }

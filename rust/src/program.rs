@@ -45,6 +45,12 @@
 //! first with the key in the second standing for a value that it pops from
 //! the stack.
 //!
+//! `iter rN` is a cursor at the start of the vector or the map in the
+//! register, `done rN` whether the cursor in the register has come to the
+//! end, and `next rN` pushes three results itself: a cursor at the place
+//! after the one in the register, then the value at the cursor's place and
+//! then its key, which for a vector is the position.
+//!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
 //!
@@ -156,9 +162,17 @@ pub enum Op {
     /// How many items the tuple or the vector in the first argument has, or
     /// how many keys the map.
     Size,
+    /// A cursor at the start of the vector or the map in the first
+    /// argument.
+    Iter,
+    /// Whether the cursor in the first argument has come to the end.
+    Done,
+    /// Pushes a cursor at the place after the one in the first argument,
+    /// then the value at that cursor's place, then its key.
+    Next,
 }
 
-const OPS: [(Op, &str); 38] = [
+const OPS: [(Op, &str); 41] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -197,6 +211,9 @@ const OPS: [(Op, &str); 38] = [
     (Op::Has, "has"),
     (Op::Put, "put"),
     (Op::Size, "size"),
+    (Op::Iter, "iter"),
+    (Op::Done, "done"),
+    (Op::Next, "next"),
 ];
 
 impl Op {

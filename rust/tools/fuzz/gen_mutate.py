@@ -238,6 +238,39 @@ size #[1 2 3] ; size #{1 2} ; size #(1 "a") ; size #()
 \count [w m -> m.put w + 1 if m.has w [m.get w] [0]] ; count "a" count "b" count "a" #{} ; [put]
 #type st {tab : (map str num) n : num}; \bump [s k -> st (s.tab.put k s.n) + s.n 1] ; (bump (bump (st #{} 0) "a") "b").tab
 ''',
+    # going through a vector or a map with a cursor (`iter`, `done`, `next`): `iter`, whose type
+    # depends on the value it is given, in words that are polymorphic or recursive; cursors as
+    # values, compared and as keys; and variables, fields and a type of the same names
+    'cursors': r'''
+iter #[10 20 30] ; done iter #[] ; done iter #{1 2} ; next iter #[10 20] ; next iter #{"a" 1}
+\c iter #[1 2] ; next c ; \k ; \v ; \r ; done r ; next r
+\sum [c acc -> if done c [acc] [next c ; \k ; \v ; \r ; sum r + acc v]] ; sum iter #[1 2 3] 0 ; sum iter #{"a" 5} 0
+\each [f c -> if done c [] [next c ; \k ; \v ; \r ; call f k v ; each f r]] ; each [k v -> print "%s=%d" k v] iter #{"b" 1 "a" 2}
+\fold [f : (A 'acc 'k 'v -> A 'acc) acc c -> if done c [acc] [next c ; \k ; \v ; \r ; fold [f] (f acc k v) r]] ; fold [acc k v -> + acc v] 0 iter #[1 2 3]
+\keys [c m -> if done c [m] [next c | {k v r -> keys r m.put k #t}]] ; keys iter #{1 "a"} #{}
+\it [v -> iter v] ; it #[1] ; it #[2 3]
+\it [v : (vec 'a) -> iter v] ; it #[1] ; it #["a"]
+\it [m : (map 'k 'v) -> iter m] ; it #{1 "a"} ; it #{"a" 1}
+[v -> iter v] ; [done] ; [next] ; [c -> next c]
+[c : (cursor num str) -> done c] ; \g ; call g iter #["a"] ; call g iter #{1 "a"}
+\f [c : (cursor 'k 'v) -> done c] ; f iter #[1] ; f iter #{"a" 1}
+= iter #[1] iter #[1] ; = iter #[1] iter #[2] ; #{iter #[1] 1}.has iter #[1]
+\c : (cursor num str) iter #["a"] ; \d : (cursor num str) iter #{0 "a"} ; = c d ; #[c d]
+\iter [9] ; iter ; \next 5 ; next ; \done #t ; done
+#type p {next : num}; next p 4 ; done iter #[1]
+#type p {iter : num}; #type q {iter : str}; iter p 4 ; iter q "s"
+#type cursor {c}; c
+iter #(1 2) ; iter 5 ; iter "s" ; next 5 ; done #[1]
+next iter #[5 6] | {k v r -> next r} ; next iter #[] ; next iter #{}
+\m #{1 "a"} ; \c iter m ; \m2 m.put 0 "z" ; next c ; next iter m2
+\f [n c -> if < n 1 [done c] [f - n 1 c]] ; f 2 iter #[1 2]
+\f [n v -> if < n 1 [iter v] [f - n 1 v]] ; f 2 #[1 2]
+\f [n -> \g [m v -> if < m 1 [iter v] [g - m 1 v]]; if < n 1 [g 1 #[n]] [f - n 1]]; f 2
+#type (list 'a) {nil | cons 'a (list 'a)}; \to-list [c -> if done c [nil] [next c ; \k ; \v ; \r ; cons v to-list r]] ; to-list iter #[1 2 3] ; to-list iter #{"a" "b"}
+#[iter #[1] iter #[2 3]].at 1 | next ; #(iter #{1 2}).#0 | done ; size #[iter #[]]
+#type t {leaf | node (cursor num t)}; \nest [n x -> if = n 0 [x] [nest - n 1 node iter #[x]]] ; = nest 3 leaf nest 3 leaf
+\last [c k -> if done c [k] [next c | {k2 v r -> last r k2}]] ; last iter #{3 "c" 1 "a"} 0 ; last iter #["x" "y"] -1
+''',
     # stacks that are high for a while, and types that are found bit by bit: values pushed one
     # after another and taken one after another, a word that leaves several, a variable whose
     # type is not known yet used many times with words that take anything

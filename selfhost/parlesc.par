@@ -773,7 +773,7 @@
             } first-dup nil names]]} v]}];
 \data-decl [d -> #match {decl [name params variants ->
     if or = name "num" or = name "str" or = name "bool" or = name "tuple" or = name "vec"
-       or = name "map" or = name "any" = name "forall"
+       or = name "map" or = name "cursor" or = name "any" = name "forall"
         [type-error "%s cannot be declared as a type" name]
     [if d.d-types.has name [type-error "Type declared twice: %s" name]
     [#match {
@@ -1045,8 +1045,8 @@
 #; "what a word whose type depends on the value it is applied to takes
     from the value: the field of this name, which several declared types
     have; the number of its items (size); the item of a tuple at this
-    position (#0, #1 and so on)"
-#type taken {tk-field str | tk-size | tk-item num};
+    position (#0, #1 and so on); a cursor at its start (iter)"
+#type taken {tk-field str | tk-size | tk-item num | tk-iter};
 #; "a use of such a word: what is taken, the type it is taken from and the
     type of what is taken"
 #type pend {pend taken typ typ};
@@ -1563,7 +1563,7 @@
 \named [name nargs di ->
     \builtin or = name "num" or = name "str" = name "bool";
     #; "(a tuple is of any number of types)"
-    \params if builtin [0] [if = name "tuple" [nargs] [if = name "vec" [1] [if = name "map" [2] [#match {
+    \params if builtin [0] [if = name "tuple" [nargs] [if = name "vec" [1] [if or = name "map" = name "cursor" [2] [#match {
         some [number -> len dt-params type-of number di]
       | none [type-error "Unknown type: %s" name]} find name di.di-numbers]]]];
     if = nargs params [not builtin] [
@@ -1633,6 +1633,7 @@
     \b c-var 3;
     \vec c-app "vec" one a;
     \m c-app "map" cons a one b;
+    \cur c-app "cursor" cons a one b;
     \arith b-word 1 (two num) 1 (one num) one 1;
     \compare b-word 1 (two num) 1 (one bool) one 1;
     \logic b-word 1 (two bool) 1 (one bool) one 1;
@@ -1660,6 +1661,8 @@
         "get" (b-word 1 (cons m one a) 1 (one b) cons 1 cons 2 one 3)
         "has" (b-word 1 (cons m one a) 1 (one bool) cons 1 cons 2 one 3)
         "put" (b-word 1 (cons m cons a one b) 1 (one m) cons 1 cons 2 one 3)
+        "done" (b-word 1 (one cur) 1 (one bool) cons 1 cons 2 one 3)
+        "next" (b-word 1 (one cur) 1 (cons a cons b one cur) cons 1 cons 2 one 3)
     }];
 
 \fresh-list [k st -> if > k 0 [tc-fresh st; \n; \st2; fresh-list - k 1 st2; \more; \st3; (cons n more) st3] [nil st]];
@@ -1817,13 +1820,17 @@
             #; "the built-in words that have no one type: a variable, a
                 constructor or a field of the same name is found first"
             if = w "size" [takes tk-size (c-atom "num") st]
+            [if = w "iter" [
+                tc-fresh st; \k; \st1;
+                tc-fresh st1; \v; \st2;
+                takes tk-iter (c-app "cursor" cons (c-var k) cons (c-var v) nil) st2]
             [#match {
                 some [at -> tc-fresh st; \to; \st1; takes (tk-item at) (c-var to) st1]
               | none [#match {
                     some [p -> #match {partial [ctor number ->
                         type-error "Unbound word: %s (a field of %s, but not of every constructor of %s with the same type; use #match)"
                             w ctor dt-name type-of number en.e-di]} p]
-                  | none [type-error "Unbound word: %s" w]} find w en.e-di.di-partial]} item-word w]]
+                  | none [type-error "Unbound word: %s" w]} find w en.e-di.di-partial]} item-word w]]]
       | some [b -> #match {binding [type word qs varies id ->
             \st1 if > id 0 [set-used id st] [st];
             instantiate qs st1; \m; \st2;
@@ -2007,7 +2014,14 @@
                 if < at len args [relate (nth at args) to #t st]
                    [type-error "#%d: %s has %s" at (show from st) item-count len args]
             ] [type-error "#%d: %s is not a tuple" at show from st]]
-      | #else [x -> type-error "#%d: %s is not a tuple" at show from st]} vprune from st]} what];
+      | #else [x -> type-error "#%d: %s is not a tuple" at show from st]} vprune from st]
+  | tk-iter [#match {
+        #; "(the keys of a vector are its positions)"
+        c-app [name args ->
+            if = name "vec" [relate (c-app "cursor" cons (c-atom "num") args) to #t st]
+            [if = name "map" [relate (c-app "cursor" args) to #t st]
+               [type-error "iter: %s is not a vector or a map" show from st]]]
+      | #else [x -> type-error "iter: %s is not a vector or a map" show from st]} vprune from st]} what];
 \settle-field [field from to di st ->
     \bad [type-error "%s has no field %s" (show from st) field];
     #match {
@@ -2041,6 +2055,7 @@
                         field (join ", " most) nth (- len types 1) types]
               | tk-size [type-error "Cannot tell whether size is given a tuple, a vector or a map; declare the type of the value"]
               | tk-item [at -> type-error "Cannot tell which tuple #%d is taken from; declare the type of the value" at]
+              | tk-iter [type-error "Cannot tell whether iter is given a vector or a map; declare the type of the value"]
             } what]} nth mark left
         ] [st3]]
     ] [st]];
@@ -2455,6 +2470,7 @@
         "char-at" bin "char"  "slice" bin "slice"
         "at" bin "at"  "get" bin "key"  "has" bin "has"  "put" bin "put"
         "size" un d-stack "size"
+        "iter" un d-stack "iter"  "done" un d-stack "done"  "next" un d-none "next"
         "/%%" i-bin d-none "dmod"
         "not" un d-stack "not"
         "#t" (cons (i-mov d-stack a-num 1) nil)

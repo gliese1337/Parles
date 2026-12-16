@@ -64,6 +64,9 @@ fn compiles_programs_as_parlesc_does() {
         r"#type p {size : num}; #type q {a #0 : num | b}; \at 5; + size p 4 + at #0 #(1)",
         r#"\count [w m -> m.put w + 1 if m.has w [m.get w] [0]]; count "a" count "b" count "a" #{}; [put]; #{1 2}.put 3 4 | size"#,
         "#type point {x : num y : num}; #struct point {x : ({a -> a} 5) y : {b -> b} 2}",
+        r#"\sum [c acc -> if done c [acc] [next c | {k v r -> sum r + acc v}]]; sum iter #[1 2 3] 0; sum iter #{"a" 5} 0; [done] [next]"#,
+        r#"\it [v : (vec 'a) -> iter v]; it #["a"]; it #[1]; [c : (cursor str num) -> next c]; \next 5; next"#,
+        r#"#type p {next : num done : str}; next p 4 "s"; done p 4 "s"; iter #[1]"#,
         // rejected: by the parser, by the declarations, by the type checker
         "[1",
         r#""%q""#,
@@ -91,6 +94,11 @@ fn compiles_programs_as_parlesc_does() {
         "#0 #[1]",
         "[t -> #0 t]",
         "#01 #(1)",
+        "[v -> iter v]",
+        "iter #(1 2)",
+        "next #[1]",
+        "#type cursor {c}; 1",
+        "[c : (cursor num) -> c]",
         "#type point {x : num y : num}; #struct point {x : {a -> a} y : 2} 7",
     ];
     for src in programs.iter().map(|p| p.as_str()).chain(also) {

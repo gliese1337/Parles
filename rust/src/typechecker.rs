@@ -31,7 +31,7 @@
 //! where a less polymorphic one is wanted but not the reverse.
 
 use crate::ast::{flat, islet, letchain, node_id, Arm, Lit, Match, Node, Scope, ScopeKind, SeqKind};
-use crate::builtins::{item_word, SIZE};
+use crate::builtins::{item_word, ITER, SIZE};
 use crate::data::{builtin_app, Data, BUILTIN_TYPES};
 use crate::format::{self, ArgType};
 use crate::types::{FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet};
@@ -370,12 +370,15 @@ struct Held {
 //
 // Words for tuples, vectors and maps
 //
-// `at`, `get` and `has` are words like any other built-in one.  Two kinds
-// of word have a type that depends on the value they are applied to, as a
-// field that several types have does, and are dealt with in the same way:
-// `size`, which takes a tuple, a vector or a map and leaves a number, and
-// `#0`, `#1` and so on, which take a tuple and leave the item at that
-// position, whose type is the one at that position in the tuple's type.
+// `at`, `get`, `has`, `put`, `done` and `next` are words like any other
+// built-in one.  Three kinds of word have a type that depends on the value
+// they are applied to, as a field that several types have does, and are
+// dealt with in the same way: `size`, which takes a tuple, a vector or a
+// map and leaves a number, `#0`, `#1` and so on, which take a tuple and
+// leave the item at that position, whose type is the one at that position
+// in the tuple's type, and `iter`, which takes a vector or a map and leaves
+// a cursor: a `(cursor num 'a)` for a `(vec 'a)`, whose keys are its
+// positions, and a `(cursor 'k 'v)` for a `(map 'k 'v)`.
 // They are built in, so a variable, a constructor or a field of the same
 // name is found first.
 
@@ -414,6 +417,8 @@ enum Taken {
     Size,
     /// the item at this position of a tuple
     Item(usize),
+    /// a cursor at its start
+    Iter,
 }
 
 /// A use of a field name that several types have, or of a word for tuples,
@@ -2562,6 +2567,9 @@ impl Checker {
     fn collection_word(&mut self, name: &str) -> Option<FuncType> {
         let (taken, to) = if name == SIZE {
             (Taken::Size, Type::atom("num"))
+        } else if name == ITER {
+            let (key, value) = (Type::Var(self.fresh()), Type::Var(self.fresh()));
+            (Taken::Iter, Type::app("cursor", vec![key, value]))
         } else {
             (Taken::Item(item_word(name)?), Type::Var(self.fresh()))
         };
@@ -2635,6 +2643,26 @@ impl Checker {
                         }
                         continue;
                     }
+                    Taken::Iter => {
+                        // the keys of a vector are its positions
+                        let over = match self.vprune(&from) {
+                            Type::App(a) if &*a.name == "vec" => {
+                                Some(vec![Type::atom("num"), a.args[0].clone()])
+                            }
+                            Type::App(a) if &*a.name == "map" => Some(a.args.clone()),
+                            _ => None,
+                        };
+                        let Some(over) = over else {
+                            return Err(format!(
+                                "{}: {} is not a vector or a map",
+                                ITER,
+                                self.show(&from)
+                            ));
+                        };
+                        let cursor = Type::app("cursor", over);
+                        self.solve(Job::Relate(cursor, to, Relation::Subsume))?;
+                        continue;
+                    }
                 };
                 let ty = number.map(|number| &self.declared.types[number]);
                 let found = ty.and_then(|ty| Some((ty.fields.get(&field)?.clone(), ty.params.clone())));
@@ -2665,6 +2693,13 @@ impl Checker {
                     return Err(format!(
                         "Cannot tell which tuple #{} is taken from; declare the type of the value",
                         at
+                    ))
+                }
+                Taken::Iter => {
+                    return Err(format!(
+                        "Cannot tell whether {} is given a vector or a map; declare the type \
+                         of the value",
+                        ITER
                     ))
                 }
             };

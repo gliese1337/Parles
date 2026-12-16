@@ -35,7 +35,7 @@ Each writes one program per line and is repeatable from its seed.
 |---|---|---|
 | `gen_typed.py COUNT SEED [RECURSIVE]` | well-typed programs in which every expression is a number: closures capturing variables from several levels out, words with arguments, curried functions, blocks, polymorphic words used at two types, recursive words with further words defined inside | 60% |
 | `gen_loose.py COUNT SEED` | the same kinds of thing put together without regard to types, with type declarations | 9% |
-| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared`, `apart`, `literals`, `collections`, `stacks` and `growing` are built in; an old compiler needs a memory limit for `growing`: `ulimit -v`) | 10% |
+| `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared`, `apart`, `literals`, `collections`, `cursors`, `stacks` and `growing` are built in; an old compiler needs a memory limit for `growing`: `ulimit -v`) | 10% |
 | `gen_apart.py COUNT SEED [DEPTH]` | well-typed programs of recursive words inside recursive words, DEPTH deep (default 5), whose inner words use the arguments, values and words of the ones around them and call them: what the types kept for such words are tested with. Keep DEPTH under 8 for a compiler from before those | 50–70% |
 | `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the type test cases and the programs in `../tests`; reads them from the Python implementation's directory | 8% |
 | `gen_comments.py PROGRAMS SEED` | the programs of a file with `#;`, operators and brackets put in at random | 6% |
@@ -87,8 +87,10 @@ python3 tools/fuzz/sound.py target/debug/examples/typeof target/release/parlesvm
 
 For tuples, vectors and maps the programs are `gen_mutate.py COUNT SEED literals` and, for the
 words that take them apart, `gen_mutate.py COUNT SEED collections` (about one in eight and one
-in twelve compile and run). A position that a vector does not have and a key that a map does
-not have stop a program, as division by zero does; `sound.py` does not count them.
+in twelve compile and run), and for going through them, `gen_mutate.py COUNT SEED cursors` (one
+in twenty). A position that a vector does not have, a key that a map does not have and `next`
+of a cursor that is at the end stop a program, as division by zero does; `sound.py` does not
+count them.
 
 The programs have to run to be of use, so the generator matters more here than for `diff.py`:
 of 14,000 programs from the two modes of `gen_data.py`, about 4,500 compile and run.
