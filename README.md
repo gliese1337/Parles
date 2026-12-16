@@ -281,7 +281,7 @@ A constructor whose fields all have names can also be given them by name, in any
 
     \p #struct point {y : 4  x : + 1 2};
 
-Each field is given once, as `name : value`, mirroring the declaration. The value is any code that takes nothing from the stack outside it and leaves exactly one value; it runs up to the name of the next field or the closing brace. Like the arguments of a call, the values are worked out from the last one written to the first. (Because a name followed by `:` begins the next field, a word that has a type declared for it cannot stand directly in a value: put it in brackets.)
+Each field is given once, as `name : value`, mirroring the declaration. The value is any code that takes nothing from the stack outside it and leaves exactly one value (a block in it cannot bind what is outside it either: `x : {a -> a}` is an error); it runs up to the name of the next field or the closing brace. Like the arguments of a call, the values are worked out from the last one written to the first. (Because a name followed by `:` begins the next field, a word that has a type declared for it cannot stand directly in a value: put it in brackets.)
 
 `#struct` works for any constructor with named fields, not only for a struct's: `#struct rect {h : 2 w : 1}`.
 
@@ -344,6 +344,96 @@ A call that is the last thing an arm does, in a function that ends with the `#ma
 
 The words `#type`, `#struct`, `#match` and `#else` are reserved: they cannot be bound as variables. `#;` before one of the first three comments out the whole declaration, struct or match.
 
+Tuples, Vectors and Maps
+=====
+
+Three kinds of value are built in and have literals. Each literal is a bracket with a `#` straight before it, and holds code: the code is run, and everything it leaves on the stack is taken off again and made into one value.
+
+    #(1 "one" #t)           _a tuple:_ (tuple num str bool)
+    #[1 2 3]                _a vector:_ (vec num)
+    #{"one" 1 "two" 2}      _a map:_ (map str num)
+
+A _tuple_ holds what the code leaves, whatever it is: its type says how many values there are and the type of each. A _vector_ holds any number of values of one type. A _map_ holds keys and the values they stand for: the code leaves a key, its value, the next key, its value, and so on, all the keys of one type and all the values of one type.
+
+The contents are code like any other, so the values can be worked out, and what counts is what is left when the code has run, not how many things were written:
+
+    #[+ 1 2 * 3 4]                      _is_ #[3 12]
+    #(/% 17 5)                          _is_ #(3 2)
+    \k "key"; #{k 1 "%s2" k 2}          _is_ #{"key" 1 "key2" 2}
+    #[#(1 "a") #(2 "b")]                _a_ (vec (tuple num str))
+
+The values are in the order in which they are written, which is the order of the stack from the top down: the first value of `#[1 2 3]` is 1. (As everywhere, a `;` inside the brackets moves what is before it to the end.)
+
+Like parentheses, the brackets of a literal keep the code inside from taking anything from the stack outside: `#(+ 1)` is an error. Unlike parentheses they cannot bind arguments: a `->` directly inside them is an error. And how many values the code leaves has to be known where the literal is written: it is part of the type of a tuple, and decides whether a map has a value for every key (`#{1 2 3}` is an error). It usually is known. Where it is not, the compiler says so and a type has to be declared for the code that leaves the values. That happens for a function whose type is not known (`[f -> #(call f)]`), and for a recursive word without a declared type that is called inside a literal in its own definition:
+
+    [f : (A -> A num num) -> #(f)]
+    \f [n -> if = n 0 [0] [drop #(f - n 1) n]]             _error: how many does_ f _leave?_
+    \f : (A num -> A num) [n -> if = n 0 [0] [drop #(f - n 1) n]]
+
+The empty literals are `#()`, `#[]` and `#{}`. The last two fit any type of item, so a word can stand for them at several types: after `\none [#[]]`, `none` is a `(vec num)` in one place and a `(vec str)` in another.
+
+The types are written like declared types with parameters: `(vec num)`, `(map str (vec num))`, and `(tuple num str)` with a type for each value, or `tuple` alone for the empty tuple. `tuple`, `vec` and `map` cannot be declared as types with `#type` (as words they are free: `\map [...]` is fine).
+
+    \names : (map num str) #{1 "one" 2 "two"};
+    \first [p : (tuple num str) -> p]
+
+A value in a literal is a plain value, as it is in a variable: a quote in one has a single type (see "Function Arguments").
+
+These values cannot be changed. `=` compares two of the same type: tuples and vectors are equal if they have equal values in the same places, and maps if they have the same keys with equal values, in whatever order they were written. If a key is given twice in one literal, the one whose code ran last counts, which on one line is the one written first.
+
+Anything can be a key. The stack that a program leaves shows a map in the order of its keys: numbers in their own order, strings by their characters, values of a declared type by their constructors, in the order of the declaration, and then by their fields, and tuples, vectors and maps by their lengths and then by what is in them.
+
+    #{"b" 1 "a" 2}          _is shown as_ #{'a' 2 'b' 1}
+
+`#;` before a literal comments out the whole of it.
+
+Taking them apart
+-----
+
+The value at a position of a vector is `at`, with the vector on top and the position under it; positions count from 0, as in a string:
+
+    at #[10 20 30] 1        _is_ 20
+    #[10 20 30].at 1        _the same_
+    at : (A (vec 'a) num -> A 'a)
+
+What a key stands for in a map is `get`, with the map on top and the key under it, and `has` says whether a map has a key:
+
+    \ages #{"ann" 31 "bob" 27};
+    ages.get "bob"          _is_ 27
+    ages.has "cy"           _is_ #f
+    get : (A (map 'k 'v) 'k -> A 'v)
+    has : (A (map 'k 'v) 'k -> A bool)
+
+A position that the vector does not have (below 0, or the number of its values and up) stops the program, and so does a key that the map does not have: test with `size` and `has` first where that can happen.
+
+    \find [m k default -> if m.has k [m.get k] [default]];
+
+The items of a tuple have types of their own, so a position in one cannot be worked out by the program: it is part of the word. `#0` is the first item of a tuple, `#1` the second, and so on, and the type of each is the one at that place in the type of the tuple:
+
+    \row #("ann" 31 #[1 2 3]);
+    #0 row                  _is_ "ann"
+    row.#1                  _is_ 31
+    row.#2.at 0             _is_ 1
+    #3 row                  _error: the tuple has only 3 items,_ #0 _to_ #2
+
+`size` is the number of values of a vector, of keys of a map, or of items of a tuple:
+
+    size #[10 20 30]        _is_ 3
+    ages.size               _is_ 2
+    size row                _is_ 3
+
+`size` and the words `#0`, `#1`, ... work on values of more than one type, and what they leave depends on which. Like a field that several declared types have (see "Fields"), each use of one is for the one type that the value turns out to have, and which that is must follow from the rest of the program:
+
+    [v -> size v]                           _error: a tuple, a vector or a map?_
+    [v : (vec num) -> size v]
+    [t -> #0 t]                             _error: which tuple?_
+    [t : (tuple str num) -> #0 t]
+    \last [v -> v.at - v.size 1]            _fine:_ at _takes a vector_
+
+So a word that only passes its argument to `size` or to `#0` works for the one type it is used with, unless a type is declared for the argument: after `\count [v : (vec 'a) -> size v]`, `count` takes a vector of anything.
+
+These are built-in words, not syntax: a variable, a constructor or a field of the same name is found first, so `\size 5` and a field called `size` are as they would be without them. Only a `#` followed by a number written as numbers are (`#0`, `#12`, not `#01`) is such a word.
+
 Comments
 =====
 
@@ -364,7 +454,7 @@ Whether what is left still makes sense is a separate matter: the second line is 
 
 The commented-out text has to consist of tokens with matching brackets, but is not checked otherwise: it may contain unbound words, strings with bad directives, and so on. A string serves as a comment in prose: `#; "This explains the next line."`
 
-Outside of `#;`, the character `#` is an ordinary part of a word, as in `#t`.
+Outside of `#;` and the brackets of literals (`#(`, `#[` and `#{`, where the `#` is all there is of the word before the bracket), the character `#` is an ordinary part of a word, as in `#t`.
 
 Running
 =====
@@ -389,7 +479,7 @@ The compiler is also written in Parles itself: `selfhost/parlesc.par` reads a pr
 
 (The machine prints `Final Stack: []` after what the program printed, so that is the last line of `test8.code` and `again.code`; without it, `again.code` is `parlesc.code`.) See "The compiler in Parles" in `rust/README.md`.
 
-The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements.
+The original implementation needs Python 3 and nothing else. It does not have the sections "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements.
 
     python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py
 

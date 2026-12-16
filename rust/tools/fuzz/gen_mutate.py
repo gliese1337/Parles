@@ -200,6 +200,65 @@ call [ \v ; \f [a -> \g [b -> \h [k -> if < k 1 [v] [h - k 1]]; if < b 1 [h 1] [
 \f [n -> \g [m -> \h [k -> if < k 1 [+ 1 f - n 1] [h - k 1]]; if < m 1 [h 1] [g - m 1]]; if < n 1 ["s"] [g n]]; f 2
 #type (lst 'a) {nil | cons 'a (lst 'a)}; \f [n l -> \g [m -> \h [k acc -> if < k 1 [acc] [h - k 1 cons m acc]]; if < m 1 [h 2 l] [g - m 1]]; if < n 1 [g 1] [f - n 1 cons n l]]; f 2 nil
 ''',
+    # the words that take tuples, vectors and maps apart (`at`, `get`, `has`, `size`, `#0`,
+    # `#1`, ...): the two whose type depends on the value they are given, in words that are
+    # polymorphic or recursive, and under variables, constructors and fields of the same names;
+    # and the values of the fields of `#struct`, which may take nothing from outside them
+    'collections': r'''
+#[10 20 30].at 1 ; at #[1 2] 0 ; #{"a" 1 "b" 2}.get "b" ; #{"a" 1}.has "c"
+size #[1 2 3] ; size #{1 2} ; size #(1 "a") ; size #()
+#(1 "a" #t).#1 ; #0 #(1 "a") ; #2 #(1 "a" #t)
+\first [t -> #0 t] ; first #(1 2) ; first #(3 4)
+\n [v -> size v] ; n #[1] ; n #[2 3]
+\last [v -> v.at - v.size 1] ; last #[1 2 3] ; last #["a"]
+\empty [v : (vec 'a) -> = 0 size v] ; empty #[1] ; empty #["a"]
+\swap2 [t -> #(#1 t #0 t)] ; swap2 #(1 "a")
+\f [m k -> if m.has k [m.get k] [0]] ; f #{"a" 1} "a" ; f #{1 5} 2
+(#[#(1 "a") #(2 "b")].at 1).#1 ; #{1 #[1 2]}.get 1 | size
+\v #[1 2 3] ; \sum [i acc -> if = i v.size [acc] [sum + i 1 + acc v.at i]] ; sum 0 0
+[t : (tuple num str) -> #1 t] ; \g ; call g #(1 "a")
+[t -> #0 t] ; [v -> size v] ; [at] ; [get] ; [has]
+\size [9] ; size ; \#0 5 ; #0
+#type p {size : num}; size p 4 ; size #[1]
+#type p {size : num}; #type q {size : str}; size p 4 ; size q "s" ; size #[1]
+#type p {x : num y : num}; #struct p {x : {a -> a} y : 2} 7
+#type p {x : num y : num}; #struct p {x : (+ 1 2) y : {3}} ; #struct p {y : #0 #(1 2) x : size #[1]}
+#type p {x : num y : num}; \mk [a -> #struct p {x : {b -> b} a y : (a)}] ; mk 1 ; \q ; + q.x q.y
+\pick [t -> if < #0 t 1 [#1 t] [#2 t]] ; pick #(0 "a" "b")
+#{#(1 2) "p"}.get #(1 2) ; #{#[1] 1}.has #[2] ; #[#[1] #[2 3]].at 1 | size
+\f [n t -> if < n 1 [#0 t] [f - n 1 t]] ; f 2 #(1 2)
+\f [n v -> if < n 1 [size v] [f - n 1 v]] ; f 2 #[1 2]
+\f [n -> \g [m t -> if < m 1 [#1 t] [g - m 1 t]]; if < n 1 [g 1 #(n "s")] [f - n 1]]; f 2
+\keys [m : (map str num) -> size m] ; keys #{"a" 1}
+#0 #1 #(1 #(2 3)) ; #[#[1]].at 0 | at 0 ; #{1 #{2 3}}.get 1 | get 2
+#type (opt 'a) {none | some 'a}; \find [m k -> if m.has k [some m.get k] [none]] ; find #{1 "a"} 1 ; find #{"a" 1} "b"
+\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; #[ap [+ 1]].at 0 ; #([+ 1] 2) ; \t ; call #0 t #1 t
+''',
+    # stacks that are high for a while, and types that are found bit by bit: values pushed one
+    # after another and taken one after another, a word that leaves several, a variable whose
+    # type is not known yet used many times with words that take anything
+    'stacks': r'''
+1 2 3 4 5 6 7 8 ; + + + ; drop drop
+\f [1 2 3 4 5 6] ; drop drop f ; + + drop f
+\f [1 "a" 2 "b"] ; f ; drop ; \x ; drop ; x
+\x 5 ; #[x x x x x x x x]
+[x -> #(x x x x x x)] ; \g ; call g 1
+#type (opt 'a) {none | some 'a}; [x -> #[some x some x some x some x some x some x]]
+#type (opt 'a) {none | some 'a}; \x 5 ; #[#(x 1) #(x 2) #(x 3)] ; #[none none none some 1]
+\f [a b c d -> d c b a] ; f 1 2 3 4 ; f "a" "b" "c" "d" ; drop drop drop
+dup dup dup dup 1 ; swap swap ; drop drop drop
+\g [f : (A -> A num num num) -> drop drop f f] ; g [1 2 3]
+\f [n -> if < n 1 [1 2 3 4] [f - n 1]] ; drop drop f 2 ; +
+(1 2 3) (4 5 6) ; + ; + ; + + +
+{a b c -> c b a} 1 2 3 ; {x -> x x x x} 4
+1 2 | + ; 1 2 3 | drop | +
+[x y -> x y x y x y] ; \h ; h 1 "s" ; drop drop drop
+\id [x -> x] ; id id id id id id 1 ; \k [x y -> x] ; k k 1 2 3
+\x 1 ; \y x ; \z y ; #[x y z x y z] ; + x + y z
+[c -> call c call c call c call c 1] ; \h ; h [+ 1]
+[c x -> call c x ; call c x ; call c x ; call c x] ; \h ; h [drop] 1
+\f [g x -> g g g g x] ; f [dup] 1 ; drop drop drop drop
+''',
 }
 
 def main(argv):

@@ -31,11 +31,12 @@
 //! where a less polymorphic one is wanted but not the reverse.
 
 use crate::ast::{flat, islet, letchain, node_id, Arm, Lit, Match, Node, Scope, ScopeKind, SeqKind};
+use crate::builtins::{item_word, SIZE};
 use crate::data::{builtin_app, Data, BUILTIN_TYPES};
 use crate::format::{self, ArgType};
 use crate::types::{FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet};
 use crate::Error;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -366,6 +367,17 @@ struct Held {
 // generalised: a type that is still not known there stays one type for
 // everything, and is not generalised, until something settles it.  One that
 // nothing ever settles is an error at the end of the program.
+//
+// Words for tuples, vectors and maps
+//
+// `at`, `get` and `has` are words like any other built-in one.  Two kinds
+// of word have a type that depends on the value they are applied to, as a
+// field that several types have does, and are dealt with in the same way:
+// `size`, which takes a tuple, a vector or a map and leaves a number, and
+// `#0`, `#1` and so on, which take a tuple and leave the item at that
+// position, whose type is the one at that position in the tuple's type.
+// They are built in, so a variable, a constructor or a field of the same
+// name is found first.
 
 /// A declared type.
 struct DeclaredType {
@@ -393,10 +405,22 @@ struct Declared {
     partial: HashMap<String, (String, usize)>,
 }
 
-/// A use of a field name that several types have: `to` is the field `field`
-/// of a value of type `from`.
+/// What a word whose type depends on the value it is applied to takes from
+/// the value.
+enum Taken {
+    /// the field of this name, which several declared types have
+    Field(String),
+    /// the number of its items
+    Size,
+    /// the item at this position of a tuple
+    Item(usize),
+}
+
+/// A use of a field name that several types have, or of a word for tuples,
+/// vectors and maps that has no one type: `to` is what is `taken` from a
+/// value of type `from`.
 struct Pending {
-    field: String,
+    taken: Taken,
     from: Type,
     to: Type,
 }
@@ -439,6 +463,21 @@ const RECURSION_PASSES: usize = 8;
 /// it is the work on a type that is counted.
 const GUESSED_SIZE: usize = 1 << 17;
 const GUESSED_PER_NODE: usize = 4;
+
+/// In a debug build, what "High stacks" leaves undone is done all the same,
+/// to see that nothing comes of it, while no more variables than this have
+/// been given a value (so that a debug build is not slow where it need not
+/// be).
+const CHECKED_TRAIL: usize = 1 << 13;
+
+/// How many variables may have been given a value since a piece of code was
+/// begun, and how many types their values may be made of, for the values to
+/// be looked through when the piece is joined on (see "High stacks").
+const LOOKED_THROUGH: usize = 64;
+
+/// How many variables that each stand for the next there may be before a
+/// short cut is made (see `Checker::vprune`).
+const LONG_CHAIN: usize = 4;
 
 pub struct Checker {
     count: usize,
@@ -495,6 +534,28 @@ pub struct Checker {
     most: usize,
     /// has one outgrown that?
     outgrown: Cell<bool>,
+    /// the least number of a variable that was given a value with a younger
+    /// variable free in it, since this was last put back to `usize::MAX`
+    /// (see "High stacks")
+    oldest: usize,
+    /// for a variable that leads to others, one of those that have a value
+    /// (see "Short cuts")
+    short: RefCell<HashMap<Name, Name>>,
+    /// are there any?
+    cuts: Cell<bool>,
+    /// the same for row variables
+    row_short: RefCell<HashMap<Name, Name>>,
+    row_cuts: Cell<bool>,
+    /// how many row variables `split` has made
+    splits: usize,
+    /// the row variables that `split` made two of, in order: how many
+    /// variables had been given a value by then, the row variable and the
+    /// new one (see `undo`)
+    split_rows: Vec<(usize, Name, Name)>,
+    /// while the effect of a piece of code is joined to that of the code
+    /// before it (`join`): what was so when the piece was begun; otherwise
+    /// `Began::NEVER`
+    since: Began,
 }
 
 impl Default for Checker {
@@ -581,6 +642,14 @@ impl Checker {
             apart: Vec::new(),
             declared: Declared::default(),
             pending: Vec::new(),
+            oldest: usize::MAX,
+            short: RefCell::new(HashMap::new()),
+            cuts: Cell::new(false),
+            row_short: RefCell::new(HashMap::new()),
+            row_cuts: Cell::new(false),
+            splits: 0,
+            split_rows: Vec::new(),
+            since: Began::NEVER,
         }
     }
 
@@ -647,6 +716,17 @@ impl Checker {
     /// then (a variable is only ever given a value once), and likewise puts
     /// the levels back.
     fn undo(&mut self, mark: (usize, usize)) {
+        self.uncut();
+        // (first the row variables that were made two of since are made
+        // one again, the last first: the value of such a one may be older
+        // than the mark)
+        while self.split_rows.last().map_or(false, |(at, _, _)| *at >= mark.0) {
+            let (_, row, lower) = self.split_rows.pop().expect("there is a last one");
+            let mut whole = self.rsub.remove(&lower).expect("the new row variable has a value");
+            let upper = self.rsub.get_mut(&row).expect("the row variable has a value");
+            whole.top.append(&mut upper.top);
+            *upper = whole;
+        }
         for (kind, name) in self.trail.drain(mark.0..) {
             if kind == Kind::Row {
                 self.rsub.remove(&name);
@@ -664,14 +744,139 @@ impl Checker {
     }
 
     fn vprune<'a>(&'a self, t: &'a Type) -> &'a Type {
-        let mut t = t;
-        while let Type::Var(name) = t {
-            match self.vsub.get(name) {
-                Some(bound) => t = bound,
+        let mut end = t;
+        let mut hops = 0;
+        while let Type::Var(name) = end {
+            match self.value_of(name) {
+                Some(bound) => end = bound,
                 None => break,
             }
+            hops += 1;
         }
-        t
+        if hops >= LONG_CHAIN {
+            if let Type::Var(first) = t {
+                self.shorten(first);
+            }
+        }
+        end
+    }
+
+    // Short cuts
+    //
+    // A variable that is made equal to one new variable after another (the
+    // type of a variable of the program that is not known yet, used n
+    // times with words that take anything) comes to stand for the first,
+    // which stands for the second, and so on: n variables in a row, gone
+    // along from the start every time the first is looked at.  So for a
+    // variable in such a row there is a short cut, to a variable further
+    // along it.  The values of the variables stay as they were given.
+
+    /// What the variable stands for, or what a variable that it leads to
+    /// stands for, if it has a value.
+    fn value_of<'a>(&'a self, name: &Name) -> Option<&'a Type> {
+        if self.cuts.get() {
+            if let Some(found) = self.short.borrow().get(name).and_then(|to| self.vsub.get(to)) {
+                return Some(found);
+            }
+        }
+        self.vsub.get(name)
+    }
+
+    /// Makes short cuts for the variables that the variable `first` leads
+    /// through, to the last of them whose value is a variable.  (Not to
+    /// one whose value is a type: see `within`, which is asked about that
+    /// one.)
+    fn shorten(&self, first: &Name) {
+        let mut along: Vec<&Name> = Vec::new();
+        let mut name = first;
+        while let Some(Type::Var(next)) = self.value_of(name) {
+            along.push(name);
+            name = next;
+        }
+        if let Some((last, others)) = along.split_last() {
+            let mut short = self.short.borrow_mut();
+            for name in others {
+                short.insert((*name).clone(), (*last).clone());
+            }
+            self.cuts.set(!short.is_empty());
+        }
+    }
+
+    /// Forgets the short cuts: a variable has lost its value.
+    fn uncut(&self) {
+        if self.cuts.get() {
+            self.short.borrow_mut().clear();
+            self.cuts.set(false);
+        }
+        if self.row_cuts.get() {
+            self.row_short.borrow_mut().clear();
+            self.row_cuts.set(false);
+        }
+    }
+
+    // The same goes for row variables.  One whose value is another row
+    // variable with nothing on it (the stack that a function held in a
+    // variable leaves, each time the function is called) is the first of
+    // such a row, and has a short cut to the last of them.
+
+    /// What the row variable stands for, or, if that is a row variable with
+    /// nothing on it, what a row variable that it leads to in that way
+    /// stands for; nothing if it has no value.
+    fn row_value<'a>(&'a self, name: &Name) -> Option<&'a StackType> {
+        if self.row_cuts.get() {
+            let short = self.row_short.borrow();
+            if let Some(found) = short.get(name).and_then(|to| self.rsub.get(to)) {
+                return Some(found);
+            }
+        }
+        self.rsub.get(name)
+    }
+
+    /// Makes those short cuts all the way down the stack that the row
+    /// variable `first` stands for.
+    fn shorten_all_rows(&self, first: &Name) {
+        let mut name = first;
+        let mut empty = 0;
+        let mut start = first;
+        while let Some(under) = self.row_value(name) {
+            if under.top.is_empty() {
+                if empty == 0 {
+                    start = name;
+                }
+                empty += 1;
+            } else {
+                if empty >= LONG_CHAIN {
+                    self.shorten_rows(start);
+                }
+                empty = 0;
+            }
+            name = &under.row;
+        }
+        if empty >= LONG_CHAIN {
+            self.shorten_rows(start);
+        }
+    }
+
+    /// Makes short cuts for the row variables that `first` leads through
+    /// whose values are row variables with nothing on them, to the last of
+    /// those.
+    fn shorten_rows(&self, first: &Name) {
+        let mut along: Vec<&Name> = Vec::new();
+        let mut name = first;
+        while let Some(under) = self.row_value(name) {
+            if !under.top.is_empty() {
+                break;
+            }
+            along.push(name);
+            name = &under.row;
+        }
+        if let Some((last, others)) = along.split_last() {
+            let mut short = self.row_short.borrow_mut();
+            for name in others {
+                short.insert((*name).clone(), (*last).clone());
+            }
+            self.row_cuts.set(!short.is_empty());
+        }
     }
 
     /// The row a stack ends in and the items known to be on it, bottom
@@ -680,9 +885,17 @@ impl Checker {
         let mut row = &s.row;
         // the parts of the stack, the top one first
         let mut parts: Vec<&'a [Type]> = vec![&s.top];
-        while let Some(r) = self.rsub.get(row) {
-            parts.push(&r.top);
+        let mut empty = 0;
+        while let Some(r) = self.row_value(row) {
+            if r.top.is_empty() {
+                empty += 1;
+            } else {
+                parts.push(&r.top);
+            }
             row = &r.row;
+        }
+        if empty >= LONG_CHAIN {
+            self.shorten_all_rows(&s.row);
         }
         let mut items = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
         for part in parts.into_iter().rev() {
@@ -744,7 +957,21 @@ impl Checker {
 
     /// Adds to `acc` the free variables of what is in `work`: rows (rigid
     /// ones included), value variables and rigid value types.
-    fn ftv_walk<'a>(&'a self, mut work: Vec<Walk<'a>>, acc: &mut VarSet) {
+    fn ftv_walk<'a>(&'a self, work: Vec<Walk<'a>>, acc: &mut VarSet) {
+        self.ftv_above(work, acc, None)
+    }
+
+    /// The same, but if a level is given, without what the variables that
+    /// have a value and are at that level or below it stand for: nothing in
+    /// the value of a variable is above the variable's own level (see
+    /// "Levels"), so no variable above the level is left out.
+    fn ftv_above<'a>(&'a self, mut work: Vec<Walk<'a>>, acc: &mut VarSet, level: Option<u32>) {
+        // (a row variable made by `split` is part of the one it was made
+        // from, whose level its age gives)
+        let low = |name: &Name| match (level, Checker::age(name)) {
+            (Some(level), Some(i)) => self.levels.get(i).map_or(false, |l| *l <= level),
+            _ => false,
+        };
         let mut room = self.room();
         while let Some(item) = work.pop() {
             if room == 0 {
@@ -756,31 +983,57 @@ impl Checker {
             room -= 1;
             match item {
                 Walk::Row(mut row) => {
-                    while let Some(s) = self.rsub.get(row) {
+                    let mut left_out = false;
+                    while let Some(s) = self.row_value(row) {
+                        if low(row) {
+                            left_out = true;
+                            break;
+                        }
                         work.extend(s.top.iter().map(Walk::Type));
                         row = &s.row;
                     }
-                    acc.insert((Kind::Row, row.clone()));
+                    if !left_out {
+                        acc.insert((Kind::Row, row.clone()));
+                    }
                 }
-                Walk::Type(Type::Var(name)) | Walk::Var(name) => {
-                    if let Some(vars) = self.within.get(name) {
-                        // what was free in its value, as far as it still is
-                        for (kind, var) in vars {
-                            match kind {
-                                Kind::Row => work.push(Walk::Row(var)),
-                                Kind::Value => work.push(Walk::Var(var)),
-                                Kind::Rigid => {
-                                    acc.insert((Kind::Rigid, var.clone()));
+                Walk::Type(Type::Var(first)) | Walk::Var(first) => {
+                    // along the variables it leads through
+                    let (mut name, mut hops) = (first, 0);
+                    loop {
+                        if level.is_some() && self.vsub.contains_key(name) && low(name) {
+                            // (left out)
+                            break;
+                        }
+                        if let Some(vars) = self.within.get(name) {
+                            // what was free in its value, as far as it still is
+                            for (kind, var) in vars {
+                                match kind {
+                                    Kind::Row => work.push(Walk::Row(var)),
+                                    Kind::Value => work.push(Walk::Var(var)),
+                                    Kind::Rigid => {
+                                        acc.insert((Kind::Rigid, var.clone()));
+                                    }
                                 }
                             }
+                            break;
                         }
-                    } else {
-                        match self.vsub.get(name) {
-                            Some(t) => work.push(Walk::Type(t)),
+                        match self.value_of(name) {
+                            Some(Type::Var(next)) => {
+                                name = next;
+                                hops += 1;
+                            }
+                            Some(t) => {
+                                work.push(Walk::Type(t));
+                                break;
+                            }
                             None => {
                                 acc.insert((Kind::Value, name.clone()));
+                                break;
                             }
                         }
+                    }
+                    if hops >= LONG_CHAIN {
+                        self.shorten(first);
                     }
                 }
                 Walk::Type(t) => match t {
@@ -1186,7 +1439,7 @@ impl Checker {
                     self.match_stack(&p, &q, relation, &mut jobs);
                     Ok(())
                 }
-                Job::Rest(p, q, relation) => self.match_rest(&p, &q, relation, &mut jobs),
+                Job::Rest(p, q, relation) => self.match_rest(p, q, relation, &mut jobs),
                 Job::Poly(a, e) => self.check_poly(&a, &e, &mut jobs),
                 Job::PolyEnd { a, e, rigids } => self.check_escape(&a, &e, &rigids),
             };
@@ -1246,6 +1499,7 @@ impl Checker {
                     ));
                 }
                 self.lower(&free, self.level_of(x));
+                self.given(x, &free);
                 self.trail.push((Kind::Value, x.clone()));
                 self.vsub.insert(x.clone(), b.clone());
                 if matches!(&b, Type::App(a) if !a.args.is_empty()) {
@@ -1368,41 +1622,350 @@ impl Checker {
         Ok(())
     }
 
+    // High stacks
+    //
+    // Code that leaves n values on the stack is n pieces of code, the
+    // effect of each joined to the effect of all those before it (`then`):
+    // what they leave is matched with what the piece takes, and the rest of
+    // it becomes the value of the row variable of the piece.  If that meant
+    // going through the rest, to copy it or to look for the row variable in
+    // it, n values would take n * n steps, and they would take as much
+    // memory if each row variable had the whole stack as its value.  So:
+    //
+    //   * two stacks are matched from the top down, as far as both have
+    //     items, without looking at what is under them (`match_stack`);
+    //   * the value of a row variable is what was left as it was found: a
+    //     few items and the row variable under them, which has a value of
+    //     its own (`settled`), and where what is left is part of the value
+    //     of a row variable, that one is made two of (`split`);
+    //   * the row variable of the piece is not looked for in what it is
+    //     given as its value if it cannot be there (`apart_from`), and the
+    //     levels of the variables in the value are lowered only as far
+    //     down the stack as there can be any to lower (`ftv_above`).
+    //
+    // It cannot be there if it is *young*, made after the piece was begun,
+    // and everything written in the value is *old*, and nothing old has
+    // come to stand for it meanwhile: what an old variable led to when the
+    // piece was begun was old, so the way from the value to a young
+    // variable goes through an old variable that has been given a value
+    // since.  Mostly there is none whose value has anything young in it,
+    // which `oldest` tells: it is the least number of a variable that was
+    // given a value in which a variable with a greater number is free,
+    // since it was last put back; the code that begins a piece puts it
+    // back and keeps what it was, and takes the lesser of the two when the
+    // piece is joined on (`begin`, `join`).  If there is one, the values of
+    // the old variables that were given one since the piece was begun are
+    // looked through, if that is little work.
+    //
+    // None of this changes which variable is given which value, so the
+    // types found are the same, down to the names of their variables.
+
+    /// Notes that the variable `x` is given a value whose free variables
+    /// are `free`.
+    fn given(&mut self, x: &Name, free: &VarSet) {
+        let at = Checker::number(x).unwrap_or(0);
+        if at < self.oldest
+            && free.iter().any(|(_, name)| Checker::number(name).map_or(false, |n| n > at))
+        {
+            self.oldest = at;
+        }
+    }
+
+    /// Was the variable made before the piece of code being joined on was
+    /// begun?
+    fn old(&self, name: &Name) -> bool {
+        Checker::age(name).map_or(true, |n| n <= self.since.count)
+    }
+
+    /// The number of a variable, or for a row variable made by `split` the
+    /// number of the variable it was made from: what tells how old it is.
+    fn age(name: &Name) -> Option<usize> {
+        match name.strip_prefix('~') {
+            Some(rest) => rest.split('~').next()?.parse().ok(),
+            None => Checker::number(name),
+        }
+    }
+
+    /// Is it certain that the row variable `row`, which has no value, is
+    /// not free in the stack `value`?  (See "High stacks".)
+    fn apart_from(&self, row: &Name, value: &StackType) -> bool {
+        if self.since.count == usize::MAX || self.old(row) {
+            return false;
+        }
+        if self.row_skolems.contains(row) || !self.old(&value.row) {
+            return false;
+        }
+        // everything written in the value is old
+        let mut todo: Vec<&Type> = value.top.iter().collect();
+        while let Some(t) = todo.pop() {
+            let old = match t {
+                Type::Var(name) | Type::Skolem(name) => self.old(name),
+                Type::Atom(_) => true,
+                Type::App(a) => {
+                    todo.extend(&a.args);
+                    true
+                }
+                Type::Func(f) => {
+                    todo.extend(f.input.top.iter().chain(&f.output.top));
+                    self.old(&f.input.row) && self.old(&f.output.row)
+                }
+                // (its own variables stand for nothing, if all is well)
+                Type::Forall(p) => self.sound(p) && p.written().iter().all(|(_, name)| self.old(name)),
+            };
+            if !old {
+                return false;
+            }
+        }
+        if self.oldest > self.since.count {
+            return true;
+        }
+        // something old has come to stand for something young: for the
+        // row, if it is in the value of an old variable given since
+        let given = &self.trail[self.since.trail.min(self.trail.len())..];
+        if given.len() > LOOKED_THROUGH {
+            return false;
+        }
+        let mut left = LOOKED_THROUGH;
+        let mut work: Vec<Walk> = Vec::new();
+        for (kind, name) in given {
+            if self.old(name) {
+                match kind {
+                    Kind::Row => work.extend(self.rsub.get(name).map(|s| Walk::Row(&s.row))),
+                    _ => work.push(Walk::Var(name)),
+                }
+                if let (Kind::Row, Some(s)) = (kind, self.rsub.get(name)) {
+                    work.extend(s.top.iter().map(Walk::Type));
+                }
+            }
+        }
+        while let Some(item) = work.pop() {
+            if left == 0 {
+                return false;
+            }
+            left -= 1;
+            match item {
+                Walk::Row(r) => {
+                    if r == row {
+                        return false;
+                    }
+                    if let Some(s) = self.rsub.get(r) {
+                        work.push(Walk::Row(&s.row));
+                        work.extend(s.top.iter().map(Walk::Type));
+                    }
+                }
+                Walk::Var(name) | Walk::Type(Type::Var(name)) => {
+                    work.extend(self.value_of(name).map(Walk::Type));
+                }
+                Walk::Type(Type::Skolem(_)) | Walk::Type(Type::Atom(_)) => {}
+                Walk::Type(Type::App(a)) => work.extend(a.args.iter().map(Walk::Type)),
+                Walk::Type(Type::Func(f)) => {
+                    for s in [&f.input, &f.output] {
+                        work.push(Walk::Row(&s.row));
+                        work.extend(s.top.iter().map(Walk::Type));
+                    }
+                }
+                Walk::Type(Type::Forall(p)) => {
+                    if !self.sound(p) {
+                        return false;
+                    }
+                    for (kind, name) in p.written() {
+                        match kind {
+                            Kind::Row => work.push(Walk::Row(name)),
+                            Kind::Value => work.push(Walk::Var(name)),
+                            Kind::Rigid => {}
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The stack `s` in the form in which it is the value of a row
+    /// variable: if it has no items of its own, its row variable has no
+    /// value, or has one with items of its own.
+    fn settled(&self, s: StackType) -> StackType {
+        if !s.top.is_empty() {
+            return s;
+        }
+        let mut row = &s.row;
+        let mut empty = 0;
+        while let Some(under) = self.row_value(row) {
+            if !under.top.is_empty() {
+                break;
+            }
+            row = &under.row;
+            empty += 1;
+        }
+        if empty >= LONG_CHAIN {
+            self.shorten_rows(&s.row);
+        }
+        if *row == s.row {
+            return s;
+        }
+        bare(row)
+    }
+
+    /// Is the stack, which is `settled`, known to have an item?
+    fn has_items(&self, s: &StackType) -> bool {
+        !s.top.is_empty() || self.rsub.contains_key(&s.row)
+    }
+
+    /// Makes two row variables of the row variable `row`, whose value has
+    /// more than `keep` items of its own: a new one that has the lowest
+    /// `keep` of them, which is returned, and `row`, with the others on
+    /// the new one.  What `row` stands for is what it was.
+    ///
+    /// (This is how part of the value of a row variable becomes the value
+    /// of another without being copied: a word that leaves n values, which
+    /// are then taken one after another, would have them copied n times.)
+    fn split(&mut self, row: &Name, keep: usize) -> Name {
+        // (not a variable like the others: it never is without a value,
+        // and it is as old as the one it is part of, see `age`)
+        self.splits += 1;
+        let age = Checker::age(row).unwrap_or(0);
+        let lower: Name = format!("~{}~{}", age, self.splits).into();
+        let whole = self.rsub.get_mut(row).expect("the row variable has a value");
+        let upper = whole.top.split_off(keep);
+        let under = std::mem::replace(whole, StackType { row: lower.clone(), top: upper });
+        self.rsub.insert(lower.clone(), under);
+        self.split_rows.push((self.trail.len(), row.clone(), lower.clone()));
+        lower
+    }
+
     /// Match two stack types, relating aligned items with
     /// relation(p_item, q_item).
     fn match_stack(&mut self, p: &StackType, q: &StackType, relation: Relation, jobs: &mut Vec<Job>) {
-        let (p, q) = (self.sprune(p), self.sprune(q));
-        let n = p.top.len().min(q.top.len());
+        /// A place in a stack, on the way down from the top: the items of
+        /// the part being gone through that are still to come, and the row
+        /// under them.
+        struct Place<'a> {
+            row: &'a Name,
+            part: &'a [Type],
+            /// the row variable that the part is the value of, if it is
+            /// not the stack's own items, and how many items that has
+            of: Option<(&'a Name, usize)>,
+        }
+        /// What is left of a stack.
+        enum Left {
+            Is(StackType),
+            /// what a row variable has as its value, less the upper items:
+            /// so many are left
+            Part(Name, usize),
+        }
+        impl<'a> Place<'a> {
+            /// The next item down, if the stack is known to have one.
+            fn item(&mut self, checker: &'a Checker) -> Option<&'a Type> {
+                let (first, mut empty) = (self.row, 0);
+                let mut found = true;
+                while self.part.is_empty() {
+                    let under = match checker.row_value(self.row) {
+                        Some(under) => under,
+                        None => {
+                            found = false;
+                            break;
+                        }
+                    };
+                    if under.top.is_empty() {
+                        empty += 1;
+                    } else {
+                        // (a row variable with items on it is its own value)
+                        self.of = Some((self.row, under.top.len()));
+                    }
+                    self.part = &under.top;
+                    self.row = &under.row;
+                }
+                if empty >= LONG_CHAIN {
+                    checker.shorten_rows(first);
+                }
+                if found {
+                    self.part.last()
+                } else {
+                    None
+                }
+            }
+            fn left(&self) -> Left {
+                match self.of {
+                    _ if self.part.is_empty() => Left::Is(bare(self.row)),
+                    None => Left::Is(StackType { row: self.row.clone(), top: self.part.to_vec() }),
+                    // (all of it)
+                    Some((of, all)) if all == self.part.len() => Left::Is(bare(of)),
+                    Some((of, _)) => Left::Part(of.clone(), self.part.len()),
+                }
+            }
+        }
+        // stacks are aligned at the top: the items are paired from there
+        // down, as far as both stacks are known to go
+        let mut pairs = Vec::new();
+        let mut pp = Place { row: &p.row, part: &p.top, of: None };
+        let mut qp = Place { row: &q.row, part: &q.top, of: None };
+        loop {
+            let (pi, qi) = (pp.item(self), qp.item(self));
+            match (pi, qi) {
+                (Some(pi), Some(qi)) => pairs.push(Job::Relate(pi.clone(), qi.clone(), relation)),
+                _ => break,
+            }
+            pp.part = &pp.part[..pp.part.len() - 1];
+            qp.part = &qp.part[..qp.part.len() - 1];
+        }
+        let (pleft, qleft) = (pp.left(), qp.left());
+        let mut rest = |left: Left| match left {
+            Left::Is(stack) => stack,
+            Left::Part(of, keep) => bare(&self.split(&of, keep)),
+        };
         // matching the items may bind p.row or q.row, so the rests are
         // looked at after it
-        let prest = StackType { top: p.top[..p.top.len() - n].to_vec(), row: p.row.clone() };
-        let qrest = StackType { top: q.top[..q.top.len() - n].to_vec(), row: q.row.clone() };
+        let (prest, qrest) = (rest(pleft), rest(qleft));
         jobs.push(Job::Rest(prest, qrest, relation));
-        // stacks are aligned at the top, and the top items are related
-        // first: they are the last to go on the list
-        for i in (1..=n).rev() {
-            let (pi, qi) = (&p.top[p.top.len() - i], &q.top[q.top.len() - i]);
-            jobs.push(Job::Relate(pi.clone(), qi.clone(), relation));
-        }
+        // the top items are related first: they are the last to go on the
+        // list
+        jobs.extend(pairs.into_iter().rev());
     }
 
     fn match_rest(
         &mut self,
-        prest: &StackType,
-        qrest: &StackType,
+        prest: StackType,
+        qrest: StackType,
         relation: Relation,
         jobs: &mut Vec<Job>,
     ) -> Check<()> {
-        let (mut prest, mut qrest) = (self.sprune(prest), self.sprune(qrest));
-        if !prest.top.is_empty() && !qrest.top.is_empty() {
+        let (mut prest, mut qrest) = (self.settled(prest), self.settled(qrest));
+        let (pitems, qitems) = (self.has_items(&prest), self.has_items(&qrest));
+        if pitems && qitems {
             jobs.push(Job::Stacks(prest, qrest, relation));
             return Ok(());
         }
-        if !prest.top.is_empty() {
+        // (one of them is a row variable without a value)
+        if pitems && self.apart_from(&qrest.row, &prest) {
+            // the row of a piece of code that is joined to the code before
+            // it: what that code leaves is under what the piece takes
+            let level = self.level_of(&qrest.row);
+            let mut above = VarSet::new();
+            let mut work = vec![Walk::Row(&prest.row)];
+            work.extend(prest.top.iter().map(Walk::Type));
+            self.ftv_above(work, &mut above, Some(level));
+            self.lower(&above, level);
+            if cfg!(debug_assertions) && self.trail.len() < CHECKED_TRAIL {
+                let free = self.free_stack(&prest);
+                assert!(
+                    !free.contains(&(Kind::Row, qrest.row.clone())),
+                    "a row variable is in the stack under it"
+                );
+                assert!(
+                    free.iter().all(|(_, name)| self.level_of(name) <= level) || self.outgrown.get(),
+                    "a variable is above the level of the row it is under"
+                );
+            }
+            self.trail.push((Kind::Row, qrest.row.clone()));
+            self.rsub.insert(qrest.row, prest);
+            return Ok(());
+        }
+        if pitems {
             // make prest the one that is a bare row
             std::mem::swap(&mut prest, &mut qrest);
         }
-        if qrest.top.is_empty() && prest.row == qrest.row {
+        let bare = !pitems && !qitems;
+        if bare && prest.row == qrest.row {
             return Ok(());
         }
         if !self.row_skolems.contains(&prest.row) {
@@ -1414,13 +1977,15 @@ impl Checker {
                 ));
             }
             self.lower(&free, self.level_of(&prest.row));
+            self.given(&prest.row, &free);
             self.trail.push((Kind::Row, prest.row.clone()));
             self.rsub.insert(prest.row, qrest);
             Ok(())
-        } else if qrest.top.is_empty() && !self.row_skolems.contains(&qrest.row) {
+        } else if bare && !self.row_skolems.contains(&qrest.row) {
             // (prest is a bare rigid row here)
             let free = VarSet::from([(Kind::Row, prest.row.clone())]);
             self.lower(&free, self.level_of(&qrest.row));
+            self.given(&qrest.row, &free);
             self.trail.push((Kind::Row, qrest.row.clone()));
             self.rsub.insert(qrest.row, prest);
             Ok(())
@@ -1764,6 +2329,26 @@ impl Checker {
         Ok(f)
     }
 
+    /// Begins a piece of code whose effect is to be joined to the effect
+    /// of the code before it (see "High stacks"): what `join` needs.
+    fn begin(&mut self) -> Began {
+        Began {
+            count: self.count,
+            trail: self.trail.len(),
+            oldest: std::mem::replace(&mut self.oldest, usize::MAX),
+        }
+    }
+
+    /// The effect of running f and then g, a piece of code begun at
+    /// `began`, when f was what it is now.
+    fn join(&mut self, f: FuncType, g: FuncType, began: Began) -> Check<FuncType> {
+        self.since = began;
+        let joined = self.then(f, g);
+        self.since = Began::NEVER;
+        self.oldest = self.oldest.min(began.oldest);
+        joined
+    }
+
     /// The bindings of the arguments of a scope and the types of the
     /// arguments it pops.  `bound`, if given, is the binding for the first
     /// argument, which is not popped (it is a word defined by the quote
@@ -1925,6 +2510,9 @@ impl Checker {
                 let (b, place) = match self.lookup(&w.val) {
                     Some(found) => found,
                     None => {
+                        if let Some(effect) = self.collection_word(&w.val) {
+                            return Ok((effect, true));
+                        }
                         return Err(match self.declared.partial.get(&w.val) {
                             Some((ctor, ty)) => format!(
                                 "Unbound word: {} (a field of {}, but not of every constructor of {} with \
@@ -1956,11 +2544,34 @@ impl Checker {
     /// field (see "Declared types").
     fn field(&mut self, name: &str) -> FuncType {
         let (row, from, to) = (self.fresh(), Type::Var(self.fresh()), Type::Var(self.fresh()));
-        self.pending.push(Pending { field: name.to_string(), from: from.clone(), to: to.clone() });
+        self.takes(Taken::Field(name.to_string()), row, from, to)
+    }
+
+    /// The stack effect of a word that takes `taken` from a value of the
+    /// type `from`, which is not known yet, and leaves it, a `to`.
+    fn takes(&mut self, taken: Taken, row: Name, from: Type, to: Type) -> FuncType {
+        self.pending.push(Pending { taken, from: from.clone(), to: to.clone() });
         FuncType {
             input: StackType { row: row.clone(), top: vec![from] },
             output: StackType { row, top: vec![to] },
         }
+    }
+
+    /// The stack effect of a built-in word that has no one type, if `name`
+    /// is one (see "Words for tuples, vectors and maps").
+    fn collection_word(&mut self, name: &str) -> Option<FuncType> {
+        let (taken, to) = if name == SIZE {
+            (Taken::Size, Type::atom("num"))
+        } else {
+            (Taken::Item(item_word(name)?), Type::Var(self.fresh()))
+        };
+        let (row, from) = (self.fresh(), Type::Var(self.fresh()));
+        Some(self.takes(taken, row, from, to))
+    }
+
+    /// Is the type one of the built-in types named, with whatever arguments?
+    fn is_builtin_app(&self, t: &Type, names: &[&str]) -> bool {
+        matches!(self.vprune(t), Type::App(a) if names.contains(&&*a.name))
     }
 
     /// Goes through the uses of shared field names met since there were
@@ -1987,7 +2598,44 @@ impl Checker {
                     Type::App(a) => (self.declared.numbers.get(&*a.name).copied(), a.args.clone()),
                     _ => (None, Vec::new()),
                 };
-                let Pending { field, from, to } = self.pending.remove(i);
+                let Pending { taken, from, to } = self.pending.remove(i);
+                settled = true;
+                let field = match taken {
+                    Taken::Field(field) => field,
+                    Taken::Size => {
+                        if !self.is_builtin_app(&from, &["tuple", "vec", "map"]) {
+                            return Err(format!(
+                                "{}: {} is not a tuple, a vector or a map",
+                                SIZE,
+                                self.show(&from)
+                            ));
+                        }
+                        continue;
+                    }
+                    Taken::Item(at) => {
+                        if !self.is_builtin_app(&from, &["tuple"]) {
+                            return Err(format!("#{}: {} is not a tuple", at, self.show(&from)));
+                        }
+                        match args.get(at) {
+                            Some(item) => {
+                                self.solve(Job::Relate(item.clone(), to, Relation::Subsume))?
+                            }
+                            None => {
+                                return Err(format!(
+                                    "#{}: {} has {}",
+                                    at,
+                                    self.show(&from),
+                                    match args.len() {
+                                        0 => "no items".to_string(),
+                                        1 => "only 1 item, #0".to_string(),
+                                        n => format!("only {} items, #0 to #{}", n, n - 1),
+                                    }
+                                ))
+                            }
+                        }
+                        continue;
+                    }
+                };
                 let ty = number.map(|number| &self.declared.types[number]);
                 let found = ty.and_then(|ty| Some((ty.fields.get(&field)?.clone(), ty.params.clone())));
                 let (written, params) = match found {
@@ -1998,21 +2646,36 @@ impl Checker {
                     params.into_iter().map(|p| (Kind::Value, p)).zip(args).collect();
                 let actual = self.copy(&written, &m);
                 self.solve(Job::Relate(actual, to, Relation::Subsume))?;
-                settled = true;
             }
             if !settled {
                 break;
             }
         }
         if let (true, Some(use_)) = (last, self.pending.get(mark)) {
+            let field = match &use_.taken {
+                Taken::Field(field) => field,
+                Taken::Size => {
+                    return Err(format!(
+                        "Cannot tell whether {} is given a tuple, a vector or a map; declare \
+                         the type of the value",
+                        SIZE
+                    ))
+                }
+                Taken::Item(at) => {
+                    return Err(format!(
+                        "Cannot tell which tuple #{} is taken from; declare the type of the value",
+                        at
+                    ))
+                }
+            };
             let mut types: Vec<&str> =
-                self.declared.shared[&use_.field].iter().map(|&n| &*self.declared.types[n].name).collect();
+                self.declared.shared[field].iter().map(|&n| &*self.declared.types[n].name).collect();
             types.sort_unstable();
             let last = types.pop().unwrap_or("");
             return Err(format!(
                 "Cannot tell which type the field {} is taken from ({} and {} have one); \
                  declare the type of the value",
-                use_.field,
+                field,
                 types.join(", "),
                 last
             ));
@@ -2121,7 +2784,7 @@ impl Checker {
             Node::Sequence(s) => match s.kind {
                 SeqKind::Seq => {
                     let acc = self.identity();
-                    frames.push(Frame::Seq { items: flat(node), next: 0, acc });
+                    frames.push(Frame::Seq { items: flat(node), next: 0, acc, began: None });
                     Step::Resume
                 }
                 SeqKind::Pipe => {
@@ -2167,9 +2830,12 @@ impl Checker {
     ) -> Check<Step<'a>> {
         let effect = |value: Option<FuncType>| value.expect("the frame was waiting for an effect");
         match frame {
-            Frame::Seq { items, mut next, mut acc } => {
+            Frame::Seq { items, mut next, mut acc, began } => {
                 if let Some(value) = value {
-                    acc = self.then(acc, value)?;
+                    acc = match began {
+                        Some(began) => self.join(acc, value, began)?,
+                        None => self.then(acc, value)?,
+                    };
                 }
                 while next < items.len() {
                     let pair = match items.get(next + 1) {
@@ -2182,21 +2848,23 @@ impl Checker {
                         // group is reached
                         if !self.solved.contains_key(&node_id(binder)) {
                             let group = self.group(letchain(quote, binder), uses);
-                            frames.push(Frame::Seq { items, next, acc });
+                            frames.push(Frame::Seq { items, next, acc, began: None });
                             frames.push(Frame::Group(group));
                             return Ok(Step::Resume);
                         }
                         let bound = self.solved.remove(&node_id(binder));
-                        frames.push(Frame::Seq { items, next: next + 2, acc });
+                        let began = Some(self.begin());
+                        frames.push(Frame::Seq { items, next: next + 2, acc, began });
                         return self.enter_scope(binder, bound, frames);
                     }
                     let item = items[next];
                     next += 1;
+                    let began = self.begin();
                     if let Node::Literal(_) | Node::Word(_) = item {
                         let value = self.leaf(item)?;
-                        acc = self.then(acc, value)?;
+                        acc = self.join(acc, value, began)?;
                     } else {
-                        frames.push(Frame::Seq { items, next, acc });
+                        frames.push(Frame::Seq { items, next, acc, began: Some(began) });
                         return self.enter(item, frames);
                     }
                 }
@@ -3076,10 +3744,25 @@ enum Step<'a> {
 }
 
 /// A construct that inference is inside of.
+/// What was so when a piece of code was begun: how many variables there
+/// were, how many had been given a value, and `Checker::oldest`.
+#[derive(Clone, Copy)]
+struct Began {
+    count: usize,
+    trail: usize,
+    oldest: usize,
+}
+
+impl Began {
+    /// No piece of code is being joined on: no variable is young.
+    const NEVER: Began = Began { count: usize::MAX, trail: 0, oldest: usize::MAX };
+}
+
 enum Frame<'a> {
     /// A plain sequence: its members in execution order, the next one to
-    /// infer, and the effect of those before it.
-    Seq { items: Vec<&'a Node>, next: usize, acc: FuncType },
+    /// infer, and the effect of those before it; `began` is for the member
+    /// under way, if it is to be joined to them (see "High stacks").
+    Seq { items: Vec<&'a Node>, next: usize, acc: FuncType, began: Option<Began> },
     /// A scope, whose body is being inferred.
     Scope { kind: ScopeKind, argtypes: Vec<Type>, mark: Mark },
     /// A quote literal, whose scope is being inferred.  `fields` is how
@@ -3508,6 +4191,7 @@ pub fn typecheck(node: &mut Option<Node>, env: &Rc<Env>, data: &Data) -> Result<
         let list = match left {
             Left::Records(list) => list,
             Left::Forget(keys) => {
+                checker.uncut();
                 for (kind, name) in keys {
                     if kind == Kind::Row {
                         checker.rsub.remove(&name);

@@ -8,7 +8,8 @@ inside it); a debug build of it has the type checker's assertions on.  Each line
 program.  TYPEOF compiles them all and gives the type of each; the ones that take nothing
 from the stack are run with PARLESVM.  Reported: a panic in the compiler, and a program that
 the VM stops for a reason the type checker should have ruled out, which is any reason but
-division by zero, overflow and a bad character code.  (A program killed without a message
+division by zero, overflow, a bad character code, a position that a vector does not have and a
+key that a map does not have.  (A program killed without a message
 ran out of memory: unbounded recursion, which types do not rule out.)  With -v, the most
 frequent compile errors too.  Exits with status 1 if anything is reported."""
 import subprocess, sys, collections, tempfile, os
@@ -18,7 +19,7 @@ lines = p.stdout.decode(errors='replace').split('\n')
 srcs = open(path, encoding='utf-8', errors='replace').read().split('\n')
 kinds = collections.Counter(); msgs = collections.Counter()
 if p.returncode != 0: print('TY EXIT', p.returncode, p.stderr[-2000:].decode(errors='replace'))
-ALLOWED = ('division by zero', 'integer overflow', 'is not a character')
+ALLOWED = ('division by zero', 'integer overflow', 'is not a character', 'at: no item', 'get: the map has no key')
 for i, line in enumerate(lines):
     if not line: continue
     f = line.split('\t')

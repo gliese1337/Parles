@@ -59,6 +59,10 @@ fn compiles_programs_as_parlesc_does() {
         r#"#type point {x : num y : num}; #type size {x : num y : num}; \p #struct point {y : 4 x : 3}; "%d %s" p.x "λ→""#,
         r"\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; ap [+ 1]",
         r#"\pair [a b -> #(a b)]; #[pair 1 "s"]; #{"k" #[1 2] "j" #[]} : (map str (vec num)); #()"#,
+        r#"\v #[10 20 30]; \m #{"a" 1 "b" 2}; \t #(1 "s" #[2]); v.at 1; m.get "b"; m.has "c"; size v; size m; size t; #1 t; #2 t | size"#,
+        r#"\last [v -> v.at - v.size 1]; \swap2 [t -> #(#1 t #0 t)]; last #[1 2 3]; swap2 #(1 "a"); [at] [get] [has]"#,
+        r"#type p {size : num}; #type q {a #0 : num | b}; \at 5; + size p 4 + at #0 #(1)",
+        "#type point {x : num y : num}; #struct point {x : ({a -> a} 5) y : {b -> b} 2}",
         // rejected: by the parser, by the declarations, by the type checker
         "[1",
         r#""%q""#,
@@ -78,6 +82,15 @@ fn compiles_programs_as_parlesc_does() {
         "5 #(drop)",
         "[f -> #[call f]]",
         "[v : (vec num str) -> v]",
+        "#[1 2].at #t",
+        r#"#{"a" 1}.get 1"#,
+        "size 5",
+        "[v -> size v]",
+        r#"#2 #(1 "a")"#,
+        "#0 #[1]",
+        "[t -> #0 t]",
+        "#01 #(1)",
+        "#type point {x : num y : num}; #struct point {x : {a -> a} y : 2} 7",
     ];
     for src in programs.iter().map(|p| p.as_str()).chain(also) {
         assert_eq!(selfhosted(&compiler, src), native(src), "{}", src);

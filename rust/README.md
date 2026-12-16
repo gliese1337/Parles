@@ -53,13 +53,18 @@ cargo test
 * `tests/literals.rs`: tuples, vectors and maps (`#(...)`, `#[...]`,
   `#{...}`), in the same form; their compiled form; and what the machine
   does with a literal that is not well formed.
+* `tests/collections.rs`: the words that take them apart (`at`, `get`,
+  `has`, `size`, `#0`, `#1`, ...), in the same form; their compiled form;
+  what the machine does when they are given something else; and keys found
+  among many.
 * `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
   program with its input, and what it leaves and prints or how it stops.
 * `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
   Parles" below) against this one, on the test programs and on a few that are
   rejected; and, in a release build only, on itself.
 * `tests/deep.rs`: programs of 10,000 statements, compiled and run on a
-  thread with a 512 KiB stack.
+  thread with a 512 KiB stack; and stacks 100,000 values high (4,000 in a
+  debug build).
 * `tests/programs.rs`: every program in `../tests` and in `tests/programs`,
   through the two binaries, against its `.expected` file. A program with an
   `.input` file beside it reads that. `PARLES_UPDATE=1 cargo test` rewrites
@@ -206,9 +211,10 @@ them.
     the nest, or the argument of the word around them; that last case took
     0.7 s at 14 levels and doubled with each level before.
   * A program that leaves n values on the stack, or takes n, has a type
-    with n items, and each step of inference copies the items of the stacks
-    it matches: `1 1 1 ...` takes time quadratic in its length. This too is
-    as it was, and has to do with the height of the stack, not with nesting.
+    with n items, and each step of inference used to copy the items of the
+    stacks it matched and look through them: `1 1 1 ...` took time and
+    memory quadratic in its length. That had to do with the height of the
+    stack, not with nesting, and is gone: see "High stacks" below.
 
   One kind of program had no bound at all. The type of a recursive word
   without a declared type is found by assuming one, inferring the quote,
@@ -355,15 +361,110 @@ vectors in 1.6 s and maps in 1.8 s, in 100 to 210 MB, and run in 0.1 to
 and 1.0 GB. A program that compares two vectors nested 100,000 deep, and makes them
 two keys of one map, runs in 0.5 s.
 
-A literal with many values is another matter. Its contents leave n values
-on the stack before they are gathered up, and inference takes time and
-memory that grow with the square of that (see the last point under
-"Brackets nested to any depth" above): a vector of 1,000 numbers compiles
-in 0.07 s, of 4,000 in 1.1 s and 190 MB, of 8,000 in 5.4 s and 755 MB,
-exactly as `1 1 1 ...` of the same length does.
+A literal with many values leaves them all on the stack before they are
+gathered up. That took time and memory that grew with the square of their
+number; see "High stacks" below for what it takes now.
 
-There are no words that take these values apart yet, so the machine has no
-instructions for it either.
+### The words that take them apart
+
+`at`, `get` and `has` are built-in words with types like any other
+(`builtins.rs`). `size` and the words `#0`, `#1`, ... are built in too, but
+have no one type: `size` takes a tuple, a vector or a map, and what `#1`
+leaves is whatever the tuple it is given has in that place. The type checker
+treats them as it treats a field name that several declared types have
+(`Taken`, `Pending`, `settle_fields` in `typechecker.rs`): a use takes a
+value of a type not yet known and leaves one of another, and is settled
+when the first turns out to be a type that will do, where types are
+generalised or at the end of the program; one that nothing settles is an
+error. They are found after the variables, constructors and fields of the
+program (`Checker::collection_word`), so a program that had those names for
+something of its own is what it was.
+
+In compiled code each is one instruction, after the pops that bring its
+operands to the registers. `#1` is `at` with the position in the
+instruction:
+
+```text
+r0 = pop
+r1 = pop
+s = at r0 r1          the item of the vector in r0 at the position in r1
+s = key r0 r1         what the key in r1 stands for in the map in r0
+s = has r0 r1         whether the map has the key
+s = size r0           how many items, or keys
+s = at r0 #1          #1: the second item of the tuple in r0
+```
+
+(`get` is `key` there because `get` is the instruction that takes a field
+of a declared type.) A map's keys are in order, so `key` and `has` find one
+by halving, with the order that sorted them. `at` with a position that the
+vector does not have, and `key` with a key that the map does not have, stop
+the program: `at: no item 3 in a vector of 3 items`, `get: the map has no
+key 'c'`.
+
+## High stacks
+
+Code that leaves n values on the stack (a literal of n values, `1 1 1 ...`,
+n statements that each leave something) has a type with n items, and the
+type checker joins the effect of each piece of code to the effect of all
+those before it: what they leave is matched with what the piece takes, and
+the rest becomes the value of the piece's row variable. It used to go
+through that rest every time, to copy it, to look for the row variable in
+it and to lower the levels of the variables in it. A vector of 1,000
+numbers compiled in 0.07 s, of 4,000 in 1.1 s and 190 MB, of 8,000 in 5.4 s
+and 755 MB. Now ("High stacks" in `typechecker.rs`):
+
+* Two stacks are matched from the top down, as far as both have items, and
+  what is under them is not looked at. The value of a row variable is what
+  was left as it was found, a few items on another row variable, and not a
+  copy of the whole stack; where what is left is part of the value of a row
+  variable (a word that leaves n values, which are then taken one by one),
+  that variable is made two of.
+* The row variable of the piece is not looked for in its value where it
+  cannot be: it was made after the piece was begun, everything written in
+  the value was made before, and nothing made before has come to stand for
+  it since. The checker keeps the least variable that was given a value
+  with a younger variable in it; if there is such a one, it looks through
+  the values that the old variables were given since the piece was begun,
+  if they are few. Otherwise it looks, as before.
+* Levels are lowered only as far down the stack as there can be any to
+  lower: nothing in the value of a variable is above the variable's level.
+* A second cost of the same size had nothing to do with stacks. A variable
+  of the program whose type is not known where it is used (`\x 5;` is one
+  until the end of its scope) is made equal to a new variable at every use
+  that takes anything, and those came to stand each for the next: n
+  variables in a row, gone along from the start each time. `\x 5; #[x x x
+  ...]` with 16,000 uses took 8 s for that alone. Now a variable in such a
+  row has a short cut to one further along ("Short cuts").
+
+Which variable is given which value is exactly what it was, so the types
+found are the same down to the names of their variables, and the messages
+too: of 53,000 programs from the generators in `tools/fuzz`, none compiles
+to anything else or is rejected with another message than before (but for
+the ones that used a word that is now built in). In a debug build the
+checker also does what it now leaves out, in programs that are not long,
+and stops if anything comes of it.
+
+Measured (user time, peak memory):
+
+| | before | now |
+|---|---|---|
+| a vector of 8,000 numbers | 2.3 to 5.4 s, 755 MB | 0.05 s, 7 MB |
+| of 100,000 | | 0.5 s, 56 MB |
+| of 1,000,000 | | 6 s, 0.6 GB |
+| `\x 5; #[x x x ...]`, 16,000 | 8.5 s, 2.3 GB | 0.04 s, 12 MB |
+
+and 20,000 of each of these in 0.05 to 1.1 s and 15 to 85 MB: strings,
+sums, tuples, brackets, quotes, calls of a word, constructors, `#struct`s,
+the pairs of a map, `dup`s, values dropped or added up one by one after
+they were pushed, and the values that one word leaves, dropped one by one.
+`tools/fuzz/depth.py` has four shapes for this (`high-values`,
+`high-computed`, `high-taken`, `high-unknown`), and `tests/deep.rs` compiles
+100,000 of each kind.
+
+What still grows with the square of the height: a piece of code that is
+not new (a word whose type is only assumed, in its own definition, or a
+function held in a variable) joined to a high stack is looked for in it as
+before, and so is one that many old variables were given values in.
 
 ## The compiler in Parles
 
@@ -404,6 +505,18 @@ What is different is what Parles does not have:
   time that grows faster than the program where this crate was made linear:
   with the depth of nested quotes (quadratic) and with recursive words nested
   in recursive words (doubling for each level).
+* It does not go through a high stack for every value put on it either (see
+  "High stacks" above): the row variable of a new piece of code is not
+  looked for in the stack under it where it cannot be, and variables that
+  stand each for the next are given what they lead to as their value. It
+  keeps the least old variable that was given something younger, as the
+  crate does, but does not look through the values given since: where there
+  is one it looks for the row variable, as before. A vector of 4,000 numbers
+  took it 12 s and takes 2 s; 2,000 uses of a variable whose type is not
+  known yet took 78 s and take 1 s; in steps of the machine, each of these
+  now doubles (and a little, for its tables) when the program does. Row
+  variables that stand each for the next (a function held in a variable,
+  called thousands of times in one function) are still gone along there.
 * It has the same bound on types worked out from the guessed type of a
   recursive word (see above). Its types are values, so a type is measured
   before it is copied or looked through, not while. It gives up on the same

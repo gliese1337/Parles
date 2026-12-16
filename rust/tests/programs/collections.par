@@ -1,0 +1,27 @@
+#; "The words that take tuples, vectors and maps apart."
+
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type (opt 'a) {none | some 'a};
+
+\to-list [v ->
+    \from [i -> if = i v.size [nil] [cons v.at i from + i 1]];
+    from 0];
+\sum [v ->
+    \add [i acc -> if = i v.size [acc] [add + i 1 + acc v.at i]];
+    add 0 0];
+\find [m k -> if m.has k [some m.get k] [none]];
+\show [#match {none ["nothing"] | some [n -> "%d" n]}];
+
+\primes #[2 3 5 7 11 13];
+\ages #{"ann" 31 "bob" 27 "cy" 45};
+\row #("ann" 31 #[1 2 3]);
+
+print "%d primes, the last is %d, and they add up to %d" primes.size (primes.at - primes.size 1) sum primes;
+print "%s, %s, %s" (show find ages "bob") (show find ages "dee") (show find #{1 10} 1);
+print "%s is %d and has %d numbers" row.#0 row.#1 row.#2.size;
+print "%d keys, %d items in the tuple" ages.size row.size;
+
+to-list #["a" "b" "c"];
+#(#1 row #0 row);
+ages.get "cy";
+#[primes #[]].at 1 | size

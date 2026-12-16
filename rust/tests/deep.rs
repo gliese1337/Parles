@@ -481,16 +481,114 @@ fn nested_literals_are_compared() {
 }
 
 /// A vector of many items, and a map of as many keys written in no order.
-/// (Not of N: the type of a stack n values high has n items, and inference
-/// copies them at every step, so a literal of n values takes time and
-/// memory that grow with the square of n, as `1 1 1 ...` does.)
 #[test]
 fn long_literals_run() {
-    const ITEMS: usize = 1_000;
+    const ITEMS: usize = N;
     let items: String = (0..ITEMS).map(|i| format!("{} ", (i * 7919) % 10_007)).collect();
     let shown = exec_types(format!("= #[{}] #[{}]", items, items), false);
     assert_eq!(shown, "[1]");
     let pairs: String = (0..ITEMS).map(|i| format!("{} {} ", (i * 7919) % 10_007, i)).collect();
     let back: String = (0..ITEMS).rev().map(|i| format!("{} {} ", (i * 7919) % 10_007, i)).collect();
     assert_eq!(exec_types(format!("= #{{{}}} #{{{}}}", pairs, back), false), "[1]");
+}
+
+// High stacks
+//
+// Code that leaves n values on the stack has a type with n items.  The
+// type checker must not go through them once for every value (see "High
+// stacks" in typechecker.rs): it did, and a literal of 8,000 numbers took
+// seconds and most of a gigabyte.  At these sizes that would be hours, and
+// more memory than there is.
+
+/// How many values: enough that time or memory that grew with the square
+/// of it would not be had.
+const HIGH: usize = if cfg!(debug_assertions) { 4_000 } else { 100_000 };
+
+/// `count` times `item`, with the number of the repetition for `{}`.
+fn times(count: usize, item: &str) -> String {
+    (0..count).map(|i| item.replace("{}", &i.to_string())).collect::<Vec<_>>().join(" ")
+}
+
+/// The type of a program that compiles.
+fn type_of(src: String) -> String {
+    on_small_stack(move || parles::typechecker::show(&compile(&src).unwrap().ty))
+}
+
+/// Values pushed one after another: numbers, strings, the results of words
+/// that take arguments, of brackets and of literals, quotes.
+#[test]
+fn high_stacks_of_values() {
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "{}"))), "(R -> R (vec num))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "\"s{}\""))), "(R -> R (vec str))");
+    assert_eq!(type_of(format!("#{{{}}}", times(HIGH, "{} \"v\""))), "(R -> R (map num str))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "+ {} 1"))), "(R -> R (vec num))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "(* {} 2)"))), "(R -> R (vec num))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "#({} \"a\")"))), "(R -> R (vec (tuple num str)))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "[{}]"))), "(R -> R (vec (S -> S num)))");
+    assert_eq!(type_of(format!("\\f [a -> + a 1]; #[{}]", times(HIGH, "f {}"))), "(R -> R (vec num))");
+    assert_eq!(
+        type_of(format!("#type p {{x : num y : num}}; #[{}]", times(HIGH, "#struct p {x : {} y : 2}"))),
+        "(R -> R (vec p))"
+    );
+    assert_eq!(exec(format!("size #[{}]", times(HIGH, "{}"))), format!("[{}]", HIGH));
+    assert_eq!(exec(format!("#[{}].at 7", times(HIGH, "{}"))), "[7]");
+}
+
+/// Values taken one after another from a high stack, by words that take
+/// one or two, and a word that leaves them all at once.
+#[test]
+fn high_stacks_taken_down() {
+    assert_eq!(exec(format!("{} {}", times(HIGH - 1, "+"), times(HIGH, "1"))), format!("[{}]", HIGH));
+    assert_eq!(exec(format!("{} {} 7", times(HIGH, "drop"), times(HIGH, "{}"))), "[7]");
+    assert_eq!(exec(format!("\\f [{}]; {} f", times(HIGH, "1"), times(HIGH - 1, "drop"))), "[1]");
+    assert_eq!(exec(format!("drop drop {} 1", times(HIGH, "dup"))).len(), 3 * HIGH - 3);
+    assert_eq!(exec(format!("{}; 7", times(HIGH, "drop {};"))), "[7]");
+}
+
+/// A variable whose type is not known where it is used, used many times:
+/// the variables made for its uses must not come to stand each for the
+/// next (see "Short cuts").
+#[test]
+fn high_stacks_of_one_unknown() {
+    assert_eq!(type_of(format!("\\x 5; #[{}]", times(HIGH, "x"))), "(R -> R (vec num))");
+    assert_eq!(
+        type_of(format!("[x -> #[{}]]", times(HIGH, "x"))),
+        "(R -> R (forall S 'a . S 'a -> S (vec 'a)))"
+    );
+    assert_eq!(
+        type_of(format!("#type (opt 'a) {{none | some 'a}}; [x -> #[{}]]", times(HIGH, "some x"))),
+        "(R -> R (forall S 'a . S 'a -> S (vec (opt 'a))))"
+    );
+    assert_eq!(
+        type_of(format!("\\x 5; #[{}]", times(HIGH, "#(x 1)"))),
+        "(R -> R (vec (tuple num num)))"
+    );
+    assert_eq!(
+        type_of(format!("#type (list 'a) {{nil | cons 'a (list 'a)}}; #[{}]", times(HIGH, "nil"))),
+        "(R -> R (vec (list 'a)))"
+    );
+}
+
+/// A function held in a variable, called many times: each call makes the
+/// row variable of what the function leaves stand for a new one, and those
+/// must not be gone along from the first every time (see "Short cuts").
+#[test]
+fn a_function_called_many_times() {
+    let n = HIGH / 5;
+    let args = times(n, "a{}");
+    let src = format!("[f -> {{{} -> 0}} {}] [x -> x]; 7", args, times(n, "call f 0"));
+    assert_eq!(exec(src), "[7, <closure>, <closure>]");
+}
+
+/// An error at the top of a high stack is found, and reads as it should.
+#[test]
+fn errors_on_high_stacks() {
+    let message = compile_error(format!("#[\"s\" {}]", times(HIGH, "{}")));
+    assert_eq!(message, "Type error: #[ ]: the values must all have the same type (Cannot unify num with str)");
+    let message = compile_error(format!("+ \"s\" {}", times(HIGH, "{}")));
+    assert_eq!(message, "Type error: Cannot unify str with num");
+    // a stack that would have to contain itself, under many values
+    let message = compile_error(format!("[c -> call c c {}]", times(HIGH, "{}")));
+    assert!(message.starts_with("Type error: Stack depth mismatch: "), "{}", &message[..60.min(message.len())]);
+    assert!(message.ends_with("would have to contain itself"), "{}", &message[..60.min(message.len())]);
 }

@@ -77,8 +77,35 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         // the string and where the part starts; where it ends is taken
         // from the stack by the instruction
         "slice" => binary(Dest::Stack, Op::Slice),
-        _ => return None,
+        // the vector or the map, then the position or the key
+        "at" => binary(Dest::Stack, Op::At),
+        "get" => binary(Dest::Stack, Op::Key),
+        "has" => binary(Dest::Stack, Op::Has),
+        SIZE => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Size, 0)],
+        _ => {
+            let at = item_word(name)?;
+            let position = offset(at as i64);
+            vec![pop(Dest::Reg(0)), Instr::new(Dest::Stack, Op::At, Arg::Reg(0), position)]
+        }
     })
+}
+
+/// The word for the number of items of a tuple or a vector, or of keys of
+/// a map.  It has no one type: see "Words for tuples, vectors and maps" in
+/// the type checker.
+pub const SIZE: &str = "size";
+
+/// The position that the word `name` takes from a tuple, if it is such a
+/// word: `#0` is the first item of a tuple, `#1` the second, and so on.
+/// (The number is written as numbers are: `#01` is not such a word.)
+pub fn item_word(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix('#')?;
+    let plain = digits.bytes().all(|b| b.is_ascii_digit());
+    if digits.is_empty() || !plain || (digits != "0" && digits.starts_with('0')) {
+        return None;
+    }
+    // (no tuple has more items than a program can have)
+    digits.parse::<u32>().ok().map(|at| at as usize)
 }
 
 fn func(inrow: &str, intop: Vec<Type>, outrow: &str, outtop: Vec<Type>) -> FuncType {
@@ -92,6 +119,8 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
     let arith = || func("a", vec![num(), num()], "a", vec![num()]);
     let compare = || func("a", vec![num(), num()], "a", vec![boolean()]);
     let branch = || Type::func(func("a", vec![], "b", vec![]));
+    let vector = |of: Type| Type::app("vec", vec![of]);
+    let map = || Type::app("map", vec![Type::var("b"), Type::var("c")]);
     vec![
         ("+", arith()),
         ("-", arith()),
@@ -126,5 +155,10 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("slice", func("a", vec![num(), num(), Type::atom("str")], "a", vec![Type::atom("str")])),
         // never returns, so what it leaves can be whatever is wanted
         ("fail", func("a", vec![Type::atom("str")], "b", vec![])),
+        // the position is under the vector, the key under the map:
+        // `at v i`, `v.at i`, `get m k`, `m.get k`
+        ("at", func("a", vec![num(), vector(Type::var("b"))], "a", vec![Type::var("b")])),
+        ("get", func("a", vec![Type::var("b"), map()], "a", vec![Type::var("c")])),
+        ("has", func("a", vec![Type::var("b"), map()], "a", vec![boolean()])),
     ]
 }

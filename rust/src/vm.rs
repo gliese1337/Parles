@@ -185,6 +185,27 @@ impl Group {
     }
 }
 
+impl Group {
+    /// What a key stands for in a map, if the map has it.  The keys are in
+    /// order, so the key is looked for by halves.
+    fn value(&self, key: &Value) -> Result<Option<&Value>, String> {
+        if self.shape != Shape::Map {
+            let found = if self.shape == Shape::Tuple { "tuple" } else { "vector" };
+            return Err(format!("expected a map, found a {}", found));
+        }
+        let (mut from, mut to) = (0, self.items.len() / 2);
+        while from < to {
+            let middle = from + (to - from) / 2;
+            match order(&self.items[2 * middle], key) {
+                Ordering::Less => from = middle + 1,
+                Ordering::Greater => to = middle,
+                Ordering::Equal => return Ok(Some(&self.items[2 * middle + 1])),
+            }
+        }
+        Ok(None)
+    }
+}
+
 // Environments form chains as long as closures are nested, values of
 // declared types hold each other as deep as the program builds them (a list
 // is as deep as it is long), tuples, vectors and maps likewise, and each
@@ -453,6 +474,13 @@ fn data(v: &Value) -> Result<&Data, String> {
     match v {
         Value::Data(data) => Ok(data),
         v => Err(format!("expected a value of a declared type, found {}", v)),
+    }
+}
+
+fn group(v: &Value) -> Result<&Group, String> {
+    match v {
+        Value::Group(group) => Ok(group),
+        v => Err(format!("expected a tuple, a vector or a map, found {}", v)),
     }
 }
 
@@ -850,6 +878,35 @@ fn execute<W: Write>(
             Op::Mark => {
                 marks.push(stack.len());
                 Value::None
+            }
+            Op::At => {
+                let (group, position) = (group(&v1)?, int(&v2)?);
+                if group.shape == Shape::Map {
+                    return Err(format!("expected a vector or a tuple, found {}", v1));
+                }
+                match usize::try_from(position).ok().and_then(|at| group.items.get(at)) {
+                    Some(item) => item.clone(),
+                    None => {
+                        let n = group.items.len();
+                        return Err(format!(
+                            "at: no item {} in a {} of {} item{}",
+                            position,
+                            if group.shape == Shape::Tuple { "tuple" } else { "vector" },
+                            n,
+                            if n == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+            }
+            Op::Key => match group(&v1)?.value(&v2)? {
+                Some(value) => value.clone(),
+                None => return Err(format!("get: the map has no key {}", shown(&v2))),
+            },
+            Op::Has => truth(group(&v1)?.value(&v2)?.is_some()),
+            Op::Size => {
+                let group = group(&v1)?;
+                let n = group.items.len();
+                Value::Int(if group.shape == Shape::Map { n / 2 } else { n } as i64)
             }
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;

@@ -1,0 +1,5 @@
+6 primes, the last is 13, and they add up to 41
+27, nothing, 10
+ann is 31 and has 3 numbers
+3 keys, 3 items in the tuple
+Final Stack: [0, 45, #(31 'ann'), (cons 'a' (cons 'b' (cons 'c' nil)))]

@@ -63,10 +63,12 @@ pub fn merge(node: Node) -> Node {
                 tasks.push(Task::Visit(right));
                 tasks.push(Task::Visit(left));
             }
-            // (a literal binds nothing: what a scope that runs first in it
-            // binds would come from outside it, which the type checker is
-            // to find)
-            Task::Visit(Node::Scope(s)) if s.kind.literal() => done.push(Node::Scope(s)),
+            // (a literal binds nothing, and neither does the value of a
+            // field: what a scope that runs first in one binds would come
+            // from outside it, which the type checker is to find)
+            Task::Visit(Node::Scope(s)) if s.kind.literal() || s.kind == ScopeKind::Value => {
+                done.push(Node::Scope(s))
+            }
             Task::Visit(Node::Scope(s)) => {
                 let (kind, mut args, body) = s.into_parts();
                 let (body, inner) = hoist(body);

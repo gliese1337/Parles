@@ -37,6 +37,12 @@
 //! Literals nest, so the machine keeps a list of marks.  For `map` the items
 //! are keys and what they stand for, by turns.
 //!
+//! `at rN rM` is the item of the vector or the tuple in the first register
+//! at the position in the second argument, counting from 0, `key rN rM` what
+//! the key in the second stands for in the map in the first, `has rN rM`
+//! whether the map has that key, and `size rN` the number of items of a
+//! tuple or a vector, or of keys of a map.
+//!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
 //!
@@ -134,9 +140,20 @@ pub enum Op {
     Tup,
     Vec,
     Map,
+    /// The item of the vector or the tuple in the first argument at the
+    /// position in the second, counting from 0.
+    At,
+    /// What the key in the second argument stands for in the map in the
+    /// first.
+    Key,
+    /// Whether the map in the first argument has the key in the second.
+    Has,
+    /// How many items the tuple or the vector in the first argument has, or
+    /// how many keys the map.
+    Size,
 }
 
-const OPS: [(Op, &str); 33] = [
+const OPS: [(Op, &str); 37] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -170,6 +187,10 @@ const OPS: [(Op, &str); 33] = [
     (Op::Tup, "tup"),
     (Op::Vec, "vec"),
     (Op::Map, "map"),
+    (Op::At, "at"),
+    (Op::Key, "key"),
+    (Op::Has, "has"),
+    (Op::Size, "size"),
 ];
 
 impl Op {

@@ -1,4 +1,5 @@
-"""Programs nested to a chosen depth, and a harness that compiles them at growing depths.
+"""Programs nested to a chosen depth (or, the shapes called high-, with a stack of a chosen
+height), and a harness that compiles them at growing depths.
 
     python3 depth.py --list                      the shapes
     python3 depth.py SHAPE N                     writes the program, N levels deep
@@ -75,6 +76,14 @@ SHAPES = {
     'type-on-word':  ('a word declared to take a function that takes a function ...',
                       lambda n: '\\f : ' + '(A ' * n + '(A -> A)' + ' -> A)' * n + ' [drop]; 7'),
     'comment':       ('a commented-out nest', lambda n: '1 #; ' + '[' * n + '1' + ']' * n),
+    # not nests: a stack n values high, whose type has n items
+    'high-values':   ('a vector of n numbers: #[0 1 2]', lambda n: '#[' + ' '.join(map(str, range(n))) + ']'),
+    'high-computed': ('a vector of n tuples with a sum in each: #[#(+ 0 1 "a") #(+ 1 1 "a")]',
+                      lambda n: '#[' + ' '.join('#(+ %d 1 "a")' % i for i in range(n)) + ']'),
+    'high-taken':    ('n values put on the stack by one word, then dropped one by one',
+                      lambda n: '\\f [' + '1 ' * n + ']; ' + 'drop ' * n + 'f'),
+    'high-unknown':  ('a vector of n uses of a variable whose type is not known yet: \\x 5; #[x x x]',
+                      lambda n: '\\x 5; #[' + 'x ' * n + ']'),
 }
 
 def limit_stack(kib):
