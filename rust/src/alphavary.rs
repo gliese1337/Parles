@@ -30,7 +30,21 @@ use crate::ast::{
 use crate::data::Data;
 use crate::types::Type;
 use crate::Error;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+thread_local! {
+    /// PROTOTYPE: for each reference that several words could be meant by,
+    /// the name it was given here and the candidates, the innermost first:
+    /// the new names of definitions, then the source name if a constructor,
+    /// a field or a built-in word has it.
+    pub static OVERLOADS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
+}
+
+/// Is this the name that `alphavary` gave an overloaded reference?
+pub fn overloaded(name: &str) -> bool {
+    name.contains("::")
+}
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -48,6 +62,12 @@ struct Names<'d> {
     /// the source names bound so far, in order, so that a scope can be left
     /// by undoing its bindings
     trail: Vec<String>,
+    /// the new names of the words bound to quotes (definitions)
+    words: HashSet<String>,
+    /// the names of the built-in words
+    builtins: HashSet<String>,
+    /// how many overloaded references there have been
+    overloads: std::cell::Cell<usize>,
 }
 
 impl<'d> Names<'d> {
@@ -58,6 +78,13 @@ impl<'d> Names<'d> {
             prenamed: HashMap::new(),
             bound: HashMap::new(),
             trail: Vec::new(),
+            words: HashSet::new(),
+            builtins: crate::builtins::typetable()
+                .into_iter()
+                .map(|(n, _)| n.to_string())
+                .chain([crate::builtins::SIZE.to_string(), crate::builtins::ITER.to_string()])
+                .collect(),
+            overloads: std::cell::Cell::new(0),
         }
     }
 
@@ -183,6 +210,7 @@ impl<'d> Names<'d> {
         let group = letchain(quote, binder);
         for (_, b) in &group {
             let name = self.genvar(&b.args[0].val);
+            self.words.insert(name.clone());
             self.prenamed.insert(node_id(b), name);
         }
         for (_, b) in &group {
@@ -271,6 +299,38 @@ fn next_arm<'a>(
 }
 
 fn rename(word: &Word, names: &Names) -> Node {
+    // the words that the name could mean: the definitions in scope, from
+    // the innermost out to the first variable that is not one, which hides
+    // the rest; and if there is none, what the name means everywhere
+    if let Some(chain) = names.bound.get(&word.val) {
+        let mut cands: Vec<String> = Vec::new();
+        let mut hidden = false;
+        for n in chain.iter().rev() {
+            if cands.contains(n) {
+                continue;
+            }
+            if !names.words.contains(n) {
+                hidden = true;
+                break;
+            }
+            cands.push(n.clone());
+        }
+        if !cands.is_empty() && !hidden {
+            let global = names.builtins.contains(&word.val)
+                || names.data.ctor(&word.val).is_some()
+                || names.data.accessor(&word.val).is_some();
+            if global {
+                cands.push(word.val.clone());
+            }
+        }
+        if cands.len() >= 2 && std::env::var_os("PARLES_NO_OVERLOAD").is_none() {
+            let k = names.overloads.get();
+            names.overloads.set(k + 1);
+            let name = format!("{}::{}", word.val, k);
+            OVERLOADS.with(|o| o.borrow_mut().insert(name.clone(), cands));
+            return Node::Word(Word { val: name, ty: word.ty.clone() });
+        }
+    }
     Node::Word(match names.get(&word.val) {
         Some(name) => Word { val: name.clone(), ty: word.ty.clone() },
         None => word.clone(),
@@ -402,6 +462,7 @@ fn vary(node: Option<&Node>, names: &mut Names) -> Result<Option<Node>> {
 }
 
 pub fn alphavary(node: &Node, data: &Data) -> Result<Node> {
+    OVERLOADS.with(|o| o.borrow_mut().clear());
     let renamed = vary(Some(node), &mut Names::new(data))?;
     Ok(renamed.expect("code stays code"))
 }
