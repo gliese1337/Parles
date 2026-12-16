@@ -90,6 +90,26 @@ is equivalent to
 
 Reassignments thus do not effect closure variables in higher scopes, and most likely will not occupy the same memory (though they may if the compiler can determine that usage of the two variables does not overlap).
 
+A function that leaves several values can have each of them bound, by writing several bindings before it:
+
+    \remainder \quotient /% 17 5;
+    print "%d remainder %d" quotient remainder
+
+Nothing new is needed for this. Each binding is a function which takes one input, and a line runs from its end: `/% 17 5` leaves the quotient on top of the remainder, `\quotient` takes the top of the stack and `\remainder` takes what is on top after that. So the name written last, nearest the value, gets the top of the stack, and the names read in the opposite order to the arguments of `{quotient remainder -> ...}`. Any number of bindings can be written this way, with or without type declarations, and every one of them is in scope in the lines that follow the semicolon. The example is equivalent to both of
+
+    /% 17 5; \quotient; \remainder;
+    print "%d remainder %d" quotient remainder
+
+    {   quotient ->
+        {   remainder ->
+            print "%d remainder %d" quotient remainder
+        }
+    } /% 17 5
+
+If there are fewer values than names, the remaining names take what was already on the stack; if there are more, the others stay there. Code written between two bindings runs between them, so `\sum + 10 \first 1 2;` binds `first` to 1 and then `sum` to 12, and `\b + a \a 1 2;` can use `a` in the value of `b`. Only brackets end the scope of a binding: in `\a {\b 1 2}; ...` there is no `b` after the semicolon.
+
+(In the original implementation, the lines that follow `\a \b f x;` are part of the value of `a`: they can use `b` and cannot use `a`.)
+
 Named Functions
 =====
 

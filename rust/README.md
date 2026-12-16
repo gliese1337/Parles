@@ -48,6 +48,8 @@ cargo test
 * `tests/syntax.rs`: the syntax that only this implementation has (see
   "Beyond the Python implementation"): type, final stack and output of each
   program, or the compiler's message.
+* `tests/bindings.rs`: bindings in the value of a binding
+  (`\a \b f x; ...`), in the same form.
 * `tests/data.rs`: declared types (`#type`, constructors, fields, `#struct`,
   `#match`), in the same form, and the compiled form of a `#match`.
 * `tests/literals.rs`: tuples, vectors and maps (`#(...)`, `#[...]`,
@@ -656,6 +658,16 @@ what three kinds of old program mean: a backslash or a `%` in a string is now
 an escape or a directive, and `#;` is now a comment (it used to be the word
 `#` followed by `;`).
 
+* The value of a binding ends at the next `;` even when there are bindings
+  in it, and their scope does not end there: `\a \b f x; rest` binds two of
+  the values that `f x` leaves (the top one to `b`) and `rest` can use both.
+  The same goes for a binding after a `|` in the value of a binding
+  (`\a x | \b f; rest`). In Python `rest` is part of the value of `a`,
+  inside the scope of `b` and outside that of `a`, and so it was here. The
+  parser keeps the statements of such a value (`Pending`) and hands them to
+  the line the value was written on, which costs the same for each binding
+  however many are written one after another. A `#type` declaration can
+  follow such a line; it used to be taken to be inside the value.
 * The receiver of a method call is the one thing before the dot, so that
   `+ p.x p.y` is `+ (x p) (y p)`. In Python it is everything to the left,
   back to the last `;`, `|` or opening bracket, and so it was here.

@@ -380,7 +380,7 @@
     statement being read, and whether it is the value of a field of a
     #struct.  Lists that grow are kept with the last thing first."
 
-#type pending {p-seq (opt node) | p-lam (opt node) bnd node};
+#type pending {p-seq (opt node) | p-lam (opt node) bnd (opt node) | p-pipe (opt node) (list pending)};
 #type line {l-pend : (list pending)  l-stops : num  l-items : (list node)  l-fld : bool};
 #type wait {
     w-scope num (opt (list node))
@@ -515,7 +515,12 @@
     nil [rest]
   | cons [p t -> finish (#match {
         p-seq [left -> after left rest]
-      | p-lam [pref arg value -> some n-seq 0 value n-scope 2 (cons arg nil) after pref rest]
+      | p-lam [pref arg value ->
+            \block n-scope 2 (cons arg nil) after pref rest;
+            some #match {none [block] | some [v -> n-seq 0 v block]} value]
+      | p-pipe [left inner -> \right finish rest inner; #match {
+            none [right]
+          | some [l -> some #match {none [l] | some [r -> n-seq 1 l r]} right]} left]
     } p) t]}];
 \line-code [ln tok ->
     if = tok t-arrow [syntax "Unexpected '->'"] [finish (nodeify ln.l-items) ln.l-pend]];
@@ -589,13 +594,27 @@
                 [p-next (cons (susp ln w-scope kind some ended.l-items) outer) new-line toks decls]
         ] [p-next outer (push-item (make-scope kind (or-nil args) ended tok) ln) toks decls]]
   | w-lambda [arg ->
-        \value #match {none [nothing] | some [v -> v]} line-code ended tok;
-        \pend cons (p-lam (nodeify ln.l-items) arg value) ln.l-pend;
-        if = tok t-seq [p-next outer (line pend 0 nil ln.l-fld) toks decls]
-                       [p-loop outer (line pend ln.l-stops nil ln.l-fld) tok toks decls]]
+        \pend if empty ended.l-pend [
+            \value #match {none [nothing] | some [v -> v]} line-code ended tok;
+            cons (p-lam (nodeify ln.l-items) arg some value) ln.l-pend
+        ] [
+            #; "the value bound variables of its own, as \b f x does in \a \b f x; it is
+                not in brackets, so its statements become statements of this line and
+                what runs after them is in their scope too"
+            cons (p-lam (nodeify ln.l-items) arg none)
+                if empty ln.l-pend [ended.l-pend] [append ended.l-pend ln.l-pend]];
+        #; "a line that is itself a value or the right-hand side of a pipe ends at the
+            same token"
+        if and = tok t-seq = ln.l-stops 0
+            [p-next outer (line pend 0 nil ln.l-fld) toks decls]
+            [p-loop outer (line pend ln.l-stops nil ln.l-fld) tok toks decls]]
   | w-pipe [
-        \items join-pipe (nodeify ln.l-items) line-code ended tok;
-        p-loop outer (line ln.l-pend ln.l-stops items ln.l-fld) tok toks decls]
+        if empty ended.l-pend [
+            \items join-pipe (nodeify ln.l-items) line-code ended tok;
+            p-loop outer (line ln.l-pend ln.l-stops items ln.l-fld) tok toks decls
+        ] [
+            \pend cons (p-pipe (nodeify ln.l-items) ended.l-pend) ln.l-pend;
+            p-loop outer (line pend ln.l-stops nil ln.l-fld) tok toks decls]]
   | w-arm [arms ctor args ->
         if and = tok t-arrow is-none args [
             p-next (cons (susp ln w-arm arms ctor some ended.l-items) outer) new-line toks decls

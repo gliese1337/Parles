@@ -67,6 +67,8 @@ fn compiles_programs_as_parlesc_does() {
         r#"\sum [c acc -> if done c [acc] [next c | {k v r -> sum r + acc v}]]; sum iter #[1 2 3] 0; sum iter #{"a" 5} 0; [done] [next]"#,
         r#"\it [v : (vec 'a) -> iter v]; it #["a"]; it #[1]; [c : (cursor str num) -> next c]; \next 5; next"#,
         r#"#type p {next : num done : str}; next p 4 "s"; done p 4 "s"; iter #[1]"#,
+        r#"\f [x -> + x 1 * x 2]; \a \b f 5; \x \y \z 1 "two" 3; print a print b \a \b "p" "q"; \s + 10 \t 1 2"#,
+        r"\a 2 | /% 7 | \b; 2 | \c \d /% 7; \e 5 | + g \g 1; \h {\i 1 2; i}; #[\j \k 1 2; j k]; #type t {k}; a",
         // rejected: by the parser, by the declarations, by the type checker
         "[1",
         r#""%q""#,
@@ -100,6 +102,9 @@ fn compiles_programs_as_parlesc_does() {
         "#type cursor {c}; 1",
         "[c : (cursor num) -> c]",
         "#type point {x : num y : num}; #struct point {x : {a -> a} y : 2} 7",
+        r"\a {\b 1 2}; b",
+        r"2 | \a \b /% 7; + b",
+        r"[\a \b 1 2; x -> x]",
     ];
     for src in programs.iter().map(|p| p.as_str()).chain(also) {
         assert_eq!(selfhosted(&compiler, src), native(src), "{}", src);

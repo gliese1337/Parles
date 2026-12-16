@@ -296,6 +296,40 @@ dup dup dup dup 1 ; swap swap ; drop drop drop
 [c x -> call c x ; call c x ; call c x ; call c x] ; \h ; h [drop] 1
 \f [g x -> g g g g x] ; f [dup] 1 ; drop drop drop drop
 ''',
+    # bindings in the value of a binding (`\a \b f x ;` binds two results) and after a `|`:
+    # which code is in whose scope, and which value each name takes
+    'bindings': r'''
+\f [x -> + x 1 * x 2] ; \a \b f 5 ; print "%d %d" a b
+\a \b \c 1 "two" 3 ; print "%d %s %d" c b a
+\q \r /% 7 2 ; + q r
+\a : str \b : num 1 "s" ; print "%s %d" a b
+print a print b \a \b "top" "second"
+{ print a ; print b } \a \b "top" "second"
+\a + 10 \b 1 2 ; + a b
+\a \b 1 2 3 ; + a b ; +
+\a { \b "x" "y" ; print b } ; print a
+\x 1 ; \a + 5 \x 2 ; + a x
+\a \f [+ 1] 5 ; f a ; f f a
+\f [+ 1] \a 5 ; f a
+\a \b 1 | /% 7 ; + a b
+\a 7 | /% 2 | \b ; + a b
+7 | \a \b /% 2 ; + a b
+\a 5 | + b \b 1 ; + a b
+[ \a \b /% 7 2 ; + a b ] ; call
+[ x -> \a \b x x ; + a b ] ; \h ; h 1
+#[ \a \b 1 2 ; a b a ] ; size
+#( \a \b 1 "s" ; a b ) ; #0
+\a \b \c \d 1 2 3 4 ; \e \f a b ; + c + d + e f
+\go [n -> \r \q /% n 2 ; if = q 0 [r] [+ r go q]] ; go 13
+\two [x -> x x] ; \a \b two 1 ; \c \d two "s" ; + a b ; print c ; print d
+\a \b (1 2) ; \c \d { 3 4 } ; + + a b + c d
+#type pt {pt x : num y : num}; \p #struct pt {x : \a \b 1 2 ; + a b y : 3} ; + p.x p.y
+#type (opt 'a) {none | some 'a}; \a \b some 1 none ; #match {none [0] | some [n -> n]} a ; b
+\a \b dup 1 ; \k [x y -> x] ; k a b ; \c \d swap 1 "s" ; print c
+\a if #t [\b 1 2 ; b] [3] ; + a
+\a \b 1 2 ; \b \a a b ; - a b
+\a 1 \b 2 ; \c + a b \d 3 ; + c d
+''',
 }
 
 def main(argv):

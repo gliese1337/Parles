@@ -869,6 +869,38 @@ impl Parser {
                         return Ok(program);
                     }
                 };
+                if !ended.pending.is_empty() && matches!(wait, Wait::Lambda { .. } | Wait::Pipe) {
+                    // The line that ended bound variables of its own, as the
+                    // value `\b f x` of `\a` does in `\a \b f x; ...`.  It
+                    // is not in brackets, so what runs after it is in their
+                    // scope as well: its statements become statements of
+                    // this line, and the rest of this line follows them.  (A
+                    // binding is the last thing read on such a line, and the
+                    // token that ended its value ended the line.)
+                    debug_assert!(ended.items.is_empty() && tok != Tok::ArgArrow);
+                    let before = nodeify(std::mem::take(&mut line.items));
+                    let count = ended.pending.len();
+                    if line.pending.is_empty() {
+                        // (so that a binding in a value in a value, and so
+                        // on, is not moved once for each of them)
+                        line.pending = ended.pending;
+                    } else {
+                        line.pending.extend(ended.pending);
+                    }
+                    match wait {
+                        Wait::Lambda { arg } => {
+                            // `arg` takes what is on top of the stack by then
+                            line.pending.push(Pending::Lambda { prefline: before, arg, value: None });
+                            if tok == Tok::Seq && !line.stops.has(&tok) {
+                                tok = self.next()?;
+                            }
+                        }
+                        _ => line.pending.push(Pending::Pipe { left: before, count }),
+                    }
+                    // if this line is itself a value or the right-hand side
+                    // of a `|`, the same token ends it
+                    continue;
+                }
                 match (wait, ended.end(&tok)) {
                     (Wait::Scope { kind, args: None }, Line::Args(_)) if kind.literal() => {
                         return syntax(format!(
@@ -889,17 +921,17 @@ impl Parser {
                         // the variable's scope is everything that executes
                         // after it: whatever was written to its left on this
                         // line, then the lines that follow the semicolon.
-                        let value = value.code()?.unwrap_or_else(Node::nothing);
+                        let value = Some(value.code()?.unwrap_or_else(Node::nothing));
                         let prefline = nodeify(std::mem::take(&mut line.items));
                         line.pending.push(Pending::Lambda { prefline, arg, value });
-                        if tok != Tok::Seq {
+                        if tok != Tok::Seq || line.stops.has(&tok) {
                             // the token that ended the value is still to be
-                            // dealt with by this line
+                            // dealt with by this line: if the line is a value
+                            // or the right-hand side of a `|`, it ends there
+                            // too, and the lines that follow the semicolon
+                            // are read by the line of the scope
                             continue;
                         }
-                        // those lines run to the end of the scope, whatever
-                        // this line was to stop at
-                        line.stops = Stops::Nothing;
                     }
                     (Wait::Pipe, right) => {
                         line.items =
@@ -1099,8 +1131,13 @@ impl Parser {
 enum Pending {
     /// What was written before a `;`.
     Seq(Option<Node>),
-    /// `prefline \arg value ;`
-    Lambda { prefline: Option<Node>, arg: Word, value: Node },
+    /// `prefline \arg value ;`  There is no `value` when it was a line with
+    /// statements of its own, which are the statements before this one.
+    Lambda { prefline: Option<Node>, arg: Word, value: Option<Node> },
+    /// `left |`, where the right-hand side has statements of its own: they
+    /// are the `count` statements before this one, and the right-hand side
+    /// runs from the first of them to the end of the scope.
+    Pipe { left: Option<Node>, count: usize },
 }
 
 /// Builds the code of a scope from its statements: `last`, preceded by the
@@ -1112,14 +1149,32 @@ fn finish(pending: Vec<Pending>, last: Option<Node>) -> Option<Node> {
         (first, None) => first,
     };
     let mut rest = last;
+    // the pipes whose right-hand sides are being built, each with the number
+    // of the statement its right-hand side starts at
+    let mut pipes: Vec<(usize, Option<Node>)> = Vec::new();
+    let mut number = pending.len();
     for statement in pending.into_iter().rev() {
+        number -= 1;
         rest = match statement {
             Pending::Seq(left) => after(left, rest),
             Pending::Lambda { prefline, arg, value } => {
                 let block = Node::scope(ScopeKind::Block, vec![arg], after(prefline, rest));
-                Some(Node::seq(value, block))
+                match value {
+                    Some(value) => Some(Node::seq(value, block)),
+                    None => Some(block),
+                }
+            }
+            Pending::Pipe { left, count } => {
+                pipes.push((number - count, left));
+                rest
             }
         };
+        while pipes.last().is_some_and(|(start, _)| *start == number) {
+            rest = match (pipes.pop().and_then(|(_, left)| left), rest) {
+                (Some(left), Some(right)) => Some(Node::sequence(SeqKind::Pipe, left, right)),
+                (left, right) => left.or(right),
+            };
+        }
     }
     rest
 }
