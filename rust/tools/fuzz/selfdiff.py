@@ -2,10 +2,11 @@
 program per line) and reports the programs on which they differ: in what they print, or in the
 message they stop with.
 
-    python3 selfdiff.py PARLESC PARLESVM PARLESC_CODE [--fragment] FILE...
+    python3 selfdiff.py PARLESC PARLESVM PARLESC_CODE [--fragment] [--llvm] FILE...
 
 PARLESC_CODE is selfhost/parlesc.par compiled (`parlesc ../selfhost/parlesc.par > parlesc.code`).
-With --fragment the lines are fragments and not programs.  A program on which the compiler in
+With --fragment the lines are fragments and not programs.  With --llvm what the two write is
+LLVM code and not the program for the machine.  A program on which the compiler in
 Parles takes more than a minute is counted as a timeout and not as a difference.  Neither is a
 program that imports a file which cannot be read: the compiler in Parles has no way to find that
 out, and is stopped by the machine.  Exits with status 1 if any program differs."""
@@ -15,9 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 args = sys.argv[1:]
 fragment = '--fragment' in args
 if fragment: args.remove('--fragment')
+llvm = '--llvm' in args
+if llvm: args.remove('--llvm')
 if len(args) < 4: sys.exit(__doc__)
 parlesc, vm, code, paths = args[0], args[1], args[2], args[3:]
-flag = ['--fragment'] if fragment else []
+flag = (['--fragment'] if fragment else []) + (['--llvm'] if llvm else [])
 
 def limit():
     resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))

@@ -1,5 +1,5 @@
 //! Compiles and runs every program in tests/programs, and every fragment in
-//! ../tests (the ones shared with the Python implementation) and in
+//! ../tests (the ones that the first implementation, in Python, had) and in
 //! tests/fragments (those that use syntax only this implementation has),
 //! through the same two-process pipeline as the command line (parlesc |
 //! parlesvm, with --fragment for the fragments), and compares what is

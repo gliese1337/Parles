@@ -7,6 +7,9 @@ description = "Compiler and virtual machine for the Parles concatenative languag
 [lib]
 name = "parles"
 path = "src/lib.rs"
+# (the static library is what a program compiled to LLVM code is linked
+# with: see src/vm/rt.rs)
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "parlesc"

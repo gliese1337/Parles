@@ -1,8 +1,10 @@
 # Parles in Rust
 
 The Parles compiler and virtual machine. It began as a conversion of the
-Python implementation in the directory above and is now where the language is
-developed. No dependencies outside the standard library.
+first implementation, which was in Python (see "The Python implementation"
+below), and is now where the language is developed. No dependencies outside
+the standard library; to make a program of the system out of a Parles
+program, `clang` is needed as well (see "LLVM code").
 
 ## Build and run
 
@@ -11,9 +13,10 @@ cargo build --release
 target/release/parlesc tests/programs/forward.par | target/release/parlesvm
 ```
 
-`parlesc [--fragment] [program.par]` reads a program from standard input, or
-from the file named as its argument, and writes the compiled program to
-standard output. The files that the program imports (`#import`, see
+`parlesc [--fragment] [--llvm] [program.par]` reads a program from standard
+input, or from the file named as its argument, and writes the compiled
+program to standard output: the program for the machine, or with `--llvm`
+the same program as LLVM code (see "LLVM code" below). The files that the program imports (`#import`, see
 "Modules" below) are looked for from where that file is, or from the
 working directory if the program comes from standard input, and are
 compiled into the one program that is written. An error goes to standard error as `Type error: ...` or
@@ -73,7 +76,8 @@ type a piece of code has and what it leaves. `tests/structure.rs`, the
 programs of `tests/programs`, `tests/initialise.rs` and part of
 `tests/selfhost.rs` are of programs.
 
-* `tests/types.rs`: the cases of `ParlesTypeTest.py` (inferred type or
+* `tests/types.rs`: the cases of the type tests that the Python
+  implementation had (inferred type or
   rejection, and the stack the VM leaves), and a few more for syntax errors,
   run-time errors and the cases listed under "Differences" below.
 * `tests/structure.rs`: programs. What the statements outside all brackets
@@ -89,8 +93,8 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
   prints and its status, which are what they were when the machine ran the
   statements, or the compiler's message; the text of the values, object by
   object; and what the machine says to values that no compiler writes.
-* `tests/syntax.rs`: the syntax that only this implementation has (see
-  "Beyond the Python implementation"): type, final stack and output of each
+* `tests/syntax.rs`: the syntax that the first implementation did not have
+  (see "Beyond the first implementation"): type, final stack and output of each
   program, or the compiler's message.
 * `tests/bindings.rs`: bindings in the value of a binding
   (`\a \b f x; ...`), in the same form.
@@ -133,34 +137,46 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
   `.input` file beside it reads that, and the lines of an `.args` file are
   its arguments; a status that is not 0 is the last line of what is
   expected. `PARLES_UPDATE=1 cargo test` rewrites the `.expected` files.
-  Fragments that the Python implementation cannot compile belong in
-  `tests/fragments`.
+  The fragments in `../tests` are those of the first implementation; the
+  ones that use anything newer are in `tests/fragments`.
+* `tests/llvm.rs`: programs as LLVM code (see "LLVM code" below). The code
+  that the compiler in Parles writes with `--llvm` is what this one writes,
+  for the test programs and fragments, for some two dozen programs about
+  what the code is made of, and in a release build for the compiler in
+  Parles itself; what the code of small programs says, line by line; and,
+  where there is a `clang` of LLVM 18 or later (`PARLES_CLANG` names
+  another one), every test program and fragment compiled, linked and run
+  against its `.expected` file, and each thing that stops a compiled
+  program with what it says. Without a `clang` those two tests pass and say
+  that they compiled nothing.
 * Unit tests in `src/format.rs`: each directive against what C prints.
 
 ## Layout
 
-| Rust                 | Python                          |                                             |
-|----------------------|---------------------------------|---------------------------------------------|
-| `src/parser.rs`      | `ParlesParser.py`               | tokenizer and parser                        |
-| `src/ast.rs`         | `ParlesAST.py`                  | syntax tree; flattened form for the back end |
-| `src/types.rs`       | `ParlesTypes.py`                | types                                       |
-| `src/modules.rs`     |                                 | modules: taking them out of the tokens, reading imported files; the names in scope that the marks left behind act on |
-| `src/alphavary.rs`   | `ParlesAlphavary.py`            | unique names; scope of words; the candidates of overloaded references |
-| `src/simplify.rs`    | `ParlesSimplify.py`             | merging scopes; flattening                  |
-| `src/typechecker.rs` | `ParlesTypeChecker.py`          | type inference                              |
-| `src/data.rs`        |                                 | declared types: constructors, fields, their numbers |
-| `src/builtins.rs`    | `ParlesBuiltins.py`             | code and types of the built-in words        |
-| `src/codegen.rs`     | `ParlesCodegen.py`              | code generation                             |
-| `src/program.rs`     | `ParlesStructs.py`              | instructions, quotations, initialised values, the text format |
-| `src/format.rs`      |                                 | printf directives: parsing and formatting   |
-| `src/compiler.rs`    | `ParlesCompiler.py`             | the pipeline, linking, running the statements of a program |
-| `src/vm.rs`          | `ParlesVM.py`, `ParlesVMInstructions.py`, `ParlesStructs.py` | the machine, writing down and making the initialised values, and the loader |
-| `src/bin/parlesc.rs`, `src/bin/parlesvm.rs` | the two `__main__` blocks | command line        |
+| | |
+|---|---|
+| `src/parser.rs`      | tokenizer and parser                        |
+| `src/ast.rs`         | syntax tree; flattened form for the back end |
+| `src/types.rs`       | types                                       |
+| `src/modules.rs`     | modules: taking them out of the tokens, reading imported files; the names in scope that the marks left behind act on |
+| `src/alphavary.rs`   | unique names; scope of words; the candidates of overloaded references |
+| `src/simplify.rs`    | merging scopes; flattening                  |
+| `src/typechecker.rs` | type inference                              |
+| `src/data.rs`        | declared types: constructors, fields, their numbers |
+| `src/builtins.rs`    | code and types of the built-in words        |
+| `src/codegen.rs`     | code generation                             |
+| `src/program.rs`     | instructions, quotations, initialised values, the text format |
+| `src/format.rs`      | printf directives: parsing and formatting   |
+| `src/compiler.rs`    | the pipeline, linking, running the statements of a program |
+| `src/vm.rs`          | the machine, writing down and making the initialised values, and the loader |
+| `src/llvm.rs`        | a compiled program as LLVM code             |
+| `src/vm/rt.rs`       | what a program compiled to LLVM code runs on: the machine's operations as functions of a library |
+| `src/bin/parlesc.rs`, `src/bin/parlesvm.rs` | command line           |
 
-## Beyond the Python implementation
+## Beyond the first implementation
 
-The top-level README describes these; the Python implementation has none of
-them.
+The top-level README describes these; the first implementation, in Python,
+had none of them.
 
 * Strings have escapes and `printf` directives. A literal with directives
   compiles to the instruction `s = fmt "<format>`, which pops one value for
@@ -169,7 +185,7 @@ them.
 * `read`, `length`, `char-at`, `slice` and `fail` (instructions `read`, `len`,
   `char`, `slice` and `fail`; `slice rN rM` takes the string and the first
   position from its arguments and pops the second position from the stack),
-  and `=` on values of any one type, where Python's is for
+  and `=` on values of any one type, where it used to be for
   numbers; the instruction is still `eq`. The machine keeps a string as
   UTF-8. The first time a string that is not all ASCII is measured or
   indexed, the offset of each of its characters is noted, so `char-at` takes
@@ -1034,13 +1050,15 @@ before, and so is one that many old variables were given values in.
 `../selfhost/parlesc.par` is the compiler again, written in Parles: one file
 of definitions and a `main`, which reads a program with `read` and prints
 the compiled program a line at a time, or stops with `fail` and the message
-that `parlesc` gives. It is run by `parlesvm`; an argument `--fragment` after
-the name of its input is to it what `--fragment` is to `parlesc`:
+that `parlesc` gives. It is run by `parlesvm`; the arguments `--fragment`
+and `--llvm` after the name of its input, in either order, are to it what
+they are to `parlesc`:
 
 ```
 target/release/parlesc ../selfhost/parlesc.par > parlesc.code
 target/release/parlesvm parlesc.code program.par > program.code
 target/release/parlesvm parlesc.code fragment.par --fragment > fragment.code
+target/release/parlesvm parlesc.code program.par --llvm > program.ll
 ```
 
 `program.code` is what `parlesc program.par` writes. The name of the input
@@ -1211,6 +1229,154 @@ that takes 3% more steps, 483 million for 469, and 249 MB where it took
 as described under "Initialised values": the same text or the same message
 for 39,330 programs.
 
+## LLVM code
+
+With `--llvm`, `parlesc` writes a program as LLVM code and not as the text
+that the machine loads, and `clang` makes a program of the system of it:
+
+```
+cargo build --release
+target/release/parlesc --llvm tests/programs/scan.par > scan.ll
+clang -O1 -Wno-override-module scan.ll target/release/libparles.a -o scan -lpthread -ldl -lm
+./scan tests/programs/scan.input
+```
+
+The code is the text form of LLVM's code, for LLVM 18 or later (it has
+pointers of one type only, `ptr`). It names no processor and no system, so
+`clang` compiles it for the one it runs on and says so, unless
+`-Wno-override-module` tells it not to. `libparles.a` is this crate as a
+library (`crate-type` in `Cargo.toml`), which `cargo build` writes beside
+the binaries; what a compiled program uses of it is `src/vm/rt.rs` and the
+machine's values. The libraries after it are the ones that Rust's own
+library needs from the system, which differ from one system to another:
+
+```
+cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs
+```
+
+lists them. On Windows the library is `target\release\parles.lib`, and the
+line should be this, or this with the list that the command above gives:
+
+```
+clang -O1 -Wno-override-module scan.ll target\release\parles.lib -o scan.exe -lkernel32 -ladvapi32 -lntdll -luserenv -lws2_32 -ldbghelp -lbcrypt
+```
+
+(That line has not been run: the code was compiled here for
+`x86_64-pc-windows-msvc`, `aarch64-unknown-linux-gnu` and
+`arm64-apple-macosx` with `clang -c --target=...`, which shows that LLVM
+takes it for those, and it was linked and run on Linux for x86-64 only.)
+With `-s -Wl,--gc-sections` as well, the program of a few lines is half a
+megabyte and not seven.
+
+`parlesc --fragment --llvm` does the same for a fragment, whose program
+prints the stack it leaves, as `parlesvm --fragment` does.
+
+### What the program is
+
+What is compiled is the program that the machine would be given: the
+compiler does everything it did before, the running of the statements
+outside all brackets included, and `--llvm` only changes how the result is
+written (`llvm::llvm`, where the form of the code is described with an
+example). Each quotation is a function, each instruction a block of it, and
+each operation of the machine a call of a function of the library that does
+what the machine does (`parles_op_add`, `parles_op_put`, ...), on the
+machine's own values: the maps, the cursors, the formats, equality, the
+order of keys and every message are the machine's code. Jumps are branches,
+a `jtag` is a `switch`, and a call is a call of the processor, which leaves
+its frame first if nothing follows it in the quotation (`musttail`), so a
+loop written as a word that calls itself last runs in constant room, as on
+the machine. The constructors and the initialised values are in the code as
+the lines `d`, `e` and `o` of the program text, which the library reads when
+the program starts, as the machine reads them.
+
+The program takes the arguments that `parlesvm` takes after the name of the
+program, and `main` is given the same: `./args - alpha beta` gives it 4, its
+own name, `-`, `alpha` and `beta`. What it reads with `read` is the file
+that is its first argument, or the standard input if that is `-` or there is
+none. It differs from the machine running the same program in these ways:
+
+* What stops it is said with `Run-time error:` where the machine says `VM:`
+  (`Run-time error: division by zero`). The message of `fail` is the same.
+* Its calls are on a stack of the processor, of 1024 megabytes, or as many
+  as the environment variable `PARLES_STACK` says. The machine keeps its
+  frames where it keeps everything else, so a program that calls a few
+  million deep without ending (not by a call that is last in a word: that
+  takes no room) runs on the machine as long as there is memory, and
+  compiled is stopped when its stack is full: `Run-time error: the stack of
+  calls is full (PARLES_STACK is its size in megabytes)`. A word that calls
+  itself 3,000,000 deep runs in the 1024; the room is taken as it is used.
+* The file to read is opened when the program first reads, where `parlesvm`
+  opens it before it starts. A first argument that is not a file is
+  therefore no trouble to a program that does not read.
+* The name of the program, argument 0, is that of the binary.
+
+### The compiler in Parles
+
+`selfhost/parlesc.par` writes the same code when `--llvm` follows the name
+of its input (the part "LLVM code" of the file, which follows
+`src/llvm.rs`): byte for byte, which is what `tests/llvm.rs` checks. So the
+compiler in Parles compiles itself to a program of the system, which then
+needs neither `parlesc` nor `parlesvm`:
+
+```
+target/release/parlesc --llvm ../selfhost/parlesc.par > parlesc.ll
+clang -O1 -Wno-override-module parlesc.ll target/release/libparles.a -o parlesc-in-parles -lpthread -ldl -lm
+./parlesc-in-parles program.par > program.code
+./parlesc-in-parles program.par --llvm > program.ll
+./parlesc-in-parles ../selfhost/parlesc.par --llvm > again.ll
+```
+
+`again.ll` is `parlesc.ll`.
+
+### What was measured
+
+* The two compilers write the same code: `selfdiff.py --llvm` on 36,840
+  generated programs and fragments (`gen_typed.py`, `gen_data.py`,
+  `gen_mutate.py` with the groups `literals`, `collections`, `cursors`,
+  `structure` and `init`, `gen_init.py` with and without `--edges`,
+  `gen_modules.py`), of which 13,254 compile, and on the 36 test sources;
+  none differ. The compiler in Parles writes the code of itself that
+  `parlesc` writes, when it is run by the machine and when it is run as the
+  program made of that code. Without `--llvm` the two write what they
+  wrote (`selfdiff.py` on 5,400 of the same programs, and `diff.py`, the
+  build before against this one, on 23,507 fragments: all identical).
+* A compiled program does what the machine does: `llvmdiff.py`, which
+  compiles each program both ways, makes a binary with `clang` and compares
+  what is printed, what is said and the status, on 28,327 generated programs
+  and fragments (those generators, and `gen_program.py`), of which 4,816
+  compile and run; 4,407 end and 409 are
+  stopped (division by zero, overflow, a missing key, the program's own
+  `fail`), with the same words. The only difference found was the name of
+  the program in a `main` that prints it, which the tool now gives both as
+  `-`.
+* How fast. The compiler in Parles compiling itself, the best of three runs
+  of each: 28.4 s on the machine and 14.2 s compiled (`-O1`; 15.0 s with
+  `-O0` and 13.3 s with `-O2`), on a machine that was doing other things
+  besides, where the runs of one kind differ by a third. A loop that counts
+  20,000,000 down with a word that calls itself, with a remainder and a sum
+  each time round: 25.9 s and 7.8 s. So a compiled program takes a half to
+  a third of the time. It is not more because the work is the library's as
+  it was the machine's: in a profile of the compiler compiling itself
+  (14,124 samples a millisecond apart), 7% of the time is in the code that
+  `clang` compiled, 21% in the system's C library (allocating, freeing and
+  copying), 17% in letting go of values, and the rest in the operations, the most in `parles_push` (10%),
+  `parles_op_fld` (6%), `parles_op_mov` and `parles_op_pop` (5% each). What
+  LLVM can do for a program is therefore little, and `-O0` is nearly as good
+  as `-O2`: nothing of an operation is in the code for it to work on.
+* How long `clang` takes: 7.5 s with `-O0`, 21.7 s with `-O1` and 24.2 s
+  with `-O2` for the compiler in Parles, which is 8.2 megabytes of code in
+  2,732 functions; a third of a second for a test program.
+
+### What it does not do
+
+Numbers are not added in the code, nor are values pushed and popped there:
+every operation is a call. The values are those of the machine, reference
+counts and all, and the environment of a scope that defines a recursive word
+is kept until the program ends, as on the machine. Making the code do some
+of the work itself (arithmetic on numbers, the stack, the variables of the
+frame) is what would make a compiled program faster than this, and the
+profile says how much there is to gain from each.
+
 ## Stacks in types
 
 A stack in a type is written from the bottom up, in source and in what the
@@ -1223,30 +1389,20 @@ to the other; argument lists, the fields of a declared type and the final
 stack that `parlesvm` prints are in the order of a call, top first, as they
 always were.
 
-## Compatibility with the Python implementation
+## The Python implementation
 
-The Python implementation compiles fragments (it has no `main`: see
-"Programs and fragments"). For a fragment that uses none of the above, the
-compiled text is the same, byte for byte, and type errors have the same
-messages, so the halves can be mixed: `python3 ParlesCompiler.py | parlesvm
---fragment` and `parlesc --fragment | python3 ParlesVM.py` both work. The
-Python VM does not have the instructions `fmt`, `and`, `or`, `new`, `get`,
-`fld`, `jtag`, `read`, `len`, `char`, `slice`, `fail`, `mark`, `tup`, `vec`,
-`map`, `args` and `exit`.
-One kind of old program is treated differently: `=` on two values that are
-not numbers is a type error in Python, and here it is accepted if they have
-the same type, or else rejected with a message that may name the two types
-the other way round.
-
-`tools/compare.py` checks this. It runs both implementations on the type test
-cases, the fragments in `../tests` and any files of extra fragments (one per
-line), and reports every difference in the compiled text, the error message
-and what the VMs print. `tools/fuzzgen.py` writes such a file by mutating the
-test programs:
+Parles was first implemented in Python: a compiler and a machine for
+fragments, in the top directory. This crate began as a conversion of it,
+and for as long as it was there the two were kept in step: for a fragment
+that used nothing newer, the compiled text was the same byte for byte and
+the messages were the same. It has been removed; it is in the history of
+the repository, with the tool that compared the two (`tools/compare.py`).
+What is left of it here is its tests: the fragments in `../tests`, and the
+cases of `tests/types.rs`. `tools/fuzzgen.py` writes mutations of those
+fragments, one to a line, as it did for the comparison:
 
 ```
 python3 tools/fuzzgen.py .. 4000 2 > /tmp/fuzz.txt
-python3 tools/compare.py .. target/release /tmp/fuzz.txt
 ```
 
 ## Changing the compiler without changing what it does
@@ -1257,8 +1413,8 @@ harness that measured how deep programs can nest. See `tools/fuzz/README.md`.
 
 ## Differences
 
-These are the differences for programs that both implementations accept or
-ought to. The syntax under "Beyond the Python implementation" also changes
+These are the differences from the Python implementation, for programs that
+both accept or ought to. The syntax under "Beyond the first implementation" also changes
 what three kinds of old program mean: a backslash or a `%` in a string is now
 an escape or a directive, and `#;` is now a comment (it used to be the word
 `#` followed by `;`).

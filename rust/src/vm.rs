@@ -59,6 +59,8 @@ use std::io::{Read, Write};
 use std::ops::Deref;
 use std::rc::Rc;
 
+pub mod rt;
+
 /// A string.
 ///
 /// A program counts a string's characters (code points) and asks for them by
@@ -513,11 +515,15 @@ impl Drop for Data {
     }
 }
 
+// (The layout is fixed, three words of which the first says what the value
+// is, because compiled code has values of its own: see `rt`.  One that is
+// all zeros is `None`, and a number is 1 and then the number.)
 #[derive(Clone)]
+#[repr(C, u64)]
 pub enum Value {
     /// what a register or variable holds before anything is stored in it
-    None,
-    Int(i64),
+    None = 0,
+    Int(i64) = 1,
     Str(Rc<Text>),
     /// a quotation, by its index in the program
     Quot(usize),
@@ -1160,7 +1166,7 @@ fn execute<W: Write>(
     });
     // the values that the program starts with, and how many environments
     // have been made
-    let (objects, mut made) = restore(image, prog, &ctors, &genv)?;
+    let (objects, mut made) = restore(image, prog.len(), &ctors, &genv)?;
     // start up the main function
     let mut frames = vec![Frame::new(prog, entry, genv, 0, &mut made)?];
     let mut ip: usize = 0;
@@ -1492,10 +1498,11 @@ fn execute<W: Write>(
 // ------------------------------------------------------ initialised values
 
 /// Makes the values of an image, which is used up.  Returns the objects,
-/// by number, and the greatest number that an environment has.
+/// by number, and the greatest number that an environment has.  `quots`
+/// is how many quotations the program has.
 fn restore(
     image: Image,
-    prog: &[Quotation],
+    quots: usize,
     ctors: &[Rc<CtorDef>],
     genv: &Rc<Env>,
 ) -> Result<(Vec<Value>, u64), String> {
@@ -1532,7 +1539,7 @@ fn restore(
     for object in image.objects {
         let made = match object {
             Object::Clos(quot, env) => {
-                if quot >= prog.len() {
+                if quot >= quots {
                     return Err(format!("no quotation {}", quot));
                 }
                 let env = envs.get(&env).ok_or_else(|| format!("no environment {}", env))?;

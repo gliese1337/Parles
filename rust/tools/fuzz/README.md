@@ -49,7 +49,7 @@ Each writes one program per line and is repeatable from its seed.
 | `gen_init.py FILE SEED` | a program for each fragment of a file that does the fragment's work before `main`, where the compiler runs it: what the last statement leaves is bound, and `main` works it out again and ends with 0 if the two are equal, or prints both, or only refers to it | half of `gen_typed.py`'s, a third of `gen_data.py`'s |
 | `gen_init.py --edges COUNT SEED` | programs that work out, before `main` and again in it, something at an edge of what the machine does: arithmetic near the largest and the smallest number, formats with flags, widths and precisions, a key that a map does not have | all; a third are stopped |
 | `gen_apart.py COUNT SEED [DEPTH]` | well-typed programs of recursive words inside recursive words, DEPTH deep (default 5), whose inner words use the arguments, values and words of the ones around them and call them: what the types kept for such words are tested with. Keep DEPTH under 8 for a compiler from before those | 50–70% |
-| `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the type test cases and the programs in `../tests`; reads them from the Python implementation's directory | 8% |
+| `../fuzzgen.py` (`python3 tools/fuzzgen.py .. COUNT SEED`) | token mutations of the fragments in `../tests` and in `tests/fragments` | 8% |
 | `gen_comments.py PROGRAMS SEED` | the programs of a file with `#;`, operators and brackets put in at random | 6% |
 | `gen_soup.py COUNT SEED [literals]` | random token sequences, for parsers; with `literals`, the brackets `#(`, `#[` and `#{` among them | 20% parse |
 | `gen_data.py COUNT SEED [typed\|fields]` | programs with declared types: built by type over a fixed set of declarations (`typed`), or mutations and splices of seed programs about fields that several types have (`fields`) | 50%, 16% |
@@ -73,13 +73,13 @@ nothing.
 | `vmdiff.py PARLESC OLD_VM NEW_VM FILE...` | compiled programs on which two builds of `parlesvm` differ |
 | `comment_model.py REFERENCE PARLESC FILE` | `#;` comments against a model of them written independently, in Python |
 | `reduce.py crash PARLESC FILE`, `reduce.py differ OLD NEW FILE` | the first failing program of a file, cut down to a small one that still fails |
-| `selfdiff.py PARLESC PARLESVM PARLESC_CODE [--fragment] FILE...` | the programs (or fragments) on which the compiler and the compiler in Parles differ, in the text or in the message |
+| `selfdiff.py PARLESC PARLESVM PARLESC_CODE [--fragment] [--llvm] FILE...` | the programs (or fragments) on which the compiler and the compiler in Parles differ, in the text or in the message; with `--llvm`, in the LLVM code |
 | `rundiff.py OLD_PARLESC OLD_PARLESVM NEW_PARLESC NEW_PARLESVM FILE...` | the programs that do not do the same in two builds: what they print, their status, what stops them (a message of the machine and the same message of the compiler, which runs the statements outside all brackets, count as the same) |
 | `run_programs.py PARLESC PARLESVM FILE...` | `sound.py` for programs: the accepted programs that go wrong, when they are run or, in the statements outside all brackets, when the compiler runs those. Printing before `main` and calling a declared word before its definition are not counted: types do not rule them out |
 | `sound.py TYPEOF PARLESVM FILE` | the accepted programs that go wrong when run: stopped by the VM for a reason that types should rule out (a number where a function was expected, a missing field, and so on) |
 | `typeof.rs` | an example program that prints the type and the compiled form of each program, for `sound.py` (instructions inside) |
 | `dump.rs` | an example program that prints syntax trees, for comparing two parsers on `gen_soup.py`'s output (instructions inside) |
-| `../compare.py` | the Rust implementation against the Python one |
+| `llvmdiff.py PARLESC PARLESVM LIBRARY [--fragment] FILE...` | the programs that do something else as a binary made of their LLVM code (`parlesc --llvm`, `clang`, the library `target/release/libparles.a`) than on the machine: in what they print, in what they say when they are stopped, or in their status. Needs a `clang` of LLVM 18 or later (`--clang` names it) |
 
 All of them exit with status 1 if they found something.
 

@@ -1,12 +1,13 @@
-"""Writes mutated versions of the test programs, one per line.
-    python3 fuzzgen.py PYTHON_DIR COUNT SEED > programs.txt"""
+"""Writes mutated versions of the test fragments, one per line.
+    python3 fuzzgen.py DIR COUNT SEED > programs.txt
+DIR is the top of the repository: the fragments are those of DIR/tests and
+of DIR/rust/tests/fragments."""
 import os, random, re, sys
-pydir, count, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-sys.path.insert(0, pydir); sys.dont_write_bytecode = True
-from ParlesTypeTest import cases
-srcs = [c[0] for c in cases]
-tdir = os.path.join(pydir, 'tests')
-srcs += [open(os.path.join(tdir, n)).read() for n in sorted(os.listdir(tdir)) if n.endswith('.par')]
+top, count, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+srcs = []
+for tdir in (os.path.join(top, 'tests'), os.path.join(top, 'rust', 'tests', 'fragments')):
+    srcs += [open(os.path.join(tdir, n), encoding='utf-8').read()
+             for n in sorted(os.listdir(tdir)) if n.endswith('.par')]
 tok = re.compile(r'"[^"]*"|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
 corpus = [tok.findall(s) for s in srcs]
 vocab = sorted({t for c in corpus for t in c}) + ['forall', "'x", "'y", 'any', ':', '->', '|', '.', ';',
@@ -27,6 +28,6 @@ for _ in range(count):
             j = rnd.randrange(len(t)); t[i], t[j] = t[j], t[i]
         elif op == 'rep': t[i] = rnd.choice(vocab)
         else: t.insert(i, rnd.choice(vocab))
-    # keep loops short so that the Python VM finishes
+    # keep loops short
     t = ['50' if x == '100000' else x for x in t]
     print(' '.join(t))

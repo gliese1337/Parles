@@ -6,8 +6,10 @@
         parlesc parlesc.par > parlesc.code
         parlesvm parlesc.code program.par > program.code
         parlesvm parlesc.code fragment.par --fragment > fragment.code
+        parlesvm parlesc.code program.par --llvm > program.ll
 
-    The passes are those of the compiler in rust/, in the same order, and each
+    (the last is the program as LLVM code, for clang: what parlesc --llvm
+    writes).  The passes are those of the compiler in rust/, in the same order, and each
     part here says which file it follows.  A pass is a set of words that call
     each other; after the tables just below there is nothing here but
     definitions, the last of which is main.
@@ -5759,12 +5761,11 @@
         next c; \q; \v; \rest;
         cons (#match {quot [r v2 s code -> quot r v2 s x-moved places code]} quots.get q)
             x-kept rest quots places]];
-\x-print-objs [places -> #match {
-    nil []
+\x-obj-lines [places -> #match {
+    nil [nil]
   | cons [o t ->
-        print (#match {w-clos [q e -> "o c %d %d" (places.get q) e] | w-line [s -> s]} o);
-        x-print-objs places t]}];
-\x-print-envs [c -> if done c [] [next c; \k; \line; \rest; print line; x-print-envs rest]];
+        cons (#match {w-clos [q e -> "o c %d %d" (places.get q) e] | w-line [s -> s]} o)
+            x-obj-lines places t]}];
 \x-numbered [i acc -> #match {nil [acc] | cons [q t -> x-numbered + i 1 (acc.put i q) t]}];
 \x-decoded [ops c acc ->
     if done c [acc] [
@@ -5775,37 +5776,234 @@
 
 #; "Runs the initialisation of a program, whose quotations these are, the
     one to start in being the last, and prints the program that begins
-    where the initialisation ended: the constructors, the environments and
+    where the initialisation ended (as LLVM code, if ll): the constructors, the environments and
     the objects, the quotations that can still be called, and one that
     calls main, which is the one to start in.  A program without a main is
     one quotation that does nothing."
-\x-initialise [quots entry d ->
+\x-initialise [quots entry d ll ->
     \all x-numbered 0 #{} quots;
     \p xprog (x-decoded x-opcodes (iter all) #{}) (x-ctor-table #{} d.d-clist) d.d-fields;
     x-enter entry 0 nil #{} 0 nil (mach #{} 0 nil nil 0 x-spare) p; \found; \m;
     #match {
-        none [
-            print "0";
-            print-ctors d d.d-clist;
-            print-quots cons (quot 0 0 0 nil) nil]
+        none [write-program ll #f 0 d nil cons (quot 0 0 0 nil) nil]
       | some [mv ->
             x-object mv (shot #{} #{} 0 nil #{} #{} #{}) (x-reached mv m.x-envs p); \n; \st;
             \live x-live (members iter st.s-quots) #{} all;
             \places x-places (iter live) 0 #{};
-            print "%d" live.size;
-            print-ctors d d.d-clist;
-            x-print-envs iter st.s-envs;
-            x-print-objs places rev st.s-objs;
-            print-quots x-kept (iter live) all places;
-            print-quots cons (quot 1 0 0
-                cons (ins d-none "args" a-none a-none)
-                cons (ins d-none "call" (a-obj n) a-none)
-                cons (i-pop d-reg 0)
-                cons (ins d-none "exit" (a-reg 0) a-none) nil) nil]
+            write-program ll #f live.size d
+                (append (x-values iter st.s-envs) x-obj-lines places rev st.s-objs)
+                (append (x-kept (iter live) all places) cons (quot 1 0 0
+                    cons (ins d-none "args" a-none a-none)
+                    cons (ins d-none "call" (a-obj n) a-none)
+                    cons (i-pop d-reg 0)
+                    cons (ins d-none "exit" (a-reg 0) a-none) nil) nil)]
     } found];
 
-#; "---------------------------------------------------------------- the compiler
-    (compiler.rs)"
+#; "---------------------------------------------------------------- LLVM code
+    (llvm.rs)
+
+    A program as the text of LLVM's code, for clang to compile and to link
+    with the Parles library: a function for each quotation, a block for
+    each instruction, and the lines of the constructors and of the
+    initialised values as constants.  It is the text that parlesc --llvm
+    writes."
+
+\ll-head [
+    print "; A Parles program as LLVM code: to be linked with the Parles library.";
+    print "%%V = type { i64, i64, i64 }";
+    print "declare ptr @parles_enter(ptr, i64)";
+    print "declare void @parles_leave(ptr, i64, ptr)";
+    print "declare ptr @parles_var(ptr, i64, i64)";
+    print "declare ptr @parles_object(i64)";
+    print "declare void @parles_text(ptr)";
+    print "declare void @parles_push(ptr)";
+    print "declare void @parles_clear(ptr)";
+    print "declare i64 @parles_zero(ptr)";
+    print "declare i64 @parles_tag(ptr)";
+    print "declare ptr @parles_callee(ptr, ptr)";
+    print "declare void @parles_jump()";
+    print "declare i32 @parles_run(ptr, i32, ptr)";
+    ll-declare iter #[
+        "mov" "add" "sub" "mul" "div" "mod" "lt" "gt" "eq" "not" "dmod" "clos" "print" "pop"
+        "and" "or" "fmt" "new" "get" "fld" "read" "file" "len" "char" "fail" "slice" "mark"
+        "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"]];
+\ll-declare [c ->
+    if done c [] [
+        next c; \k; \op; \rest;
+        print "declare void @parles_op_%s(ptr, ptr, ptr)" op;
+        ll-declare rest]];
+\ll-tail [
+    print "define void @parles_call(ptr %%f, ptr %%env) {";
+    print "  call tailcc void %%f(ptr %%env)";
+    print "  ret void";
+    print "}";
+    print "define i32 @main(i32 %%argc, ptr %%argv) {";
+    print "  %%status = call i32 @parles_run(ptr @parles_program, i32 %%argc, ptr %%argv)";
+    print "  ret i32 %%status";
+    print "}"];
+
+#; "The characters of a string constant of the code, and how many bytes
+    the string is: all but the plain characters are written as their
+    bytes (UTF-8), each a backslash and two digits.  (The pieces between
+    them are put together at the end, so a long line takes no longer for
+    each character than a short one.)"
+\ll-byte ["\\%02X"];
+\ll-bytes [c ->
+    if < c 128 [ll-byte c]
+    [if < c 2048 [cat (ll-byte + 192 / c 64) ll-byte + 128 % c 64]
+    [if < c 65536 [
+        "%s%s%s" (ll-byte + 224 / c 4096) (ll-byte + 128 % (/ c 64) 64) ll-byte + 128 % c 64]
+        ["%s%s%s%s" (ll-byte + 240 / c 262144) (ll-byte + 128 % (/ c 4096) 64)
+            (ll-byte + 128 % (/ c 64) 64) ll-byte + 128 % c 64]]]];
+\ll-width [c -> if < c 128 [1] [if < c 2048 [2] [if < c 65536 [3] [4]]]];
+\ll-plain [c -> and (and (> c 31) < c 127) and (not = c 34) not = c 92];
+#; "(from: where the plain characters begin that are not in a piece yet;
+    more: how many bytes there are beyond one for each character)"
+\ll-esc [s i n from more acc ->
+    if < i n [
+        \c s.char-at i;
+        if ll-plain c [ll-esc s (+ i 1) n from more acc] [
+            ll-esc s (+ i 1) n (+ i 1) (+ more - (ll-width c) 1)
+                (cons (ll-bytes c) cons (s.slice from i) acc)]
+    ] [(x-concat rev cons (s.slice from n) acc) + n more]];
+\ll-escaped [s -> ll-esc s 0 s.length 0 0 nil];
+
+#; "the block that an instruction is, the end of the quotation being one
+    more; a jump to anywhere else is a mistake that the program stops at"
+\ll-block [to n -> if and (> to -1) (< to + n 1) ["i%d" to] ["bad"]];
+\ll-offset [#match {a-num [k -> k] | #else [a -> internal "a jump whose offset is not a number"]}];
+#; "the instructions after so many, if there are that many"
+\ll-skip [k -> #match {
+    nil [if = k 0 [some nil] [none]]
+  | cons [h t -> if = k 0 [some cons h t] [ll-skip - k 1 t]]}];
+#; "Does going on from these instructions, which are the rest of a
+    quotation, end the quotation with nothing else done?  (A call before
+    them needs nothing of its frame afterwards.)"
+\ll-ends [#match {
+    nil [#t]
+  | cons [h t -> #match {ins [d op a1 a2 ->
+        if = op "jmp" [#match {
+            a-num [k -> if < k 0 [#f] [#match {none [#f] | some [to -> ll-ends to]} ll-skip k t]]
+          | #else [a -> #f]} a1] [#f]]} h]}];
+
+#; "An argument (p: the first or the second) of instruction i of quotation
+    q: prints the lines that find it and leaves where it is then."
+\ll-name [p i -> "%%%s%d" (if = p 1 ["x"] ["y"]) i];
+\ll-arg [q i p -> #match {
+    a-none ["null"]
+  | a-num [n -> print "  store %%V { i64 1, i64 %d, i64 0 }, ptr %%k%d" n p; "%%k%d" p]
+  | a-str [s -> print "  call void @parles_text(ptr @s%d.%d.%d)" q i p; "@s%d.%d.%d" q i p]
+  | a-reg [n -> print "  %s = getelementptr %%V, ptr %%r, i64 %d" (ll-name p i) n; ll-name p i]
+  | a-disp [links n ->
+        print "  %s = call ptr @parles_var(ptr %%env, i64 %d, i64 %d)" (ll-name p i) links n;
+        ll-name p i]
+  | a-obj [n -> print "  %s = call ptr @parles_object(i64 %d)" (ll-name p i) n; ll-name p i]}];
+#; "where the result goes, and what is done with it afterwards"
+\ll-dest [i -> #match {
+    d-stack ["%%t"]
+  | d-none ["%%t"]
+  | d-reg [n -> print "  %%d%d = getelementptr %%V, ptr %%r, i64 %d" i n; "%%d%d" i]
+  | d-var [n -> print "  %%d%d = call ptr @parles_var(ptr %%env, i64 0, i64 %d)" i n; "%%d%d" i]}];
+\ll-after [#match {
+    d-stack [print "  call void @parles_push(ptr %%t)"]
+  | d-none [print "  call void @parles_clear(ptr %%t)"]
+  | #else [d -> ]}];
+#; "a case of the switch that a jtag is, for each jump that follows it"
+\ll-cases [tag to -> #match {
+    nil []
+  | cons [h t -> #match {ins [d op a1 a2 ->
+        if = op "jmp" [print "    i64 %d, label %%i%d" tag to; ll-cases (+ tag 1) (+ to 1) t] []]} h]}];
+#; "The block of instruction i of quotation q, which has n instructions
+    and so many registers; rest: the instructions after it."
+\ll-ins [q i n rsize rest -> #match {ins [d op a1 a2 ->
+    print "i%d:" i;
+    if = op "jmp" [print "  br label %%%s" ll-block (+ (+ i 1) ll-offset a1) n] [
+    if = op "jz" [
+        \to ll-block (+ (+ i 1) ll-offset a2) n;
+        \x ll-arg q i 1 a1;
+        print "  %%z%d = call i64 @parles_zero(ptr %s)" i x;
+        print "  %%c%d = icmp ne i64 %%z%d, 0" i i;
+        print "  br i1 %%c%d, label %%%s, label %%i%d" i to + i 1] [
+    if = op "jtag" [
+        \x ll-arg q i 1 a1;
+        print "  %%g%d = call i64 @parles_tag(ptr %s)" i x;
+        print "  switch i64 %%g%d, label %%bad [" i;
+        ll-cases 0 (+ i 1) rest;
+        print "  ]"] [
+    if = op "call" [
+        \x ll-arg q i 1 a1;
+        print "  %%f%d = call ptr @parles_callee(ptr %s, ptr %%pe)" i x;
+        print "  %%e%d = load ptr, ptr %%pe" i;
+        if ll-ends rest [
+            print "  call void @parles_leave(ptr %%r, i64 %d, ptr %%env)" rsize;
+            print "  musttail call tailcc void %%f%d(ptr %%e%d)" i i;
+            print "  ret void"] [
+            print "  call tailcc void %%f%d(ptr %%e%d)" i i;
+            print "  br label %%i%d" + i 1]] [
+        \x ll-arg q i 1 a1;
+        #; "(what makes a closure is given the environment it is made in)"
+        \y if = op "clos" ["%%env"] [ll-arg q i 2 a2];
+        \to ll-dest i d;
+        print "  call void @parles_op_%s(ptr %s, ptr %s, ptr %s)" op to x y;
+        ll-after d;
+        print "  br label %%i%d" + i 1]]]]]}];
+\ll-code [q i n rsize -> #match {
+    nil []
+  | cons [h t -> ll-ins q i n rsize t h; ll-code q (+ i 1) n rsize t]}];
+#; "the strings of a quotation, each a variable of the code"
+\ll-str [q i p -> #match {
+    a-str [s ->
+        \n \text ll-escaped s;
+        print "@s%d.%d.%d = internal global { %%V, i64, [%d x i8] } { %%V zeroinitializer, i64 %d, [%d x i8] c\"%s\" }"
+            q i p n n n text]
+  | #else [a -> ]}];
+\ll-strs [q i -> #match {
+    nil []
+  | cons [h t -> #match {ins [d op a1 a2 -> ll-str q i 1 a1; ll-str q i 2 a2]} h; ll-strs q (+ i 1) t]}];
+#; "the function that quotation q is, its entry in the list of the
+    quotations, and its strings"
+\ll-quot [q -> #match {quot [rsize vsize dskip code ->
+    \n len code;
+    print "define internal tailcc void @q%d(ptr %%penv) {" q;
+    print "  %%r = alloca [%d x %%V]" rsize;
+    print "  %%t = alloca %%V";
+    print "  %%k1 = alloca %%V";
+    print "  %%k2 = alloca %%V";
+    print "  %%pe = alloca ptr";
+    print "  store [%d x %%V] zeroinitializer, ptr %%r" rsize;
+    print "  store %%V zeroinitializer, ptr %%t";
+    print "  %%env = call ptr @parles_enter(ptr %%penv, i64 %d)" vsize;
+    print "  br label %%i0";
+    ll-code q 0 n rsize code;
+    print "i%d:" n;
+    print "  call void @parles_leave(ptr %%r, i64 %d, ptr %%env)" rsize;
+    print "  ret void";
+    print "bad:";
+    print "  call void @parles_jump()";
+    print "  unreachable";
+    print "}";
+    print "@d%d = private constant { ptr, i64, ptr } { ptr @q%d, i64 %d, ptr %s }"
+        q q dskip (if = q 0 ["null"] ["@d%d" - q 1]);
+    ll-strs q 0 code]}];
+\ll-quots [q -> #match {nil [] | cons [h t -> ll-quot q h; ll-quots (+ q 1) t]}];
+#; "the lines of the constructors and of the initialised values, each a
+    constant that is linked to the one before; leaves how many there are"
+\ll-line-name [k -> if = k 0 ["null"] ["@l%d" - k 1]];
+\ll-lines [k -> #match {
+    nil [k]
+  | cons [line t ->
+        \n \text ll-escaped line;
+        print "@l%d = private constant { ptr, i64, [%d x i8] } { ptr %s, i64 %d, [%d x i8] c\"%s\" }"
+            k n (ll-line-name k) n n text;
+        ll-lines (+ k 1) t]}];
+#; "frag: a fragment, not a program; entry: the quotation to start in"
+\ll-program [frag entry lines quots ->
+    ll-head;
+    \k ll-lines 0 lines;
+    ll-quots 0 quots;
+    print "@parles_program = constant { i64, i64, i64, ptr, ptr, ptr } { i64 1, i64 %d, i64 %d, ptr @d%d, ptr %s, ptr @parles_call }"
+        (if frag [0] [1]) entry (- (len quots) 1) (ll-line-name k);
+    ll-tail];
 
 \print-all [#match {nil [] | cons [x t -> print ins-show x; print-all t]}];
 \print-quots [#match {
@@ -5821,11 +6019,21 @@
         none [cat " -" ctor-fields d t]
       | some [n -> "%s%s" (" %d" d.d-fields.get n) ctor-fields d t]
     } fd-name f]}];
-\print-ctors [d -> #match {
-    nil []
+\ctor-lines [d -> #match {
+    nil [nil]
   | cons [c t ->
-        #match {cinfo [name id type tag fields -> print "d %s %d%s" name tag ctor-fields d fields]} c;
-        print-ctors d t]}];
+        cons (#match {cinfo [name id type tag fields -> "d %s %d%s" name tag ctor-fields d fields]} c)
+            ctor-lines d t]}];
+\print-lines [#match {nil [] | cons [line t -> print line; print-lines t]}];
+#; "Prints a program: the quotation to start in, the constructors, the
+    lines of the initialised values and the quotations; or, if ll, all of
+    that as LLVM code.  frag: it is a fragment."
+\write-program [ll frag entry d lines quots ->
+    if ll [ll-program frag entry (append (ctor-lines d d.d-clist) lines) quots] [
+        print "%d" entry;
+        print-lines ctor-lines d d.d-clist;
+        print-lines lines;
+        print-quots quots]];
 #; "The words that the parser put into a program, once it has been
     checked: the ones after the statements are replaced by nothing, and
     the call of main by the call, if there is a main to call (entry).  They
@@ -5847,8 +6055,8 @@
     names and which ends by calling its main; otherwise a fragment, code
     that may leave things on the stack.  The statements of a program are
     run here, and it is printed as it is when they have run; a fragment
-    is printed as it was compiled."
-\compile [src prog pth ->
+    is printed as it was compiled.  ll: what is printed is LLVM code."
+\compile [src prog pth ll ->
     parse src prog pth; \code; \words; \decls; \pm;
     \d make-data decls;
     (#match {
@@ -5876,23 +6084,25 @@
                 (cstate sym2 nil 0 0 op-table);
             \main; \popped; \st;
             \start quot (+ lsize 2) csize 0 rev main;
-            if prog [x-initialise (append (rev st.cs-quots) cons start nil) st.cs-done d] [
-                print "%d" st.cs-done;
-                print-ctors d d.d-clist;
-                print-quots rev st.cs-quots;
-                print-quots cons start nil]]
+            \quots append (rev st.cs-quots) cons start nil;
+            if prog [x-initialise quots st.cs-done d ll] [write-program ll #t st.cs-done d nil quots]]
       | #else [x -> internal "the program is a function"]
     } flatten (#match {none [none] | some [m -> some mark own-words entry m]} merged)];
 
-#; "The source is the input.  An argument --fragment after the name of the
-    input says that it is a fragment and not a program:
+#; "The source is the input.  The arguments after the name of the input
+    say what it is and what is printed: --fragment that it is a fragment
+    and not a program, --llvm that LLVM code is wanted and not the program
+    for the machine.
 
         parlesvm parlesc.code program.par
         parlesvm parlesc.code fragment.par --fragment
+        parlesvm parlesc.code program.par --llvm
 
     The name of the input is where the files that the program imports are
     looked for from (not if it is -, the standard input)."
+\has-option [o argv i argc -> if < i argc [if = o argv.at i [#t] [has-option o argv (+ i 1) argc]] [#f]];
 \main [argv argc ->
-    compile read (if > argc 2 [not = "--fragment" argv.at 2] [#t])
-        (if > argc 1 [if = "-" argv.at 1 [""] [argv.at 1]] [""]);
+    compile read (not has-option "--fragment" argv 2 argc)
+        (if > argc 1 [if = "-" argv.at 1 [""] [argv.at 1]] [""])
+        (has-option "--llvm" argv 2 argc);
     0]

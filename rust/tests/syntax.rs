@@ -1,4 +1,4 @@
-//! The syntax added after the conversion from Python: printf-style strings,
+//! The syntax added after the conversion from the Python implementation: printf-style strings,
 //! `#;` comments, and the boolean words `#t`, `#f`, `and` and `or`.
 //!
 //! Each case is a program with either its type, the stack it leaves (top

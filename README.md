@@ -3,7 +3,7 @@ Parles - A Paren-less Lisp (Sort Of)
 
 Parles is a concatenative programming language, like Factor, Joy, or FORTH. It is a common complaint among non-Lisp lovers that Lisps just have to darn many parentheses. It turns out, however, that if you're willing to introduce a minimal level of static typing into your Lisp (and disallow variadic functions), bracketing information can be fully recovered by the type system without needing to actually type any parentheses.
 
-The current experimental implementation is done entirely in Python, running on a custom virtual machine, but the ultimate goal is to integrate with LLVM. The operational semantics were designed in Racket.
+The implementation is a compiler written in Rust, and again in Parles itself. Both write a program for a custom virtual machine, and both write it as LLVM code, which `clang` makes a program of the system out of. The operational semantics were designed in Racket.
 
 Parles still allows you to use parentheses if you want, for purposes of clarity. If parentheses are present, the type system will ensure that nothing _outside_ of the parentheses acts as an argument to anything _inside_ the parentheses. This means you can fully parenthesize your Parles code exactly like you would Scheme, and it will work just the same. If you want, however, you can leave any or all of them out, and just miss out on a little bit of extra type checking (you might run in to problems if you make a typo, but the type checker still manages to find a valid parenthesization that wasn't the one you had in mind!). Parles's parenthesization rules are much broader than Scheme's, though; if you like calling functions like `foo(a, b)` instead of `(foo a b)`, you go right ahead! The type system will just prevent you from doing something confusing like `(foo a) b`.
 
@@ -775,7 +775,7 @@ Outside of `#;` and the brackets of literals (`#(`, `#[` and `#{`, where the `#`
 Running
 =====
 
-There are two implementations. The one in `rust/` is the one being developed; see `rust/README.md`.
+The implementation is in `rust/`; see `rust/README.md`.
 
     cd rust && cargo build --release
     target/release/parlesc tests/programs/scan.par > scan.code
@@ -802,6 +802,12 @@ The compiler is also written in Parles itself: `selfhost/parlesc.par` is a progr
 
 (`again.code` is `parlesc.code`.) See "The compiler in Parles" in `rust/README.md`.
 
-The original implementation needs Python 3 and nothing else. It compiles fragments only: it has no `main`, and does not have the sections "Programs", "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps", "Overloaded Words", "Modules" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements. The files in `tests/` are its fragments.
+A program can also be compiled to a program of the system, by way of LLVM. With `--llvm`, `parlesc` writes the program as LLVM code (the text form, for LLVM 18 or later), which `clang` compiles and links with the library that `cargo build` makes beside the binaries:
 
-    python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py
+    target/release/parlesc --llvm tests/programs/scan.par > scan.ll
+    clang -O1 -Wno-override-module scan.ll target/release/libparles.a -o scan -lpthread -ldl -lm
+    ./scan tests/programs/scan.input
+
+The program that comes of it takes the arguments that `parlesvm` takes after the name of the program, and does what the machine does with the program, to the letter, but for two things: when it has to be stopped, the message begins `Run-time error:` and not `VM:`; and its calls are on a stack of a fixed size (1024 megabytes, or as many as the environment variable `PARLES_STACK` says), so a program that calls deeper than that is stopped (`Run-time error: the stack of calls is full`). A fragment is compiled the same way (`parlesc --fragment --llvm`), and prints the stack it leaves. The compiler in Parles writes the same LLVM code, byte for byte, when `--llvm` follows the name of its input, and so it can be made a program of the system too. See "LLVM code" in `rust/README.md` for the form of the code, for the libraries to link with on other systems, and for what was measured.
+
+The first implementation of Parles, in Python, is no longer here: it is in the history of the repository. The files in `tests/` are the fragments that it had.
