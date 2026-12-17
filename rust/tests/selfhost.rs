@@ -218,6 +218,25 @@ fn compiles_programs_as_parlesc_does() {
     }
 }
 
+/// The programs of `tests/initialise.cases`, which do their work before
+/// `main`: the compiler in Parles runs it as this one does, on a machine of
+/// its own, and writes the same values, or stops with the same message.
+#[test]
+fn initialises_programs_as_parlesc_does() {
+    let (_, compiler) = compiler();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/initialise.cases");
+    let cases = std::fs::read_to_string(path).unwrap();
+    let mut count = 0;
+    for line in cases.lines().filter(|line| !line.trim().is_empty()) {
+        let (want, src) = line.split_once('\t').unwrap();
+        let found = native(src, false);
+        assert_eq!(found.is_err(), want.starts_with("Initialisation"), "{}", src);
+        assert_eq!(selfhosted(&compiler, src, false), found, "{}", src);
+        count += 1;
+    }
+    assert!(count >= 60);
+}
+
 /// Recursive words whose guessed types grow without end (see `GUESSED_SIZE`
 /// in the type checker): both compilers give up, with the same words.
 #[test]

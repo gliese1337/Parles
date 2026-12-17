@@ -1,0 +1,6 @@
+#; "Nor is one that the machine would have to stop there."
+
+\days #["mon" "tue" "wed"];
+\fourth days.at 3;
+
+\main [argv argc -> print fourth; 0]

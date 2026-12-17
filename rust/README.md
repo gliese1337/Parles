@@ -14,14 +14,18 @@ target/release/parlesc tests/programs/forward.par | target/release/parlesvm
 `parlesc [--fragment] [program.par]` reads a program from standard input, or
 from the file named as its argument, and writes the compiled program to
 standard output. An error goes to standard error as `Type error: ...` or
-`Syntax error: ...`, with exit status 1.
+`Syntax error: ...`, with exit status 1. The compiler runs the statements of
+a program that are outside all brackets (see "Initialised values" below), so
+what would stop the program there stops the compiler, in the same way:
+`Initialisation error: division by zero`, or `Initialisation failed: ` and
+the message of the program's own `fail`.
 
 `parlesvm [program [input [argument ...]]]` reads a compiled program the
 same way and runs it. Its exit status is the number that the program's
 `main` left, as much of it as the system takes, or 0 if the program has no
 `main`. A failure at run time (`VM: division by zero`, `VM: integer
-overflow`, `VM: print during initialisation: ...`) goes to standard error
-after whatever the program printed, with exit status 1. So does the message
+overflow`) goes to standard error after whatever the program printed, with
+exit status 1. So does the message
 of the program's own `fail`, without the `VM:`.
 
 What the program gets from `read` is the file named as the input, or else
@@ -51,7 +55,8 @@ target/release/parlesc --fragment < ../tests/test11.par | target/release/parlesv
 ```
 
 With the environment variable `PARLES_TIME` set, `parlesc` reports the time
-each pass took on standard error.
+each pass took on standard error, running the program's statements
+(`initialise`) among them.
 
 ## Tests
 
@@ -62,7 +67,8 @@ cargo test
 The tests of the language itself are of fragments (`parles::compile_fragment`
 and the `run` functions of `vm.rs` that return the stack): they say what
 type a piece of code has and what it leaves. `tests/structure.rs`, the
-programs of `tests/programs` and part of `tests/selfhost.rs` are of programs.
+programs of `tests/programs`, `tests/initialise.rs` and part of
+`tests/selfhost.rs` are of programs.
 
 * `tests/types.rs`: the cases of `ParlesTypeTest.py` (inferred type or
   rejection, and the stack the VM leaves), and a few more for syntax errors,
@@ -73,6 +79,13 @@ programs of `tests/programs` and part of `tests/selfhost.rs` are of programs.
   called; printing and reading before `main`; and the types declared for
   words with `#type`: each program with what it prints and its status, how
   it is stopped, or the compiler's message.
+* `tests/initialise.rs`: what the compiler makes of the statements outside
+  all brackets, which it runs. Some sixty programs that do all their work
+  there (`tests/initialise.cases`: values of every kind made there and used
+  by `main`, and everything that can stop a program), each with what it
+  prints and its status, which are what they were when the machine ran the
+  statements, or the compiler's message; the text of the values, object by
+  object; and what the machine says to values that no compiler writes.
 * `tests/syntax.rs`: the syntax that only this implementation has (see
   "Beyond the Python implementation"): type, final stack and output of each
   program, or the compiler's message.
@@ -100,9 +113,10 @@ programs of `tests/programs` and part of `tests/selfhost.rs` are of programs.
   program with its input, and what it leaves and prints or how it stops.
 * `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
   Parles" below) against this one, on the test programs and fragments, on
-  some fifty programs about what `tests/structure.rs` is about, and on
-  fragments that are rejected, each as a fragment and as a program; and, in
-  a release build only, on itself.
+  some fifty programs about what `tests/structure.rs` is about, on the
+  programs of `tests/initialise.cases`, and on fragments that are rejected,
+  each as a fragment and as a program; and, in a release build only, on
+  itself.
 * `tests/deep.rs`: programs of 10,000 statements, compiled and run on a
   thread with a 512 KiB stack; and stacks 100,000 values high (4,000 in a
   debug build).
@@ -129,10 +143,10 @@ programs of `tests/programs` and part of `tests/selfhost.rs` are of programs.
 | `src/data.rs`        |                                 | declared types: constructors, fields, their numbers |
 | `src/builtins.rs`    | `ParlesBuiltins.py`             | code and types of the built-in words        |
 | `src/codegen.rs`     | `ParlesCodegen.py`              | code generation                             |
-| `src/program.rs`     | `ParlesStructs.py`              | instructions, quotations, the text format   |
+| `src/program.rs`     | `ParlesStructs.py`              | instructions, quotations, initialised values, the text format |
 | `src/format.rs`      |                                 | printf directives: parsing and formatting   |
-| `src/compiler.rs`    | `ParlesCompiler.py`             | the pipeline, linking                       |
-| `src/vm.rs`          | `ParlesVM.py`, `ParlesVMInstructions.py`, `ParlesStructs.py` | the machine and the loader |
+| `src/compiler.rs`    | `ParlesCompiler.py`             | the pipeline, linking, running the statements of a program |
+| `src/vm.rs`          | `ParlesVM.py`, `ParlesVMInstructions.py`, `ParlesStructs.py` | the machine, writing down and making the initialised values, and the loader |
 | `src/bin/parlesc.rs`, `src/bin/parlesvm.rs` | the two `__main__` blocks | command line        |
 
 ## Beyond the Python implementation
@@ -353,6 +367,121 @@ n = call r2
 r0 = pop
 n = exit r0
 ```
+
+That is the code the code generator makes. It is not what `parlesc` writes:
+the compiler runs it as far as `args`, and writes what is there then.
+
+### Initialised values
+
+The last pass of the compiler, for a program, is to run it
+(`compiler::initialised`, `vm::initialise`): the code above, on the machine,
+in a mode in which `args` ends the run. Up to there the program is being
+initialised, so a `print` or a `read` stops it, as does anything else that
+stops a program, and that is the compiler's error (`Error::Init`, or
+`Error::Failed` for the program's own `fail`). A fragment is not run.
+
+At `args` the instruction that follows is the call of `main`, and its
+argument is `main`: a closure. What is written is that closure and
+everything that can be reached from it (`vm::Shot`), as lines of two kinds
+(see `program.rs` for all of it):
+
+```text
+2                    \limit 10; \squares #[1 4 9]; \square [n -> * n n]; \big square limit;
+e 1 0 @0 #100 @1     \show [i -> print "%d of %d" (squares.at i) big]; \main [argv argc -> show 2; 0]
+o v #1 #4 #9
+o c 0 1
+o c 1 1
+q 3 0 0              show
+...
+q 2 0 0              main
+...
+q 1 0 0              the quotation to start in
+n = args
+n = call @2
+r0 = pop
+n = exit r0
+```
+
+* An **object** (`o`) is a closure, a value of a declared type, a tuple, a
+  vector, a map or a cursor. Objects are numbered in the order of their
+  lines, and each refers to the ones before it by number (`@0`); numbers
+  and strings are written where they are used. A value is written down
+  after everything in it. Values cannot be changed, so nothing can tell two
+  that are equal apart, and there is one object for them: a vector that is
+  in a tuple twice is written once, and so is one that was made twice. So a
+  value that holds itself forty times over, `\a1 #[a0 a0]; \a2 #[a1 a1]`
+  and so on, is forty lines and not 2^40. (This is done by the address of a
+  value, which is quick, and then by what is in it.) A map is its keys and
+  what they stand for, in the order of the keys, not the shape of its tree.
+* An **environment** (`e`) is the variables that a call left behind for the
+  closures made during it: here the program's own, with `squares`, `big`
+  and `show` (`limit` and `square` are in registers, which are gone).
+  Environments can be changed, and closures made in them see the change, so
+  each is itself and is written once, with its number, its access link and
+  its variables. The number is the place of the environment among all that
+  the machine has made (`Env::id`; the global one, which holds the
+  quotations, is 0). That is new: functions that are the keys of a map used
+  to be in the order of their addresses, which meant nothing and could not
+  be written down, and are now in the order of their quotations and then of
+  these numbers, which is the same when the program is run as it was when
+  it was compiled. A machine that starts from such values goes on numbering
+  after the greatest of them. An environment that is reached is written
+  whole, also the variables that no code left can refer to.
+* The **quotations** are those that can still be called: the ones that the
+  closures among the objects are of, and the ones that those make closures
+  of, and so on. They keep their order and get new numbers, in the `clos`
+  instructions and in the objects (`square` was number 0). After them comes
+  a new one, which is where the program starts: `args`, the call of the
+  object that is `main` (`@N`, a new kind of argument), and `exit`.
+* A program without a `main` has nothing that can be reached, and is one
+  empty quotation, whatever its statements worked out.
+
+`vm::restore` makes the values again when the machine starts, objects first
+and then what the environments hold, from an image that it uses up
+(`run_main_once`, which is what `parlesvm` calls), so that a large one is
+not in memory twice.
+
+Everything here is done from a list of what is still to do and not by
+recursion, as in the rest of the machine: a list of a million items is a
+million objects, each referring to the one before.
+
+What it costs and saves, measured (release build, one machine): a program
+that makes a list of 1,000,000 numbers and a map of 200,000 strings in its
+statements took 1.9 s and 168 MB every time it was run. It now takes 2.3 s
+and 450 MB to compile, to a text of 25 MB, and 0.7 s and 300 MB to run. A
+program whose statements do little is where it was: the compiler in Parles,
+whose statements are four tables and its words, is one environment and 677
+objects, 644 of them the words.
+
+What was checked, with `tools/fuzz` (see its README):
+
+* That a program does what it did. `rundiff.py` runs each program through
+  the build from before this (which ran the statements each time the program
+  started) and through this one, and compares what is printed, the status
+  and what stops it, a message from the old machine counting as the same
+  message from the new compiler. On 39,330 programs,
+  of which 8,967 run, 2,655 are stopped (nearly all before `main`) and 11
+  never end: none differs.
+* That the values are written as the compiler in Parles writes them, which
+  runs the statements on a machine of its own (see "The compiler in
+  Parles"): `selfdiff.py`, on the same 39,330. For the 8,984 that
+  compile the two texts are the same, byte for byte, and for the 2,639 that
+  are stopped the two messages are.
+* That a fragment is compiled as it was: `diff.py` with `--fragment` on 18,911 fragments
+  gives the text or the message of the build before for every one.
+* That nothing accepted goes wrong: `run_programs.py` with a debug build of
+  the compiler, on 30,399 of the programs: none is stopped, before `main`
+  or after, for a reason that types rule out, and no assertion fails.
+
+The programs are of three kinds: mutations of some sixty programs written
+about this (`gen_mutate.py COUNT SEED init`: every kind of value made before
+`main` and used by it, and every way of being stopped); programs made of the
+generators' fragments by binding what the last statement leaves and having
+`main` work it out again and compare (`gen_init.py`), which is a test that
+needs no other build, since the status says whether the two were equal; and
+programs at the edges of arithmetic, formats and the messages that show a
+value (`gen_init.py --edges`), where the compiler in Parles has code of its
+own for what the machine does.
 
 The fragments are what the tests of the language and the tools in
 `tools/fuzz` work on, since a fragment shows what it worked out: compiled as
@@ -776,7 +905,8 @@ It has the passes of this crate in the same order, and each part of the file
 names the file here that it follows: the tokenizer, comments and the parser
 (a literal translation of the parser's loop, so that the same thing is found
 wrong first), declared types, unique names, merging, type inference,
-flattening, code generation with the same peephole pass, and the text form.
+flattening, code generation with the same peephole pass, the machine that
+runs the statements of a program, and the text form.
 What is different is what Parles does not have:
 
 * Nothing can be changed, so what a pass knows is a value handed from each
@@ -807,6 +937,29 @@ What is different is what Parles does not have:
   type nothing is gained: compiling itself took 2% fewer steps.)
 * There are no exceptions, so matching two types gives back either what is
   now known or a message, and everything else that goes wrong is a `fail`.
+* It cannot run code, so it has the machine in it (the parts "the machine"
+  and "initialised values"), as far as a program can get before its `main`:
+  every instruction but `print` and `read`, which stop it. The values of
+  the program are values of a declared type there; the frames, the
+  environments and the registers are lists and maps handed on from each
+  instruction to the next; and a jump is a number of instructions dropped
+  from the list of those to come. Three things had to be the machine's to
+  the letter, since what it writes is compared with what `parlesc` writes.
+  The order of the keys of a map: a value of the program is made so that
+  the order of the values that stand for them here is the order the machine
+  has them in (a vector is its items by position, in a map; a cursor is how
+  far through it is before what it goes through), and a map of the program
+  is then a map here. Which values are one object: nothing in Parles can
+  tell whether two values are the same one, so each value made of others
+  carries a mark, a number of its own, by which it is known again however
+  often it is reached, and is compared, and used as a key, without its
+  marks; an object whose line is that of one already written is that one.
+  And where the machine stops: adding, multiplying and dividing look first
+  whether the machine could, formats are put together from the plain
+  directives with the padding done by hand, and the messages show a value
+  as the machine shows it. An environment is never let go of, since nothing
+  says when the last closure that refers to it is gone, so the memory it
+  takes grows with the calls made, not with what is kept.
 * It recurses along the tree. The machine keeps its frames on the heap, so
   the depth of a program is bounded by memory there too.
 * The type checker is the plain algorithm: the variables of a quote's or a
@@ -867,6 +1020,18 @@ fragments: the same text or the same message for every one. (That was
 before this compiler had words of one name that do not hide each other, with
 those turned off in `parlesc`; for the two compilers on such words see
 "Overloaded words".)
+
+With the machine in it, to run the statements of a program as `parlesc`
+does: 4,550 lines. It compiles itself to the text it was run from, of which
+the statements it ran are one environment and 677 objects, in the time it
+took before (9 to 15 s for both, measured in turn, on a busy machine) and
+149 MB where it was 127. Its machine takes about 9 microseconds for an
+instruction, a hundred times what the machine it runs on takes: a list of
+100,000 numbers and a map of 20,000 strings made before `main` take it 24 s
+and 350 MB (`parlesc`: 0.2 s), and time grows with the instructions run,
+twice the loop being twice the time. Checked against `parlesc`
+as described under "Initialised values": the same text or the same message
+for 39,330 programs.
 
 ## Stacks in types
 

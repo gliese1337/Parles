@@ -1,0 +1,39 @@
+#; "Everything outside the brackets is worked out by the compiler: the
+    compiled program has the values, not the code that made them."
+
+#type (list 'a) {nil | cons 'a (list 'a)};
+#type shape {circle r : num | rect w : num h : num};
+#type even : (A num -> A bool);
+
+\limit 12;
+\upto [n acc -> if < n 1 [acc] [upto - n 1 cons n acc]];
+\numbers upto limit nil;
+\odd [n -> if = n 0 [#f] [even - n 1]];
+\squares [c acc -> if done c [acc] [next c | {k v rest -> squares rest acc.put v * v v}]];
+\table squares (iter #[1 2 3 4 5]) #{};
+\even [n -> if = n 0 [#t] [odd - n 1]];
+\heading "%-6s|%4s|" "n" "n*n";
+\adder [n -> [+ n]];
+\steps #[adder 1 adder 10 adder 100];
+\shapes #{"disc" (circle 2) "slab" (rect 3 4)};
+\place iter shapes;
+\after \first-shape \first-name next place;
+\parity if even limit ["even"] ["odd"];
+\pair #(numbers table);
+
+\sum [acc -> #match {nil [acc] | cons [h t -> sum + acc h t]}];
+\area [#match {circle [r -> * 3 * r r] | rect [*]}];
+\rows [c -> if done c [] [next c | {k v rest -> print "%-6d|%4d|" k v; rows rest}]];
+
+\main [argv argc ->
+    print heading;
+    rows iter table;
+    print "%d numbers, their sum is %d, and %d is %s" limit (sum 0 numbers) limit parity;
+    \a call steps.at 0 1;
+    \b call steps.at 1 1;
+    \c call steps.at 2 1;
+    print "%d %d %d" a b c;
+    print "%s has area %d" first-name area first-shape;
+    next after | {name s rest -> print "%s has area %d, and that is all: %d" name (area s) if done rest [1] [0]};
+    print "%d" + size pair.#1 sum 0 pair.#0;
+    0]

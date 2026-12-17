@@ -11,7 +11,8 @@
 //! A destination is `s` (push on the stack), `rN` (a register of the frame),
 //! `vN` (a captured variable of the frame's own environment) or `n` (none).
 //! An argument is `#N` (an integer), `"...` (a string, base64), `rN` (a
-//! register) or `[D]N` (variable N of the environment D links up the chain).
+//! register), `[D]N` (variable N of the environment D links up the chain) or
+//! `@N` (object N of the program's initialised values, see below).
 //!
 //! Most operations take their operands from their arguments.  `pop` takes
 //! the top of the stack, `dmod` pushes two results itself, and `fmt` pops one
@@ -51,17 +52,61 @@
 //! after the one in the register, then the value at the cursor's place and
 //! then its key, which for a vector is the position.
 //!
-//! A program ends by calling its `main`, if it has one:
+//! The code that the compiler makes of a program ends by calling its
+//! `main`, if it has one:
 //!
 //! ```text
 //! n = args             push the number of arguments, then the arguments
-//! n = call [0]7        main
+//! n = call r3          main
 //! r0 = pop
 //! n = exit r0          the exit status
 //! ```
 //!
 //! Everything before `args` is the program's initialisation, during which
 //! the machine refuses `print` and `read`.  `exit rN` ends the run.
+//!
+//! That code is not what the compiler writes, though.  It runs the
+//! initialisation itself (`vm::initialise`), and what it writes is what the
+//! initialisation made, the program's _initialised values_, with the
+//! quotations that can still be called and one more to start in, which
+//! calls `main`:
+//!
+//! ```text
+//! 2                    index of the entry quotation
+//! e 1 0 #10 @0 @1      an environment: number, access link, variables
+//! o v #1 #4 #9         object 0: a vector
+//! o c 0 1              object 1: a closure of quotation 0 in environment 1
+//! o c 1 1              object 2
+//! q ...                quotations 0 and 1
+//! q 1 0 0              the entry quotation
+//! n = args
+//! n = call @2
+//! r0 = pop
+//! n = exit r0
+//! ```
+//!
+//! The objects are numbered from 0 in the order of their lines, and each
+//! refers only to objects before it.  What an object or a variable holds is
+//! written `#N` (a number), `"...` (a string, base64), `@N` (an object) or
+//! `-` (nothing: a variable that was never bound).  The objects are
+//!
+//! ```text
+//! o c Q E              a closure of quotation Q whose access link is environment E
+//! o d C items          a value of constructor number C and its fields
+//! o t items            a tuple
+//! o v items            a vector
+//! o m items            a map: keys and what they stand for, by turns, in the order of the keys
+//! o p N item           a cursor that is N places through a vector or a map
+//! ```
+//!
+//! An environment is the variables that a call left for the closures made
+//! during it.  Its number says when it was made: the machine numbers
+//! environments as it makes them, the global one being 0, and the functions
+//! that are keys of a map are in the order of those numbers.  The lines are
+//! in that order, so an access link is 0 or the number of a line before.
+//! Two objects are never equal: a value that the initialisation made twice
+//! is one object.  A program without a `main` has nothing to call and no
+//! values: it is one empty quotation.
 //!
 //! A program that declares types lists their constructors after the first
 //! line, in the order of their numbers:
@@ -98,6 +143,8 @@ pub enum Arg {
     Reg(usize),
     /// (links up the environment chain, index in that environment)
     Display(usize, usize),
+    /// an object of the program's initialised values, by number
+    Image(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +318,7 @@ impl fmt::Display for Arg {
             Arg::Const(Lit::Num(n)) => write!(f, "#{}", n),
             Arg::Reg(n) => write!(f, "r{}", n),
             Arg::Display(depth, index) => write!(f, "[{}]{}", depth, index),
+            Arg::Image(n) => write!(f, "@{}", n),
         }
     }
 }
@@ -337,6 +385,114 @@ impl CtorDef {
                 Some(id) => out.push_str(&format!(" {}", id)),
                 None => out.push_str(" -"),
             }
+        }
+        out
+    }
+}
+
+/// What an object or a variable of the initialised values holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Ref {
+    /// nothing: a variable that was never bound
+    None,
+    Num(i64),
+    Str(String),
+    /// an object, by number
+    Obj(usize),
+}
+
+impl fmt::Display for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Ref::None => write!(f, "-"),
+            Ref::Num(n) => write!(f, "#{}", n),
+            Ref::Str(s) => write!(f, "\"{}", base64::encode(s.as_bytes())),
+            Ref::Obj(n) => write!(f, "@{}", n),
+        }
+    }
+}
+
+/// An object of the initialised values.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Object {
+    /// a quotation, by its index in the program, and the number of the
+    /// environment that is its access link
+    Clos(usize, u64),
+    /// a constructor, by number, and the fields
+    Data(usize, Vec<Ref>),
+    Tuple(Vec<Ref>),
+    Vector(Vec<Ref>),
+    /// keys and what they stand for, by turns, in the order of the keys
+    Map(Vec<Ref>),
+    /// how many places are behind, and the vector or the map
+    Cursor(usize, Ref),
+}
+
+impl fmt::Display for Object {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (kind, items) = match self {
+            Object::Clos(quot, env) => return write!(f, "o c {} {}", quot, env),
+            Object::Cursor(at, over) => return write!(f, "o p {} {}", at, over),
+            Object::Data(ctor, fields) => {
+                write!(f, "o d {}", ctor)?;
+                ("", fields)
+            }
+            Object::Tuple(items) => ("o t", items),
+            Object::Vector(items) => ("o v", items),
+            Object::Map(items) => ("o m", items),
+        };
+        write!(f, "{}", kind)?;
+        for item in items {
+            write!(f, " {}", item)?;
+        }
+        Ok(())
+    }
+}
+
+/// An environment of the initialised values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvDef {
+    /// its number: environments are numbered as the machine makes them
+    pub id: u64,
+    /// the number of its access link; 0 is the global environment
+    pub parent: u64,
+    pub vars: Vec<Ref>,
+}
+
+impl fmt::Display for EnvDef {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "e {} {}", self.id, self.parent)?;
+        for var in &self.vars {
+            write!(f, " {}", var)?;
+        }
+        Ok(())
+    }
+}
+
+/// What the initialisation of a program made, as far as its `main` can
+/// reach it: the environments in the order of their numbers, and the
+/// objects, each of which refers only to objects before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Image {
+    pub envs: Vec<EnvDef>,
+    pub objects: Vec<Object>,
+}
+
+impl Image {
+    pub fn is_empty(&self) -> bool {
+        self.envs.is_empty() && self.objects.is_empty()
+    }
+
+    /// The lines of the text form, each with its end.
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        for env in &self.envs {
+            out.push_str(&env.to_string());
+            out.push('\n');
+        }
+        for object in &self.objects {
+            out.push_str(&object.to_string());
+            out.push('\n');
         }
         out
     }

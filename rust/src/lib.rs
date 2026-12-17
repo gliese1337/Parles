@@ -9,6 +9,9 @@
 //! ```
 //!
 //! and the program, serialized as text, is what the virtual machine loads.
+//! For a program there is one more step: the compiler runs its statements
+//! outside all brackets on the machine ([`vm::initialise`]), and the
+//! program that is serialized is what they made, with the call of `main`.
 //! The two halves are the binaries `parlesc` and `parlesvm`:
 //!
 //! ```text
@@ -45,6 +48,12 @@ pub enum Error {
     Syntax(String),
     /// The source is well formed but does not type check.
     Type(String),
+    /// The program was stopped while the compiler ran its initialisation:
+    /// what stopped it.
+    Init(String),
+    /// The program's own `fail` stopped it during its initialisation: the
+    /// message.
+    Failed(String),
     /// The compiler met something it believes cannot happen.
     Internal(String),
 }
@@ -54,6 +63,8 @@ impl fmt::Display for Error {
         match self {
             Error::Syntax(m) => write!(f, "Syntax error: {}", m),
             Error::Type(m) => write!(f, "Type error: {}", m),
+            Error::Init(m) => write!(f, "Initialisation error: {}", m),
+            Error::Failed(m) => write!(f, "Initialisation failed: {}", m),
             Error::Internal(m) => write!(f, "Internal compiler error: {}", m),
         }
     }

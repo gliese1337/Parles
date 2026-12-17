@@ -8,7 +8,7 @@ PARLESC_CODE is selfhost/parlesc.par compiled (`parlesc ../selfhost/parlesc.par 
 With --fragment the lines are fragments and not programs.  A program on which the compiler in
 Parles takes more than a minute is counted as a timeout and not as a difference.  Exits with
 status 1 if any program differs."""
-import collections, os, subprocess, sys, tempfile
+import collections, os, resource, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 args = sys.argv[1:]
@@ -18,12 +18,19 @@ if len(args) < 4: sys.exit(__doc__)
 parlesc, vm, code, paths = args[0], args[1], args[2], args[3:]
 flag = ['--fragment'] if fragment else []
 
+def limit():
+    resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
+
 def both(src):
-    a = subprocess.run([parlesc] + flag, input=src.encode(), capture_output=True)
+    try:
+        a = subprocess.run([parlesc] + flag, input=src.encode(), capture_output=True, timeout=10, preexec_fn=limit)
+    except subprocess.TimeoutExpired:
+        # (a program whose statements outside all brackets never end is never compiled)
+        return src, 'timeout', None, None
     with tempfile.NamedTemporaryFile('w', suffix='.par', delete=False, encoding='utf-8') as f:
         f.write(src)
     try:
-        b = subprocess.run([vm, code, f.name] + flag, capture_output=True, timeout=60)
+        b = subprocess.run([vm, code, f.name] + flag, capture_output=True, timeout=60, preexec_fn=limit)
     except subprocess.TimeoutExpired:
         return src, 'timeout', None, None
     finally:

@@ -10,7 +10,11 @@
     The passes are those of the compiler in rust/, in the same order, and each
     part here says which file it follows.  A pass is a set of words that call
     each other; after the tables just below there is nothing here but
-    definitions, the last of which is main."
+    definitions, the last of which is main.
+
+    The last pass runs the program: its statements outside all brackets,
+    on the machine that is written here for that.  What is printed is what
+    they made, and the call of main."
 
 #type (list 'a) {nil | cons 'a (list 'a)};
 #type (opt 'a) {none | some 'a};
@@ -3547,7 +3551,9 @@
     (program.rs)"
 
 #type dst {d-stack | d-reg num | d-var num | d-none};
-#type arg {a-none | a-num num | a-str str | a-reg num | a-disp num num};
+#; "an argument: none, a number, a string, a register, a variable of an
+    environment so many links up, or an object of the initialised values"
+#type arg {a-none | a-num num | a-str str | a-reg num | a-disp num num | a-obj num};
 #type ins {ins dst str arg arg};
 #; "a quotation: registers, captured variables, links to skip, code"
 #type quot {quot num num num (list ins)};
@@ -3577,7 +3583,8 @@
 
 \dst-show [#match {d-stack ["s"] | d-reg ["r%d"] | d-var ["v%d"] | d-none ["n"]}];
 \arg-show [#match {
-    a-none [""] | a-num [" #%d"] | a-str [s -> " \"%s" base64 s] | a-reg [" r%d"] | a-disp [" [%d]%d"]}];
+    a-none [""] | a-num [" #%d"] | a-str [s -> " \"%s" base64 s] | a-reg [" r%d"] | a-disp [" [%d]%d"]
+  | a-obj [" @%d"]}];
 \ins-show [#match {ins [d op a1 a2 -> "%s = %s%s%s" (dst-show d) op (arg-show a1) (arg-show a2)]}];
 
 \i-pop [d -> ins d "pop" a-none a-none];
@@ -3855,6 +3862,617 @@
     opt-pass 0 (targets 0 n #{} code) nil 0 #{} #f code; \out; \place; \shorter;
     if shorter [fix-jumps n place (- len out 1) nil out] [code]];
 
+#; "---------------------------------------------------------------- the machine
+    (vm.rs)
+
+    The statements of a program outside all brackets are run by the
+    compiler: what it writes is what they made, and the call of main.  So
+    here is the machine again, as far as a program can get before its main
+    is called: everything but printing and reading, which stop it.
+
+    A value of the program.  A boolean is a number.  A closure is the
+    number of its quotation and the number of its environment.  A value of
+    a declared type is the place of its constructor in the type, the number
+    of the constructor, and the fields.  A tuple (0) or a vector (1) is its
+    items by position.  A cursor is how far through it is, what it goes
+    through, and a cursor here that is as far through the same.
+
+    The last thing in a value that is made of others is its mark: a number
+    that no other value has, by which it is known again when the values
+    are written down, however often it is reached.  The mark is 0 in a
+    bare value, which has no marks anywhere in it.  Two bare values are
+    equal exactly if the machine's values are, and they are in the order
+    that the machine has its values in, which is the order of the keys of
+    a map: that is what the fields, and the order of the constructors, are
+    chosen for.  So values are compared bare, and the keys of a map are
+    bare."
+
+#type val {
+    v-none | v-int num | v-str str | v-quot num | v-clos num num
+  | v-data num num (list val) num
+  | v-group num (map num val) num
+  | v-map (map val val) num
+  | v-cursor num val place};
+#type place {p-items (cursor num val) | p-pairs (cursor val val)};
+#; "an environment: its access link, how many links it is from the global
+    one (which is number 0 and holds the quotations), how many variables
+    it has, and the ones that have been bound"
+#type xenv {xenv num num num (map num val)};
+#; "The instructions as the machine has them: what each does is one of
+    these, so that it is found in one step and not by its name."
+#type xop {
+    o-mov | o-add | o-sub | o-mul | o-div | o-mod | o-lt | o-gt | o-eq | o-not | o-dmod | o-jz | o-jmp
+  | o-clos | o-print | o-call | o-pop | o-and | o-or | o-fmt | o-new | o-get | o-fld | o-jtag | o-read
+  | o-len | o-char | o-fail | o-slice | o-mark | o-tup | o-vec | o-map | o-at | o-key | o-has | o-put
+  | o-size | o-iter | o-done | o-next | o-args | o-exit};
+#type xins {xins dst xop arg arg};
+#type xquot {xquot num num num (list xins)};
+#; "a call that is under way: the code still to run, the registers and
+    the environment"
+#type xframe {xframe (list xins) (map num val) num};
+#; "the environments by number, and the number of the one made last; the
+    calls under way; for each literal under way the stack that was there
+    when it began; and the mark given last"
+#type mach {
+    x-envs : (map num xenv)  x-made : num  x-frames : (list xframe)  x-marks : (list (list val))
+    x-mark : num};
+#; "the program: its quotations and constructors by number, and the
+    numbers of the names of fields"
+#type xprog {x-quots : (map num xquot)  x-ctors : (map num cinfo)  x-names : (map str num)};
+
+\x-stop [fail "Initialisation error: %s"];
+\x-bad [internal "the machine was given a value of the wrong kind"];
+\x-empty [internal "the machine's stack is empty"];
+\x-max [9223372036854775807];
+\x-min [- (- 0 x-max) 1];
+\x-num [#match {v-int [n -> n] | #else [v -> x-bad]}];
+\x-str [#match {v-str [s -> s] | #else [v -> x-bad]}];
+\x-truth [b -> if b [v-int 1] [v-int 0]];
+\x-true [v -> not = 0 x-num v];
+
+#; "a value without its marks"
+\x-is-bare [#match {
+    v-data [tag id fields mark -> = mark 0]
+  | v-group [shape items mark -> = mark 0]
+  | v-map [pairs mark -> = mark 0]
+  | v-cursor [gone over where -> x-is-bare over]
+  | #else [v -> #t]}];
+\x-advance [n c -> if = n 0 [c] [next c; \k; \v; \rest; x-advance - n 1 rest]];
+\x-bare [v -> if x-is-bare v [v] [#match {
+    v-data [tag id fields mark -> v-data tag id (x-bare-all fields) 0]
+  | v-group [shape items mark -> v-group shape (x-bare-items (iter items) #{}) 0]
+  | v-map [pairs mark -> v-map (x-bare-items (iter pairs) #{}) 0]
+  | v-cursor [gone over where ->
+        \o x-bare over;
+        v-cursor gone o #match {
+            v-group [shape items mark -> p-items x-advance gone iter items]
+          | v-map [pairs mark -> p-pairs x-advance gone iter pairs]
+          | #else [x -> x-bad]} o]
+  | #else [x -> v]} v]];
+\x-bare-all [#match {nil [nil] | cons [h t -> cons (x-bare h) x-bare-all t]}];
+\x-bare-items [c acc -> if done c [acc] [next c; \k; \v; \rest; x-bare-items rest acc.put k x-bare v]];
+
+#; "arithmetic that stops where the machine's does"
+\x-add [a b ->
+    if (if > b 0 [> a - x-max b] [if < b 0 [< a - x-min b] [#f]]) [x-stop "integer overflow"] [+ a b]];
+\x-sub [a b ->
+    if (if < b 0 [> a + x-max b] [if > b 0 [< a + x-min b] [#f]]) [x-stop "integer overflow"] [- a b]];
+#; "n over d rounded up, for a d above 0"
+\x-ceil [n d -> /% n d; \q; \r; if = r 0 [q] [+ q 1]];
+\x-mul [a b ->
+    if or = a 0 = b 0 [0] [
+        if (if > a 0
+                [if > b 0 [> a / x-max b] [< b x-ceil x-min a]]
+                [if > b 0 [< a x-ceil x-min b]
+                          [if or = a x-min = b x-min [#t] [> (- 0 a) / x-max (- 0 b)]]])
+            [x-stop "integer overflow"] [* a b]]];
+\x-divmod [a b ->
+    if = b 0 [x-stop "division by zero"]
+    [if and = a x-min = b -1 [x-stop "integer overflow"] [/% a b]]];
+
+#; "a value as the machine shows it in a message"
+\x-has-char [c s i -> if < i s.length [if = c s.char-at i [#t] [x-has-char c s + i 1]] [#f]];
+\x-quoted-from [s q i acc ->
+    if < i s.length [
+        \c s.char-at i;
+        x-quoted-from s q + i 1
+            (if = c 92 [cat acc "\\\\"]
+            [if = c 10 [cat acc "\\n"]
+            [if = c 13 [cat acc "\\r"]
+            [if = c 9 [cat acc "\\t"]
+            [if = c q ["%s\\%c" acc c]
+            [if or < c 32 or (and > c 126 < c 160) = c 173 ["%s\\x%02x" acc c]
+                ["%s%c" acc c]]]]]])
+    ] [acc]];
+\x-quoted [s ->
+    \q if and (x-has-char 39 s 0) not x-has-char 34 s 0 [34] [39];
+    "%c%s%c" q (x-quoted-from s q 0 "") q];
+\x-shown [v p -> #match {
+    v-none ["None"]
+  | v-int ["%d"]
+  | v-str [s -> x-quoted s]
+  | v-quot [q -> "<quotation>"]
+  | v-clos [q e -> "<closure>"]
+  | v-data [tag id fields mark ->
+        \name ci-name p.x-ctors.get id;
+        if empty fields [name] ["(%s%s)" name x-shown-fields p fields]]
+  | v-group [shape items mark ->
+        "%s%s%s" (if = shape 0 ["#("] ["#["]) (x-shown-items (iter items) "" p) (if = shape 0 [")"] ["]"])]
+  | v-map [pairs mark -> "#{%s}" x-shown-pairs (iter pairs) "" p]
+  | v-cursor [gone over where -> "<cursor %d %s>" gone x-shown over p]} v];
+\x-shown-fields [p -> #match {nil [""] | cons [h t -> " %s%s" (x-shown h p) x-shown-fields p t]}];
+\x-spaced [acc s -> if = acc "" [s] ["%s %s" acc s]];
+\x-shown-items [c acc p ->
+    if done c [acc] [next c; \k; \v; \rest; x-shown-items rest (x-spaced acc x-shown v p) p]];
+\x-shown-pairs [c acc p ->
+    if done c [acc] [
+        next c; \k; \v; \rest;
+        x-shown-pairs rest (x-spaced acc "%s %s" (x-shown k p) x-shown v p) p]];
+
+#; "formats (format.rs): a number and how many digits it took, whether a
+    flag is among those of a directive, a string so many times over, and a
+    field padded to its width"
+\x-digits [s n i v ->
+    if (if < i n [is-digit s.char-at i] [#f]) [x-digits s n + i 1 + * v 10 - s.char-at i 48] [i v]];
+\x-flag [c s i f -> if < i f [if = c s.char-at i [#t] [x-flag c s + i 1 f]] [#f]];
+\x-rep [s k ->
+    if < k 1 [""] [\half x-rep s / k 2; if = 0 % k 2 [cat half half] ["%s%s%s" half half s]]];
+\x-pad [sign body zeros left width ->
+    \fill - width + sign.length body.length;
+    if left ["%s%s%s" sign body x-rep " " fill]
+    [if zeros ["%s%s%s" sign (x-rep "0" fill) body] ["%s%s%s" (x-rep " " fill) sign body]]];
+#; "what a directive makes of its argument: c is the conversion, and prec
+    the precision, which is below 0 if none is given"
+\x-conv [v c left zero plus space alt width prec ->
+    if = c 115 [
+        \s x-str v;
+        x-pad "" (if < prec 0 [s] [s.slice 0 min prec s.length]) #f left width
+    ] [
+        \n x-num v;
+        if = c 99 [
+            if or < n 0 or > n 1114111 and > n 55295 < n 57344
+                [x-stop "%%c: %d is not a character" n]
+                [x-pad "" ("%c" n) #f left width]
+        ] [
+            \sign if = c 120 [if and alt not = n 0 ["0x"] [""]]
+                  [if = c 88 [if and alt not = n 0 ["0X"] [""]]
+                  [if = c 111 [if alt ["0"] [""]]
+                  [if < n 0 ["-"] [if plus ["+"] [if space [" "] [""]]]]]];
+            \raw if = c 120 ["%x" n]
+                 [if = c 88 ["%X" n]
+                 [if = c 111 ["%o" n]
+                 [if < n 0 [("%d" n).slice 1 ("%d" n).length] ["%d" n]]]];
+            \digits if < prec 0 [raw] [
+                \some-digits if and = prec 0 = n 0 [""] [raw];
+                cat (x-rep "0" - prec some-digits.length) some-digits];
+            \zeros and zero < prec 0;
+            if and = sign "0" starts-with 48 digits
+                [x-pad "" digits zeros left width]
+                [x-pad sign digits zeros left width]]]];
+#; "the text of a format whose arguments are on the stack, and the stack
+    without them"
+\x-fmt [s n i seg text stack ->
+    if < i n [
+        if = 37 s.char-at i [
+            if at-is 37 s n + i 1 [x-fmt s n + i 2 + i 2 ("%s%s%%" text s.slice seg i) stack] [
+                \f fmt-flags s n + i 1;
+                x-digits s n f 0; \j; \width;
+                (if at-is 46 s n j [x-digits s n + j 1 0] [j -1]); \k; \prec;
+                #match {
+                    cons [v below ->
+                        x-fmt s n + k 1 + k 1
+                            ("%s%s%s" text (s.slice seg i)
+                                (x-conv v (s.char-at k) (x-flag 45 s + i 1 f) (x-flag 48 s + i 1 f)
+                                    (x-flag 43 s + i 1 f) (x-flag 32 s + i 1 f) (x-flag 35 s + i 1 f)
+                                    width prec))
+                            below]
+                  | nil [x-empty]} stack]
+        ] [x-fmt s n + i 1 seg text stack]
+    ] [(cat text s.slice seg n) stack]];
+
+#; "what the instructions that take a vector, a map or a cursor do"
+\x-at [a b -> #match {
+    v-group [shape items mark ->
+        \i x-num b;
+        if items.has i [items.get i] [
+            \n items.size;
+            x-stop "at: no item %d in a %s of %d item%s" i (if = shape 0 ["tuple"] ["vector"]) n
+                (if = n 1 [""] ["s"])]]
+  | #else [v -> x-bad]} a];
+\x-char [a b ->
+    \s x-str a;
+    \i x-num b;
+    if and (not < i 0) < i s.length [v-int s.char-at i]
+        [x-stop "char-at: no position %d in a string of %d characters" i s.length]];
+\x-size [#match {
+    v-group [shape items mark -> v-int items.size]
+  | v-map [pairs mark -> v-int pairs.size]
+  | #else [v -> x-bad]}];
+\x-iter [a -> #match {
+    v-group [shape items mark -> v-cursor 0 a p-items iter items]
+  | v-map [pairs mark -> v-cursor 0 a p-pairs iter pairs]
+  | #else [v -> x-bad]} a];
+\x-done [#match {
+    v-cursor [gone over where -> #match {
+        p-items [c -> x-truth done c]
+      | p-pairs [c -> x-truth done c]} where]
+  | #else [v -> x-bad]}];
+
+#; "the instructions of a quotation as the machine has them"
+\x-opcodes [#{
+    "mov" o-mov  "add" o-add  "sub" o-sub  "mul" o-mul  "div" o-div  "mod" o-mod  "lt" o-lt  "gt" o-gt
+    "eq" o-eq  "not" o-not  "dmod" o-dmod  "jz" o-jz  "jmp" o-jmp  "clos" o-clos  "print" o-print
+    "call" o-call  "pop" o-pop  "and" o-and  "or" o-or  "fmt" o-fmt  "new" o-new  "get" o-get
+    "fld" o-fld  "jtag" o-jtag  "read" o-read  "len" o-len  "char" o-char  "fail" o-fail
+    "slice" o-slice  "mark" o-mark  "tup" o-tup  "vec" o-vec  "map" o-map  "at" o-at  "key" o-key
+    "has" o-has  "put" o-put  "size" o-size  "iter" o-iter  "done" o-done  "next" o-next
+    "args" o-args  "exit" o-exit}];
+\x-decode [ops -> #match {
+    nil [nil]
+  | cons [i t -> #match {ins [d op a1 a2 ->
+        if ops.has op [cons (xins d (ops.get op) a1 a2) x-decode ops t]
+                      [internal "the machine has no instruction %s" op]]} i]}];
+
+#; "the environment so many links up from one, and a variable of one"
+\x-up [links eid envs ->
+    if = links 0 [eid] [#match {xenv [parent depth count vars ->
+        if = links depth [0] [x-up - links 1 parent envs]]} envs.get eid]];
+\x-depth [eid envs -> if = eid 0 [0] [#match {xenv [parent depth count vars -> depth]} envs.get eid]];
+\x-arg [a regs eid m -> #match {
+    a-none [v-none]
+  | a-num [n -> v-int n]
+  | a-str [s -> v-str s]
+  | a-reg [n -> get-or n v-none regs]
+  | a-disp [links n ->
+        \e x-up links eid m.x-envs;
+        if = e 0 [v-quot n] [#match {xenv [parent depth count vars -> get-or n v-none vars]} m.x-envs.get e]]
+  | a-obj [n -> x-bad]} a];
+\x-set [eid n v m -> #match {xenv [parent depth count vars ->
+    mach (m.x-envs.put eid (xenv parent depth count vars.put n v)) m.x-made m.x-frames m.x-marks m.x-mark]}
+    m.x-envs.get eid];
+
+\x-skip [n code ->
+    if = n 0 [code] [#match {nil [internal "a jump out of the quotation"] | cons [h t -> x-skip - n 1 t]} code]];
+#; "does going on from here end the quotation with nothing else done?
+    (A call made there needs nothing of its frame afterwards.)"
+\x-ends [#match {
+    nil [#t]
+  | cons [i rest -> #match {xins [d op a1 a2 -> #match {
+        o-jmp [#match {a-num [n -> x-ends x-skip n rest] | #else [a -> #f]} a1]
+      | #else [o -> #f]} op]} i]}];
+#; "so many values from the top of a stack, the top one first, and the
+    stack without them"
+\x-take [n stack ->
+    if = n 0 [nil stack] [#match {
+        cons [v below -> x-take - n 1 below; \items; \left; (cons v items) left]
+      | nil [x-empty]} stack]];
+\x-indexed [i acc -> #match {nil [acc] | cons [v t -> x-indexed + i 1 (acc.put i v) t]}];
+#; "the map of a literal: of two keys that are equal the first stays"
+\x-paired [acc -> #match {
+    nil [acc]
+  | cons [k t -> #match {
+        cons [v t2 -> \key x-bare k; x-paired (if acc.has key [acc] [acc.put key v]) t2]
+      | nil [x-stop "map: a key has no value"]} t]}];
+#; "the machine with one more mark given"
+\x-marked [m -> mach m.x-envs m.x-made m.x-frames m.x-marks + m.x-mark 1];
+#; "the field of a value whose name has a number"
+\x-field [want names decls values -> #match {
+    nil [internal "a value has no such field"]
+  | cons [f t -> #match {
+        cons [v vt ->
+            if (#match {none [#f] | some [name -> = want names.get name]} fd-name f) [v]
+                [x-field want names t vt]]
+      | nil [internal "a value has no such field"]} values]} decls];
+
+#; "Runs the code until the call of main, which is left with the machine
+    as it is then, or to the end, if there is no main."
+\x-run [code regs eid stack m p -> #match {
+    nil [#match {
+        nil [none m]
+      | cons [f above -> #match {xframe [c r e ->
+            x-run c r e stack (mach m.x-envs m.x-made above m.x-marks m.x-mark) p]} f]} m.x-frames]
+  | cons [i rest -> #match {xins [d op a1 a2 ->
+        \v1 x-arg a1 regs eid m;
+        \v2 x-arg a2 regs eid m;
+        x-do op d v1 v2 rest regs eid stack m p]} i]} code];
+\x-out [d v code regs eid stack m p -> #match {
+    d-stack [x-run code regs eid (cons v stack) m p]
+  | d-reg [n -> x-run code (regs.put n v) eid stack m p]
+  | d-var [n -> x-run code regs eid stack (x-set eid n v m) p]
+  | d-none [x-run code regs eid stack m p]} d];
+#; "a call: the frame of a call that is the last thing its quotation does
+    is not kept, and a quotation that has variables gets an environment"
+\x-enter [q penv code regs eid stack m p -> #match {xquot [rsize vsize dskip body ->
+    \frames if x-ends code [m.x-frames] [cons (xframe code regs eid) m.x-frames];
+    if = vsize 0 [x-run body #{} penv stack (mach m.x-envs m.x-made frames m.x-marks m.x-mark) p] [
+        \id + m.x-made 1;
+        x-run body #{} id stack
+            (mach (m.x-envs.put id (xenv penv (+ 1 x-depth penv m.x-envs) vsize #{})) id frames m.x-marks
+                m.x-mark)
+            p]]} p.x-quots.get q];
+#; "one instruction: v1 and v2 are its arguments, and code what follows it"
+\x-do [op d v1 v2 code regs eid stack m p -> #match {
+    o-pop [#match {
+        cons [v below -> x-out d v code regs eid below m p]
+      | nil [x-empty]} stack]
+  | o-mov [x-out d v1 code regs eid stack m p]
+  | o-call [#match {
+        v-clos [q penv -> x-enter q penv code regs eid stack m p]
+      | v-none [x-stop "a word was called before its definition was reached"]
+      | #else [v -> x-bad]} v1]
+  | o-clos [#match {
+        v-quot [q ->
+            \dskip #match {xquot [rsize vsize s body -> s]} p.x-quots.get q;
+            x-out d (v-clos q x-up dskip eid m.x-envs) code regs eid stack m p]
+      | #else [v -> x-bad]} v1]
+  | o-jz [x-run (if = v1 v-int 0 [x-skip (x-num v2) code] [code]) regs eid stack m p]
+  | o-jmp [x-run (x-skip (x-num v1) code) regs eid stack m p]
+  | o-add [x-out d (v-int x-add (x-num v1) x-num v2) code regs eid stack m p]
+  | o-sub [x-out d (v-int x-sub (x-num v1) x-num v2) code regs eid stack m p]
+  | o-mul [x-out d (v-int x-mul (x-num v1) x-num v2) code regs eid stack m p]
+  | o-div [x-divmod (x-num v1) (x-num v2); \q; \r; x-out d (v-int q) code regs eid stack m p]
+  | o-mod [x-divmod (x-num v1) (x-num v2); \q; \r; x-out d (v-int r) code regs eid stack m p]
+  | o-dmod [
+        x-divmod (x-num v1) (x-num v2); \q; \r;
+        x-run code regs eid (cons (v-int q) cons (v-int r) stack) m p]
+  | o-lt [x-out d (x-truth < (x-num v1) x-num v2) code regs eid stack m p]
+  | o-gt [x-out d (x-truth > (x-num v1) x-num v2) code regs eid stack m p]
+  | o-eq [x-out d (x-truth = (x-bare v1) x-bare v2) code regs eid stack m p]
+  | o-not [x-out d (x-truth = v1 v-int 0) code regs eid stack m p]
+  | o-and [x-out d (x-truth and (x-true v1) x-true v2) code regs eid stack m p]
+  | o-or [x-out d (x-truth or (x-true v1) x-true v2) code regs eid stack m p]
+  | o-new [#match {cinfo [name id type tag fields ->
+        x-take (len fields) stack; \items; \below;
+        \m2 x-marked m;
+        x-out d (v-data tag id items m2.x-mark) code regs eid below m2 p]} p.x-ctors.get x-num v1]
+  | o-get [#match {
+        v-data [tag id fields mark ->
+            x-out d (x-field (x-num v2) p.x-names (ci-fields p.x-ctors.get id) fields)
+                code regs eid stack m p]
+      | #else [v -> x-bad]} v1]
+  | o-fld [#match {
+        v-data [tag id fields mark -> x-out d (nth (x-num v2) fields) code regs eid stack m p]
+      | #else [v -> x-bad]} v1]
+  | o-jtag [#match {
+        v-data [tag id fields mark -> x-run (x-skip tag code) regs eid stack m p]
+      | #else [v -> x-bad]} v1]
+  | o-mark [x-run code regs eid nil (mach m.x-envs m.x-made m.x-frames (cons stack m.x-marks) m.x-mark) p]
+  | o-tup [x-literal 0 d code regs eid stack m p]
+  | o-vec [x-literal 1 d code regs eid stack m p]
+  | o-map [x-literal 2 d code regs eid stack m p]
+  | o-fmt [
+        \s x-str v1;
+        x-fmt s s.length 0 0 "" stack; \text; \below;
+        x-out d (v-str text) code regs eid below m p]
+  | o-len [x-out d (v-int length x-str v1) code regs eid stack m p]
+  | o-char [x-out d (x-char v1 v2) code regs eid stack m p]
+  | o-slice [#match {
+        cons [end below ->
+            \s x-str v1;
+            \from x-num v2;
+            \to x-num end;
+            if or < from 0 or > from to > to s.length
+                [x-stop "slice: no part from %d to %d in a string of %d characters" from to s.length]
+                [x-out d (v-str s.slice from to) code regs eid below m p]]
+      | nil [x-empty]} stack]
+  | o-at [x-out d (x-at v1 v2) code regs eid stack m p]
+  | o-key [#match {
+        v-map [pairs mark ->
+            \key x-bare v2;
+            if pairs.has key [x-out d (pairs.get key) code regs eid stack m p]
+                             [x-stop "get: the map has no key %s" x-shown v2 p]]
+      | #else [v -> x-bad]} v1]
+  | o-has [#match {
+        v-map [pairs mark -> x-out d (x-truth pairs.has x-bare v2) code regs eid stack m p]
+      | #else [v -> x-bad]} v1]
+  | o-put [#match {
+        v-map [pairs mark -> #match {
+            cons [v below ->
+                \m2 x-marked m;
+                x-out d (v-map (pairs.put (x-bare v2) v) m2.x-mark) code regs eid below m2 p]
+          | nil [x-empty]} stack]
+      | #else [v -> x-bad]} v1]
+  | o-size [x-out d (x-size v1) code regs eid stack m p]
+  | o-iter [x-out d (x-iter v1) code regs eid stack m p]
+  | o-done [x-out d (x-done v1) code regs eid stack m p]
+  | o-next [#match {
+        v-cursor [gone over where -> #match {
+            p-items [c -> if done c [x-stop "next: the cursor is at the end"] [
+                next c; \k; \v; \after;
+                x-run code regs eid
+                    (cons (v-int k) cons v cons (v-cursor (+ gone 1) over p-items after) stack) m p]]
+          | p-pairs [c -> if done c [x-stop "next: the cursor is at the end"] [
+                next c; \k; \v; \after;
+                x-run code regs eid
+                    (cons k cons v cons (v-cursor (+ gone 1) over p-pairs after) stack) m p]]} where]
+      | #else [v -> x-bad]} v1]
+  | o-print [x-stop "only main, and what it calls, can print"]
+  | o-read [x-stop "only main, and what it calls, can read"]
+  | o-fail [fail "Initialisation failed: %s" x-str v1]
+  | o-args [#match {
+        cons [i rest -> #match {xins [d2 op2 b1 b2 -> (some x-arg b1 regs eid m) m]} i]
+      | nil [internal "args: no call of main follows"]} code]
+  | o-exit [internal "the machine came to the end of main"]} op];
+#; "the end of a literal: what was put on the stack since it began is a
+    tuple (0), a vector (1) or a map (2), on the stack that was there"
+\x-literal [kind d code regs eid stack m p -> #match {
+    cons [outer marks ->
+        \mark + m.x-mark 1;
+        x-out d (if = kind 2 [v-map (x-paired #{} stack) mark]
+                             [v-group kind (x-indexed 0 #{} stack) mark])
+            code regs eid outer (mach m.x-envs m.x-made m.x-frames marks mark) p]
+  | nil [internal "the end of a literal that was not begun"]} m.x-marks];
+
+#; "---------------------------------------------------------------- initialised values
+    (vm.rs, compiler.rs)
+
+    What main can reach, written down as the lines of the compiled
+    program.  A value is written down after everything in it, and the
+    environment of a closure, with the one it is linked to before its own
+    variables, before the closure.  A value that is equal to one written
+    down already is that object: its line is the same.
+
+    An object: a closure, whose quotation will have another number when
+    those that cannot be called are gone, or a line as it is printed."
+
+#type obj {w-clos num num | w-line str};
+#; "the number of the object that the value with a mark became, the
+    number of the object that is a line, how many objects there are, the
+    objects (the last first), the line of each environment, the
+    environments that have been begun, and the quotations that the
+    closures are of"
+#type shot {
+    s-seen : (map num num)  s-lines : (map str num)  s-count : num  s-objs : (list obj)
+    s-envs : (map num str)  s-begun : (map num bool)  s-quots : (map num bool)};
+
+#; "one string of many, without making a longer one for each"
+\x-halved [#match {
+    nil [nil]
+  | cons [a t -> #match {nil [cons a nil] | cons [b t2 -> cons (cat a b) x-halved t2]} t]}];
+\x-concat [#match {nil [""] | cons [a t -> if empty t [a] [x-concat x-halved cons a t]]}];
+\x-values [c -> if done c [nil] [next c; \k; \v; \rest; cons v x-values rest]];
+\x-keyvals [c -> if done c [nil] [next c; \k; \v; \rest; cons k cons v x-keyvals rest]];
+\x-vars [i count vars -> if < i count [cons (get-or i v-none vars) x-vars + i 1 count vars] [nil]];
+#; "the mark of a value, or 0"
+\x-mark-of [#match {
+    v-data [tag id fields mark -> mark]
+  | v-group [shape items mark -> mark]
+  | v-map [pairs mark -> mark]
+  | #else [v -> 0]}];
+#; "The number of the object that is a line (a closure has a line of its
+    own here, for its quotation will have another number when it is
+    printed): a new one, unless there is an object like it.  The value
+    that it was made of is known by its mark from now on."
+\x-note [mark line o st -> #match {
+    some [n -> n (if = mark 0 [st] [
+        shot (st.s-seen.put mark n) st.s-lines st.s-count st.s-objs st.s-envs st.s-begun st.s-quots])]
+  | none [
+        st.s-count
+        (shot (if = mark 0 [st.s-seen] [st.s-seen.put mark st.s-count]) (st.s-lines.put line st.s-count)
+            (+ st.s-count 1) (cons o st.s-objs) st.s-envs st.s-begun st.s-quots)]
+    } find line st.s-lines];
+\x-text [mark line st -> x-note mark line (w-line line) st];
+
+#; "what stands for a value in a line"
+\x-ref [v st envs -> #match {
+    v-none ["-" st]
+  | v-int [n -> ("#%d" n) st]
+  | v-str [s -> ("\"%s" base64 s) st]
+  | #else [x -> #match {
+        some [n -> ("@%d" n) st]
+      | none [x-object v st envs; \n; \st2; ("@%d" n) st2]} find (x-mark-of v) st.s-seen]} v];
+\x-refs [vals st envs -> #match {
+    nil [nil st]
+  | cons [v t ->
+        x-ref v st envs; \r; \st2;
+        x-refs t st2 envs; \more; \st3;
+        (cons (cat " " r) more) st3]} vals];
+#; "writes down a value that is made of others: its number"
+\x-object [v st envs -> #match {
+    v-clos [q e ->
+        \line "c %d %d" q e;
+        #match {
+            some [n -> n st]
+          | none [
+                \st2 x-env e st envs;
+                x-note 0 line (w-clos q e)
+                    (shot st2.s-seen st2.s-lines st2.s-count st2.s-objs st2.s-envs st2.s-begun
+                        st2.s-quots.put q #t)]
+        } find line st.s-lines]
+  | v-data [tag id fields mark ->
+        x-refs fields st envs; \rs; \st2;
+        x-text mark ("o d %d%s" id x-concat rs) st2]
+  | v-group [shape items mark ->
+        x-refs (x-values iter items) st envs; \rs; \st2;
+        x-text mark ("o %s%s" (if = shape 0 ["t"] ["v"]) x-concat rs) st2]
+  | v-map [pairs mark ->
+        x-refs (x-keyvals iter pairs) st envs; \rs; \st2;
+        x-text mark (cat "o m" x-concat rs) st2]
+  | v-cursor [gone over where ->
+        x-ref over st envs; \r; \st2;
+        x-text 0 ("o p %d %s" gone r) st2]
+  | #else [x -> internal "a value that is not an object"]} v];
+\x-env [e st envs ->
+    if (if = e 0 [#t] [st.s-begun.has e]) [st] [#match {xenv [parent depth count vars ->
+        \st1 x-env parent
+            (shot st.s-seen st.s-lines st.s-count st.s-objs st.s-envs (st.s-begun.put e #t) st.s-quots) envs;
+        x-refs (x-vars 0 count vars) st1 envs; \rs; \st2;
+        shot st2.s-seen st2.s-lines st2.s-count st2.s-objs
+            (st2.s-envs.put e ("e %d %d%s" e parent x-concat rs)) st2.s-begun st2.s-quots]} envs.get e]];
+
+#; "The quotations that can still be called: those that the closures are
+    of, and those that these make closures of in turn."
+\x-clos-of [work -> #match {
+    nil [work]
+  | cons [i t -> #match {ins [d op a1 a2 ->
+        if = op "clos" [#match {a-disp [depth q -> cons q x-clos-of work t] | #else [a -> x-clos-of work t]} a1]
+                       [x-clos-of work t]]} i]}];
+\x-code [#match {quot [r v s code -> code]}];
+\x-live [work live quots -> #match {
+    nil [live]
+  | cons [q t ->
+        if live.has q [x-live t live quots]
+                      [x-live (x-clos-of t x-code quots.get q) (live.put q #t) quots]]} work];
+#; "their new numbers, and their code with those"
+\x-places [c k places -> if done c [places] [next c; \q; \v; \rest; x-places rest + k 1 places.put q k]];
+\x-moved [places -> #match {
+    nil [nil]
+  | cons [i t ->
+        cons (#match {ins [d op a1 a2 ->
+            if = op "clos" [#match {
+                a-disp [depth q -> ins d op (a-disp depth places.get q) a2]
+              | #else [a -> i]} a1] [i]]} i)
+            x-moved places t]}];
+\x-kept [c quots places ->
+    if done c [nil] [
+        next c; \q; \v; \rest;
+        cons (#match {quot [r v2 s code -> quot r v2 s x-moved places code]} quots.get q)
+            x-kept rest quots places]];
+\x-print-objs [places -> #match {
+    nil []
+  | cons [o t ->
+        print (#match {w-clos [q e -> "o c %d %d" (places.get q) e] | w-line [s -> s]} o);
+        x-print-objs places t]}];
+\x-print-envs [c -> if done c [] [next c; \k; \line; \rest; print line; x-print-envs rest]];
+\x-numbered [i acc -> #match {nil [acc] | cons [q t -> x-numbered + i 1 (acc.put i q) t]}];
+\x-decoded [ops c acc ->
+    if done c [acc] [
+        next c; \k; \q; \rest;
+        x-decoded ops rest
+            (acc.put k #match {quot [rsize vsize dskip code -> xquot rsize vsize dskip x-decode ops code]} q)]];
+\x-ctor-table [acc -> #match {nil [acc] | cons [c t -> x-ctor-table (acc.put (ci-id c) c) t]}];
+
+#; "Runs the initialisation of a program, whose quotations these are, the
+    one to start in being the last, and prints the program that begins
+    where the initialisation ended: the constructors, the environments and
+    the objects, the quotations that can still be called, and one that
+    calls main, which is the one to start in.  A program without a main is
+    one quotation that does nothing."
+\x-initialise [quots entry d ->
+    \all x-numbered 0 #{} quots;
+    \p xprog (x-decoded x-opcodes (iter all) #{}) (x-ctor-table #{} d.d-clist) d.d-fields;
+    x-enter entry 0 nil #{} 0 nil (mach #{} 0 nil nil 0) p; \found; \m;
+    #match {
+        none [
+            print "0";
+            print-ctors d d.d-clist;
+            print-quots cons (quot 0 0 0 nil) nil]
+      | some [mv ->
+            x-object mv (shot #{} #{} 0 nil #{} #{} #{}) m.x-envs; \n; \st;
+            \live x-live (members iter st.s-quots) #{} all;
+            \places x-places (iter live) 0 #{};
+            print "%d" live.size;
+            print-ctors d d.d-clist;
+            x-print-envs iter st.s-envs;
+            x-print-objs places rev st.s-objs;
+            print-quots x-kept (iter live) all places;
+            print-quots cons (quot 1 0 0
+                cons (ins d-none "args" a-none a-none)
+                cons (ins d-none "call" (a-obj n) a-none)
+                cons (i-pop d-reg 0)
+                cons (ins d-none "exit" (a-reg 0) a-none) nil) nil]
+    } found];
+
 #; "---------------------------------------------------------------- the compiler
     (compiler.rs)"
 
@@ -3896,7 +4514,9 @@
 
 #; "prog: a program, whose statements outside all brackets only bind
     names and which ends by calling its main; otherwise a fragment, code
-    that may leave things on the stack"
+    that may leave things on the stack.  The statements of a program are
+    run here, and it is printed as it is when they have run; a fragment
+    is printed as it was compiled."
 \compile [src prog ->
     parse src prog; \code; \words; \decls;
     \d make-data decls;
@@ -3921,10 +4541,12 @@
             gen body (ctx (if = csize 0 [0] [1]) 1 0 cons 1 nil) d nil #{}
                 (cstate sym2 nil 0 0 op-table);
             \main; \popped; \st;
-            print "%d" st.cs-done;
-            print-ctors d d.d-clist;
-            print-quots rev st.cs-quots;
-            print-quots cons (quot (+ lsize 2) csize 0 rev main) nil]
+            \start quot (+ lsize 2) csize 0 rev main;
+            if prog [x-initialise (append (rev st.cs-quots) cons start nil) st.cs-done d] [
+                print "%d" st.cs-done;
+                print-ctors d d.d-clist;
+                print-quots rev st.cs-quots;
+                print-quots cons start nil]]
       | #else [x -> internal "the program is a function"]
     } flatten (#match {none [none] | some [m -> some mark own-words entry m]} merged)];
 

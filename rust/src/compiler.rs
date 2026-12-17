@@ -4,13 +4,14 @@ use crate::builtins::typetable;
 use crate::codegen::codegen;
 use crate::data::Data;
 use crate::parser::{parse_as, Mode};
-use crate::program::{Arg, CtorDef, Op, Quotation};
+use crate::program::{Arg, CtorDef, Dest, Image, Instr, Object, Op, Quotation};
 use crate::alphavary::alphavary;
 use crate::simplify::{flatten, merge};
 use crate::typechecker::{builtin_env, typecheck};
 use crate::types::FuncType;
+use crate::vm::{initialise, Stop};
 use crate::Error;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 pub struct Compiled {
@@ -23,17 +24,23 @@ pub struct Compiled {
     pub ctors: Vec<CtorDef>,
     /// Does the program end by calling its `main`?
     pub main: bool,
+    /// What the initialisation of a program made (nothing, for a fragment
+    /// and for a program without a `main`).
+    pub image: Image,
 }
 
 impl Compiled {
     /// The text form of the program, which is what the VM loads.
     pub fn serialize(&self) -> String {
-        if self.ctors.is_empty() {
-            return serialize(&self.prog, self.entry);
+        let mut out = format!("{}\n", self.entry);
+        for ctor in &self.ctors {
+            out.push_str(&ctor.serialize());
+            out.push('\n');
         }
-        let ctors: Vec<String> = self.ctors.iter().map(|c| c.serialize()).collect();
+        out.push_str(&self.image.serialize());
         let quots: Vec<String> = self.prog.iter().map(|q| q.serialize()).collect();
-        format!("{}\n{}\n{}", self.entry, ctors.join("\n"), quots.join("\n"))
+        out.push_str(&quots.join("\n"));
+        out
     }
 }
 
@@ -64,6 +71,12 @@ impl Timer {
 /// from the stack and leave nothing on it: they bind names.  When they have
 /// run, the word `main` is called, if there is one that takes the number of
 /// arguments and the arguments and leaves a number (see the README).
+///
+/// It is the compiler that runs those statements (`initialised`).  What is
+/// compiled is what they made, and the call of `main`; a program that
+/// cannot be initialised, because it prints or reads or fails or goes wrong
+/// on the way, is rejected (`Error::Init`, `Error::Failed`), and one whose
+/// initialisation does not end is never compiled.
 pub fn compile(source: &str) -> Result<Compiled, Error> {
     compile_as(source, Mode::Program)
 }
@@ -114,7 +127,89 @@ pub fn compile_as(source: &str, mode: Mode) -> Result<Compiled, Error> {
     timer.pass("codegen");
     let (prog, entry) = link(quots)?;
     timer.pass("link");
-    Ok(Compiled { ty, prog, entry, ctors: data.defs(), main })
+    let ctors = data.defs();
+    if mode == Mode::Fragment {
+        return Ok(Compiled { ty, prog, entry, ctors, main, image: Image::default() });
+    }
+    let (prog, entry, image) = initialised(prog, entry, &ctors)?;
+    timer.pass("initialise");
+    Ok(Compiled { ty, prog, entry, ctors, main, image })
+}
+
+/// Runs the initialisation of a program.  Returns the program that begins
+/// where the initialisation ended: the quotations that can still be called,
+/// which are those that the values `main` can reach are closures of and
+/// those that these make closures of in turn, in the order they were in;
+/// after them a quotation that calls `main`, which is the one to start in;
+/// and the values.
+///
+/// A program without a `main` is one quotation that does nothing.
+fn initialised(
+    prog: Vec<Quotation>,
+    entry: usize,
+    ctors: &[CtorDef],
+) -> Result<(Vec<Quotation>, usize, Image), Error> {
+    let found = initialise(&prog, entry, ctors).map_err(|stop| match stop {
+        Stop::Failed(message) => Error::Failed(message),
+        Stop::Fault(message) => Error::Init(message),
+    })?;
+    let nothing = |instrs| Quotation { id: 0, rsize: 0, vsize: 0, instrs, dskip: 0 };
+    let Some((mut image, main)) = found else {
+        return Ok((vec![nothing(Vec::new())], 0, Image::default()));
+    };
+    // the quotations that can be called, and those still to be looked through
+    let mut live: BTreeSet<usize> = BTreeSet::new();
+    let mut work: Vec<usize> = Vec::new();
+    for object in &image.objects {
+        if let Object::Clos(quot, _) = object {
+            if live.insert(*quot) {
+                work.push(*quot);
+            }
+        }
+    }
+    let made = |instr: &Instr| match (instr.op, &instr.arg1) {
+        (Op::Clos, Arg::Display(_, quot)) => Some(*quot),
+        _ => None,
+    };
+    while let Some(quot) = work.pop() {
+        let quot = prog.get(quot).ok_or_else(|| Error::Internal(format!("no quotation {}", quot)))?;
+        for quot in quot.instrs.iter().filter_map(made) {
+            if live.insert(quot) {
+                work.push(quot);
+            }
+        }
+    }
+    // their new places
+    let places: HashMap<usize, usize> = live.iter().enumerate().map(|(to, from)| (*from, to)).collect();
+    let mut kept: Vec<Quotation> = Vec::with_capacity(live.len() + 1);
+    for (at, mut quot) in prog.into_iter().enumerate() {
+        if !live.contains(&at) {
+            continue;
+        }
+        for instr in &mut quot.instrs {
+            if let (Op::Clos, Arg::Display(depth, quot)) = (instr.op, &instr.arg1) {
+                instr.arg1 = Arg::Display(*depth, places[quot]);
+            }
+        }
+        quot.id = kept.len();
+        kept.push(quot);
+    }
+    for object in &mut image.objects {
+        if let Object::Clos(quot, _) = object {
+            *quot = places[quot];
+        }
+    }
+    let mut start = nothing(vec![
+        Instr::new(Dest::None, Op::Args, Arg::Unused, Arg::Unused),
+        Instr::new(Dest::None, Op::Call, Arg::Image(main), Arg::Unused),
+        Instr::new(Dest::Reg(0), Op::Pop, Arg::Unused, Arg::Unused),
+        Instr::new(Dest::None, Op::Exit, Arg::Reg(0), Arg::Unused),
+    ]);
+    start.rsize = 1;
+    let entry = kept.len();
+    start.id = entry;
+    kept.push(start);
+    Ok((kept, entry, image))
 }
 
 /// Replaces the quotation ids in `clos` instructions with positions in the

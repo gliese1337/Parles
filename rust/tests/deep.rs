@@ -95,6 +95,7 @@ fn errors_at_the_end() {
             Err(Error::Syntax(_)) => "syntax",
             Err(Error::Type(_)) => "type",
             Err(Error::Internal(_)) => "internal",
+            Err(Error::Init(_)) | Err(Error::Failed(_)) => "initialisation",
             Ok(_) => "compiles",
         })
     };

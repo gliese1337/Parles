@@ -17,14 +17,17 @@ enum Want {
     /// It is stopped by the machine, or stops itself with `fail`, having
     /// printed these lines: the message.
     Stop(&'static str, &'static str),
+    /// It is not compiled, because it is stopped when the compiler runs
+    /// its statements outside all brackets: the whole message.
+    Init(&'static str),
 }
-use Want::{Reject, Run, Stop as Stopped};
+use Want::{Init, Reject, Run, Stop as Stopped};
 
 const TAKES: &str = "takes values from the stack, which is empty there";
 const ONLY: &str = "on the stack; top-level code can only bind names";
-const PRINT: &str = "VM: print during initialisation: only main, and what it calls, can print";
-const READ: &str = "VM: read during initialisation: only main, and what it calls, can read";
-const EARLY: &str = "VM: a word was called before its definition was reached";
+const PRINT: &str = "Initialisation error: only main, and what it calls, can print";
+const READ: &str = "Initialisation error: only main, and what it calls, can read";
+const EARLY: &str = "Initialisation error: a word was called before its definition was reached";
 
 #[rustfmt::skip]
 fn cases() -> Vec<(&'static str, Want)> {
@@ -121,18 +124,32 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r"\f [1]; \g [2]; \x f g", Reject("The top-level binding of x leaves 1 value on the stack; top-level code can only bind names")),
         (r"\x 1; \f [1]; f; \g [2]", Reject("A top-level expression leaves 1 value on the stack; top-level code can only bind names")),
         (r"\main [argv argc -> 1; 2; +]", Run("", 3)),
-        // code that never returns leaves whatever is wanted
-        (r#"fail "stopped"; \main [argv argc -> 0]"#, Stopped("", "stopped")),
-        (r#"\x fail "no value"; \main [argv argc -> x]"#, Stopped("", "no value")),
-        (r#"\x if #f [1] [fail "no value"]; \main [argv argc -> x]"#, Stopped("", "no value")),
+        // code that never returns leaves whatever is wanted; the compiler
+        // runs these statements, so it is the compiler that is stopped
+        (r#"fail "stopped"; \main [argv argc -> 0]"#, Init("Initialisation failed: stopped")),
+        (r#"\x fail "no value"; \main [argv argc -> x]"#, Init("Initialisation failed: no value")),
+        (r#"\x if #f [1] [fail "no value"]; \main [argv argc -> x]"#, Init("Initialisation failed: no value")),
+        (r#"\x if #t [1] [fail "no value"]; \main [argv argc -> x]"#, Run("", 1)),
+        (r#"\x fail "%d is no value" 7"#, Init("Initialisation failed: 7 is no value")),
 
-        // ---- nothing is printed or read before main
-        (r#"print "at the top""#, Stopped("", PRINT)),
-        (r#"\greet [print "hello"]; greet; \main [argv argc -> 0]"#, Stopped("", PRINT)),
-        (r#"\x {print "working out x"; 1}; \main [argv argc -> x]"#, Stopped("", PRINT)),
-        (r#"\say [f -> call f]; say [print "from a quote"]"#, Stopped("", PRINT)),
-        (r"\src read; \main [argv argc -> length src]", Stopped("", READ)),
-        (r"\n length read", Stopped("", READ)),
+        // ---- nothing is printed or read before main: such a program is
+        // not compiled
+        (r#"print "at the top""#, Init(PRINT)),
+        (r#"\greet [print "hello"]; greet; \main [argv argc -> 0]"#, Init(PRINT)),
+        (r#"\x {print "working out x"; 1}; \main [argv argc -> x]"#, Init(PRINT)),
+        (r#"\say [f -> call f]; say [print "from a quote"]"#, Init(PRINT)),
+        (r"\src read; \main [argv argc -> length src]", Init(READ)),
+        (r"\n length read", Init(READ)),
+        // (whether or not anything would come of it: the statement is run)
+        (r#"\x if #f [print "never"; 1] [2]; \main [argv argc -> x]"#, Run("", 2)),
+        (r#"\x if #t [print "always"; 1] [2]; \main [argv argc -> x]"#, Init(PRINT)),
+        (r#"\noisy [print "noise"; 1]; \pick [n -> if > n 0 [noisy] [0]]; \x pick 0; \main [argv argc -> + x pick argc]"#, Run("noise\n", 1)),
+        (r#"\noisy [print "noise"; 1]; \pick [n -> if > n 0 [noisy] [0]]; \x pick 1; \main [argv argc -> x]"#, Init(PRINT)),
+        // whatever else would stop the program there stops the compiler
+        (r"\x / 1 0; \main [argv argc -> x]", Init("Initialisation error: division by zero")),
+        (r"\x #[1 2].at 2", Init("Initialisation error: at: no item 2 in a vector of 2 items")),
+        (r#"\m #{"a" 1}; \x m.get "b""#, Init("Initialisation error: get: the map has no key 'b'")),
+        (r"\big 9223372036854775807; \x + big 1", Init("Initialisation error: integer overflow")),
         // (a string is made without printing)
         (r#"\line "%d items" 3; \main [argv argc -> print line; 0]"#, Run("3 items\n", 0)),
         // a word that prints may be defined, and kept, before main: it is
@@ -150,7 +167,7 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r"\f [+ 1 g]; \x 2; \g [x]; #type g : (A -> A num); \main [argv argc -> f]", Run("", 3)),
         (r"\f [+ 1 g]; #type g : (A -> A num); \x 2; \g [x]; \main [argv argc -> f]", Run("", 3)),
         // and the word is used at its declared type, however general the definition
-        (r#"#type id : (A num -> A num); \a id 1; \id [x -> x]; \main [argv argc -> a]"#, Stopped("", EARLY)),
+        (r#"#type id : (A num -> A num); \a id 1; \id [x -> x]; \main [argv argc -> a]"#, Init(EARLY)),
         (r#"#type id : (A num -> A num); \id [x -> x]; \a id "s""#, Reject("Cannot unify str with num")),
         (r#"#type id : (forall A 'x . A 'x -> A 'x); \f [id 1 id "s"]; \k 0; \id [x -> x]; \main [argv argc -> drop swap f]"#, Run("", 1)),
         (r#"#type id : (A 'x -> A 'x); \f [id 1 id "s"]; \k 0; \id [x -> x]; \main [argv argc -> drop swap f]"#, Run("", 1)),
@@ -169,8 +186,8 @@ fn cases() -> Vec<(&'static str, Want)> {
         // so does a word of the same name inside a bracket
         (r"#type g : (A -> A num); \f [\g [2]; g]; \k 0; \g [1]; \main [argv argc -> + * 10 f g]", Run("", 21)),
         // calling it before its definition has run is stopped
-        (r"#type g : (A -> A num); \f [g]; \x f; \g [1]", Stopped("", EARLY)),
-        (r"#type g : (A -> A num); \x g; \g [1]", Stopped("", EARLY)),
+        (r"#type g : (A -> A num); \f [g]; \x f; \g [1]", Init(EARLY)),
+        (r"#type g : (A -> A num); \x g; \g [1]", Init(EARLY)),
         (r"#type g : (A -> A num); \f [g]; \q [f]; \x 1; \g [1]; \main [argv argc -> q]", Run("", 1)),
         // what cannot be declared
         (r"#type g : num; \g [1]", Reject("Invalid #type declaration: the type declared for the word g must be a function type")),
@@ -231,6 +248,7 @@ fn programs() {
             }
             (Run(printed, status), Ok((out, Ok(ended)))) => out == printed && ended == status,
             (Stopped(printed, message), Ok((out, Err(stopped)))) => out == printed && stopped == message,
+            (Init(message), Err(found)) => found == message,
             _ => false,
         };
         if !ok {
@@ -268,9 +286,9 @@ fn fragments_are_as_they_were() {
         run(r"#type g : (A -> A num); \f [+ 1 g]; \x 2; \g [x]; f"),
         (String::new(), "[3]".to_string())
     );
-    // and the compiled text of a program without a main has no call in it
+    // and the compiled text of a program without a main has nothing in it
     let text = parles::compile(r"\x 5").unwrap().serialize();
-    assert!(!text.contains("args") && !text.contains("exit"), "{}", text);
+    assert_eq!(text, "0\nq 0 0 0\n");
     let text = parles::compile(r"\main [argv argc -> 0]").unwrap().serialize();
     assert!(text.contains("n = args\n") && text.contains("n = exit r0"), "{}", text);
 }
@@ -279,9 +297,8 @@ fn fragments_are_as_they_were() {
 /// way to it is run first, in the order it is written.
 #[test]
 fn order() {
-    let (out, ended) = outcome(
+    let found = outcome(
         r#"\log [s n -> fail "%s: %d" s n]; \a 1; \b + a 1; \c if > b 1 [log "c is being bound, b is" b] [0]; \main [argv argc -> 0]"#,
-    )
-    .unwrap();
-    assert_eq!((out.as_str(), ended), ("", Err("c is being bound, b is: 2".to_string())));
+    );
+    assert_eq!(found, Err("Initialisation failed: c is being bound, b is: 2".to_string()));
 }

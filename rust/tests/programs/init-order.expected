@@ -1,2 +1,1 @@
-VM: a word was called before its definition was reached
-[exit status 1]
+Initialisation error: a word was called before its definition was reached

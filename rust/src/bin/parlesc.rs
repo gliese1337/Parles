@@ -9,6 +9,12 @@
 //! With `--fragment` the source is compiled as a fragment: code that may
 //! leave things on the stack, with no `main` (see `parles::compile_fragment`).
 //! `parlesvm --fragment` runs the result.
+//!
+//! The statements of a program that are outside all brackets are run here,
+//! by the compiler, and what is written is what they made.  A program that
+//! is stopped there is not compiled: the message says what stopped it
+//! (`Initialisation error: ...`), or is that of its own `fail`
+//! (`Initialisation failed: ...`).
 
 use std::io::{Read, Write};
 use std::process::exit;

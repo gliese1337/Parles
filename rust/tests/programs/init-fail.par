@@ -1,0 +1,7 @@
+#; "A program that stops itself before main is not compiled."
+
+\table #{"one" 1 "two" 2};
+\lookup [name -> if table.has name [table.get name] [fail "no number is called %s" name]];
+\total + lookup "one" lookup "three";
+
+\main [argv argc -> print "%d" total; 0]

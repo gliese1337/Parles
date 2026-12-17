@@ -9,6 +9,10 @@
 //! closure makes a frame whose environment is the closure's, with one more
 //! environment below it if the quotation owns captured variables.
 //!
+//! Environments are numbered as they are made, the global one being 0.  The
+//! number is what puts two closures of one quotation in order (see `order`),
+//! and it is how the initialised values of a program name an environment.
+//!
 //! Environments are reference counted.  A word that refers to itself is a
 //! closure stored in the environment it closes over, a cycle that reference
 //! counting never frees: the environment of each scope that defines a
@@ -34,14 +38,20 @@
 //! Each node of a map's tree knows how many keys are under it, so the key
 //! at a place in the order is found from the top of the tree in as many
 //! steps as a key is looked up in.
+//!
+//! The compiler runs the initialisation of a program on this machine
+//! (`initialise`): the run stops where `main` would be called, and what
+//! `main` can reach from there is written down (`Shot`) as the program's
+//! initialised values, a `program::Image`.  A machine that is given a
+//! program with such values makes them before it starts (`restore`).
 
 use crate::ast::Lit;
 use crate::base64;
 use crate::format::{self, ArgType, Piece};
-use crate::program::{Arg, CtorDef, Dest, Instr, Op, Quotation};
+use crate::program::{Arg, CtorDef, Dest, EnvDef, Image, Instr, Object, Op, Quotation, Ref};
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::ops::Deref;
@@ -128,6 +138,9 @@ pub struct Env {
     /// many links away it is; `None` and 0 in the global environment itself
     global: Option<Rc<Env>>,
     depth: usize,
+    /// when it was made: the global environment is 0, and each one made
+    /// after it has the next number
+    id: u64,
     vars: RefCell<Vec<Value>>,
 }
 
@@ -643,7 +656,14 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(prog: &[Quotation], quot: usize, penv: Rc<Env>, r_ip: usize) -> Result<Frame, String> {
+    /// `made` is how many environments have been made so far.
+    fn new(
+        prog: &[Quotation],
+        quot: usize,
+        penv: Rc<Env>,
+        r_ip: usize,
+        made: &mut u64,
+    ) -> Result<Frame, String> {
         let q = prog.get(quot).ok_or_else(|| format!("no quotation {}", quot))?;
         // insert an extra display link if this quotation creates captured
         // variables
@@ -653,7 +673,8 @@ impl Frame {
             let global = Some(penv.global.clone().unwrap_or_else(|| penv.clone()));
             let depth = penv.depth + 1;
             let vars = RefCell::new(vec![Value::None; q.vsize]);
-            Rc::new(Env { parent: Some(penv), global, depth, vars })
+            *made += 1;
+            Rc::new(Env { parent: Some(penv), global, depth, id: *made, vars })
         };
         Ok(Frame { quot, env, rfile: vec![Value::None; q.rsize], r_ip })
     }
@@ -673,8 +694,9 @@ fn ancestor(env: &Rc<Env>, links: usize) -> Result<&Rc<Env>, String> {
     Ok(env)
 }
 
-fn getv(arg: &Arg, frame: &Frame) -> Result<Value, String> {
+fn getv(arg: &Arg, frame: &Frame, objects: &[Value]) -> Result<Value, String> {
     Ok(match arg {
+        Arg::Image(n) => objects.get(*n).ok_or_else(|| format!("no object @{}", n))?.clone(),
         Arg::Unused => Value::None,
         Arg::Const(Lit::Num(n)) => Value::Int(*n),
         Arg::Const(Lit::Str(s)) | Arg::Const(Lit::Fmt(s)) => Value::Str(Text::new(s.as_str())),
@@ -818,8 +840,8 @@ fn same_tree(a: &Tree, b: &Tree) -> bool {
 /// the first field first; tuples, vectors and maps are in the order of their
 /// lengths and then of their items, cursors in the order of how far through
 /// they are and then of what they go through, a vector before a map.
-/// Functions are in an order that holds
-/// for one run of a program and means nothing.  (Without recursion: a value
+/// Functions are in the order of their quotations and then of the numbers
+/// of their environments, which is the order they were made in.  (Without recursion: a value
 /// can be as deep as the program made it.)
 fn order(a: &Value, b: &Value) -> Ordering {
     /// Values of different kinds, which a program that passed the type
@@ -893,7 +915,7 @@ fn order(a: &Value, b: &Value) -> Ordering {
                 }
             }
             (Value::Clos(a, aenv), Value::Clos(b, benv)) => {
-                (a, Rc::as_ptr(aenv)).cmp(&(b, Rc::as_ptr(benv)))
+                (a, aenv.id).cmp(&(b, benv.id))
             }
             (Value::Quot(a), Value::Quot(b)) => a.cmp(b),
             (a, b) => rank(a).cmp(&rank(b)),
@@ -926,6 +948,8 @@ pub struct Program {
     pub entry: usize,
     /// the constructors of the declared types, by number
     pub ctors: Vec<CtorDef>,
+    /// what the program's initialisation made, if the compiler ran it
+    pub image: Image,
 }
 
 /// For each instruction of a quotation, and for the place after the last:
@@ -955,21 +979,29 @@ fn endings(instrs: &[Instr]) -> Vec<bool> {
 // stops it if it prints or reads.  It ends with an exit status: the number
 // that `main` left, or 0 if there was no `main` to call.
 //
+// The compiler runs a program up to that instruction (`initialise`) and
+// writes what was made on the way, so the program that the machine is given
+// to run begins there, with its values (`Program::image`).
+//
 // A fragment has no arguments, may print and read wherever it likes, and
 // ends with the stack it leaves.
 
 /// Runs a fragment that declares no types, with no input.  What it prints
 /// goes to `out`.  Returns the final stack, top first.
 pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Vec<Value>, String> {
-    execute(prog, entry, &[], &mut std::io::empty(), out, &mut false, None).map(|(stack, _)| stack)
+    let image = Image::default();
+    execute(prog, entry, &[], image, &mut std::io::empty(), out, &mut false, Mode::Fragment)
+        .map(End::stack)
 }
 
 /// Runs a fragment with no input.  What it prints goes to `out`.  Returns
 /// the final stack, top first.
 pub fn run_program<W: Write>(program: &Program, out: &mut W) -> Result<Vec<Value>, String> {
     let (quots, ctors) = (&program.quots, &program.ctors);
-    execute(quots, program.entry, ctors, &mut std::io::empty(), out, &mut false, None)
-        .map(|(stack, _)| stack)
+    let mut failed = false;
+    let image = program.image.clone();
+    execute(quots, program.entry, ctors, image, &mut std::io::empty(), out, &mut failed, Mode::Fragment)
+        .map(End::stack)
 }
 
 /// Runs a program with the arguments `args`, the first of which is by
@@ -982,8 +1014,54 @@ pub fn run_main<R: Read, W: Write>(
     out: &mut W,
 ) -> Result<i64, Stop> {
     let mut failed = false;
-    execute(&program.quots, program.entry, &program.ctors, input, out, &mut failed, Some(args))
-        .map(|(_, status)| status.unwrap_or(0))
+    let (quots, ctors) = (&program.quots, &program.ctors);
+    execute(quots, program.entry, ctors, program.image.clone(), input, out, &mut failed, Mode::Main(args))
+        .map(|end| match end {
+            End::Exit(status) => status,
+            _ => 0,
+        })
+        .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
+}
+
+/// Runs a program as `run_main` does, once: the values it starts with are
+/// taken out of it, so that there is one of each and not two while it runs.
+pub fn run_main_once<R: Read, W: Write>(
+    mut program: Program,
+    args: &[String],
+    input: &mut R,
+    out: &mut W,
+) -> Result<i64, Stop> {
+    let mut failed = false;
+    let image = std::mem::take(&mut program.image);
+    let (quots, ctors) = (&program.quots, &program.ctors);
+    execute(quots, program.entry, ctors, image, input, out, &mut failed, Mode::Main(args))
+        .map(|end| match end {
+            End::Exit(status) => status,
+            _ => 0,
+        })
+        .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
+}
+
+/// Runs the initialisation of a program: everything up to the call of its
+/// `main`.  Returns what the initialisation made, as far as `main` can
+/// reach it, and the number of the object that is `main`; or nothing, if
+/// the program came to its end without a `main` to call.
+///
+/// Nothing is printed or read: a program that tries to is stopped, as it is
+/// by anything else that would stop it when run.
+pub fn initialise(
+    prog: &[Quotation],
+    entry: usize,
+    ctors: &[CtorDef],
+) -> Result<Option<(Image, usize)>, Stop> {
+    let mut failed = false;
+    let image = Image::default();
+    let (input, out) = (&mut std::io::empty(), &mut std::io::sink());
+    execute(prog, entry, ctors, image, input, out, &mut failed, Mode::Initialise)
+        .map(|end| match end {
+            End::Main(image, main) => Some((image, main)),
+            _ => None,
+        })
         .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
 }
 
@@ -1004,23 +1082,55 @@ pub fn run_with<R: Read, W: Write>(
     out: &mut W,
 ) -> Result<Vec<Value>, Stop> {
     let mut failed = false;
-    execute(&program.quots, program.entry, &program.ctors, input, out, &mut failed, None)
-        .map(|(stack, _)| stack)
+    let (quots, ctors) = (&program.quots, &program.ctors);
+    execute(quots, program.entry, ctors, program.image.clone(), input, out, &mut failed, Mode::Fragment)
+        .map(End::stack)
         .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
+}
+
+/// What is being run.
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    /// a fragment: it may print and read, and ends with the stack it leaves
+    Fragment,
+    /// a program, with its arguments
+    Main(&'a [String]),
+    /// the initialisation of a program, by the compiler: the run ends where
+    /// `main` would be called
+    Initialise,
+}
+
+/// How a run ended.
+enum End {
+    /// at the end of the code: the stack that is left, top first
+    Stack(Vec<Value>),
+    /// at `exit`: the status
+    Exit(i64),
+    /// at the call of `main`, the initialisation being what was run: what
+    /// it made and the number of the object that is `main`
+    Main(Image, usize),
+}
+
+impl End {
+    fn stack(self) -> Vec<Value> {
+        match self {
+            End::Stack(stack) => stack,
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What the machine says when a program prints or reads before its `main`
 /// has been called.
-fn initialising(what: &str) -> String {
-    format!(
-        "{} during initialisation: only main, and what it calls, can {}",
-        what, what
-    )
+fn initialising(what: &str, mode: Mode) -> String {
+    match mode {
+        // (the compiler says what kind of error it is)
+        Mode::Initialise => format!("only main, and what it calls, can {}", what),
+        _ => format!("{} during initialisation: only main, and what it calls, can {}", what, what),
+    }
 }
 
-/// Runs a program with the arguments `args`, or a fragment if there are
-/// none.  Returns the final stack and, if the run was ended by `exit`, the
-/// exit status.
+/// Runs a program, a fragment or the initialisation of a program.
 ///
 /// `failed` is set if the error returned is the message of the program's
 /// own `fail`.
@@ -1028,13 +1138,14 @@ fn execute<W: Write>(
     prog: &[Quotation],
     entry: usize,
     ctors: &[CtorDef],
+    image: Image,
     input: &mut dyn Read,
     out: &mut W,
     failed: &mut bool,
-    args: Option<&[String]>,
-) -> Result<(Vec<Value>, Option<i64>), String> {
+    mode: Mode,
+) -> Result<End, String> {
     // a program is being initialised until it comes to its `args`
-    let mut init = args.is_some();
+    let mut init = !matches!(mode, Mode::Fragment);
     let ctors: Vec<Rc<CtorDef>> = ctors.iter().cloned().map(Rc::new).collect();
     let ends: Vec<Vec<bool>> = prog.iter().map(|q| endings(&q.instrs)).collect();
     // set up the global environment
@@ -1042,10 +1153,14 @@ fn execute<W: Write>(
         parent: None,
         global: None,
         depth: 0,
+        id: 0,
         vars: RefCell::new((0..prog.len()).map(Value::Quot).collect()),
     });
+    // the values that the program starts with, and how many environments
+    // have been made
+    let (objects, mut made) = restore(image, prog, &ctors, &genv)?;
     // start up the main function
-    let mut frames = vec![Frame::new(prog, entry, genv, 0)?];
+    let mut frames = vec![Frame::new(prog, entry, genv, 0, &mut made)?];
     let mut ip: usize = 0;
     let mut stack: Vec<Value> = Vec::new();
     // how high the stack was at the start of each literal under way
@@ -1064,8 +1179,8 @@ fn execute<W: Write>(
 
         // decode
         let Instr { dest, op, arg1, arg2 } = &instrs[ip];
-        let v1 = getv(arg1, frame)?;
-        let v2 = getv(arg2, frame)?;
+        let v1 = getv(arg1, frame, &objects)?;
+        let v2 = getv(arg2, frame, &objects)?;
 
         // execute
         ip += 1;
@@ -1081,7 +1196,7 @@ fn execute<W: Write>(
             Op::Eq => truth(equal(&v1, &v2)),
             Op::Read => {
                 if init {
-                    return Err(initialising("read"));
+                    return Err(initialising("read", mode));
                 }
                 let mut bytes = Vec::new();
                 input.read_to_end(&mut bytes).map_err(|e| format!("cannot read the input: {}", e))?;
@@ -1181,7 +1296,7 @@ fn execute<W: Write>(
             }
             Op::Print => {
                 if init {
-                    return Err(initialising("print"));
+                    return Err(initialising("print", mode));
                 }
                 writeln!(out, "{}", v1).map_err(|e| e.to_string())?;
                 Value::None
@@ -1199,9 +1314,9 @@ fn execute<W: Write>(
                 };
                 if ends[frame.quot][ip] {
                     // tail call- don't save the current frame
-                    *frame = Frame::new(prog, quot, penv, frame.r_ip)?;
+                    *frame = Frame::new(prog, quot, penv, frame.r_ip, &mut made)?;
                 } else {
-                    frames.push(Frame::new(prog, quot, penv, ip)?);
+                    frames.push(Frame::new(prog, quot, penv, ip, &mut made)?);
                 }
                 ip = 0;
                 // (nothing is stored: the destination of a call is `n`)
@@ -1305,14 +1420,27 @@ fn execute<W: Write>(
                 Value::None
             }
             Op::Args => {
-                let args = args.ok_or("args: a fragment has no arguments")?;
+                let args = match mode {
+                    Mode::Fragment => return Err("args: a fragment has no arguments".to_string()),
+                    Mode::Main(args) => args,
+                    Mode::Initialise => {
+                        // the initialisation is over: what follows is the
+                        // call of main
+                        let main = match instrs.get(ip) {
+                            Some(Instr { op: Op::Call, arg1, .. }) => getv(arg1, frame, &objects)?,
+                            _ => return Err("args: no call of main follows".to_string()),
+                        };
+                        let (image, main) = Shot::new(&ctors).take(main)?;
+                        return Ok(End::Main(image, main));
+                    }
+                };
                 init = false;
                 stack.push(Value::Int(args.len() as i64));
                 let items = args.iter().map(|arg| Value::Str(Text::new(arg.as_str()))).collect();
                 stack.push(Value::Group(Rc::new(Group { shape: Shape::Vector, items })));
                 Value::None
             }
-            Op::Exit => return Ok((stack, Some(int(&v1)?))),
+            Op::Exit => return Ok(End::Exit(int(&v1)?)),
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;
                 if at > stack.len() {
@@ -1344,7 +1472,265 @@ fn execute<W: Write>(
     }
 
     stack.reverse();
-    Ok((stack, None))
+    Ok(End::Stack(stack))
+}
+
+// ------------------------------------------------------ initialised values
+
+/// Makes the values of an image, which is used up.  Returns the objects,
+/// by number, and the greatest number that an environment has.
+fn restore(
+    image: Image,
+    prog: &[Quotation],
+    ctors: &[Rc<CtorDef>],
+    genv: &Rc<Env>,
+) -> Result<(Vec<Value>, u64), String> {
+    let mut envs: HashMap<u64, Rc<Env>> = HashMap::new();
+    envs.insert(0, genv.clone());
+    let mut made = 0;
+    for def in &image.envs {
+        if def.id <= made {
+            return Err(format!("environment {} is not in its place", def.id));
+        }
+        made = def.id;
+        let parent = envs.get(&def.parent).ok_or_else(|| format!("no environment {}", def.parent))?;
+        let env = Env {
+            parent: Some(parent.clone()),
+            global: Some(genv.clone()),
+            depth: parent.depth + 1,
+            id: def.id,
+            vars: RefCell::new(Vec::new()),
+        };
+        envs.insert(def.id, Rc::new(env));
+    }
+    let mut objects: Vec<Value> = Vec::with_capacity(image.objects.len());
+    fn value(item: Ref, objects: &[Value]) -> Result<Value, String> {
+        Ok(match item {
+            Ref::None => Value::None,
+            Ref::Num(n) => Value::Int(n),
+            Ref::Str(s) => Value::Str(Text::new(s)),
+            Ref::Obj(n) => objects.get(n).ok_or_else(|| format!("no object @{} yet", n))?.clone(),
+        })
+    }
+    fn values(items: Vec<Ref>, objects: &[Value]) -> Result<Vec<Value>, String> {
+        items.into_iter().map(|item| value(item, objects)).collect()
+    }
+    for object in image.objects {
+        let made = match object {
+            Object::Clos(quot, env) => {
+                if quot >= prog.len() {
+                    return Err(format!("no quotation {}", quot));
+                }
+                let env = envs.get(&env).ok_or_else(|| format!("no environment {}", env))?;
+                Value::Clos(quot, env.clone())
+            }
+            Object::Data(ctor, fields) => {
+                let ctor = ctors.get(ctor).ok_or_else(|| format!("no constructor {}", ctor))?;
+                if fields.len() != ctor.fields.len() {
+                    return Err(format!("{} has {} fields", ctor.name, ctor.fields.len()));
+                }
+                Value::Data(Rc::new(Data { ctor: ctor.clone(), fields: values(fields, &objects)? }))
+            }
+            Object::Tuple(items) => {
+                Value::Group(Rc::new(Group { shape: Shape::Tuple, items: values(items, &objects)? }))
+            }
+            Object::Vector(items) => {
+                Value::Group(Rc::new(Group { shape: Shape::Vector, items: values(items, &objects)? }))
+            }
+            Object::Map(items) => Value::Map(map_of(values(items, &objects)?)?),
+            Object::Cursor(at, over) => {
+                let over = value(over, &objects)?;
+                match &over {
+                    Value::Map(_) => {}
+                    Value::Group(group) if group.shape == Shape::Vector => {}
+                    _ => return Err("a cursor goes through a vector or a map".to_string()),
+                }
+                Value::Cursor(Rc::new(Cursor { over, at }))
+            }
+        };
+        objects.push(made);
+    }
+    for def in image.envs {
+        *envs[&def.id].vars.borrow_mut() = values(def.vars, &objects)?;
+    }
+    Ok((objects, made))
+}
+
+/// What is to be done next in writing down a value.
+enum Task {
+    /// write down this value, and leave what stands for it
+    Value(Value),
+    /// make an object of as many items as it says, which are the last ones
+    /// left, and leave what stands for it; the address is that of the value
+    Build(Built, usize, usize),
+    /// write down this environment, if that has not been done
+    Env(Rc<Env>),
+    /// its variables are the last items left, as many as it says
+    EnvDone(u64, u64, usize),
+}
+
+/// The kind of object that is under way.
+enum Built {
+    Clos(usize, u64),
+    Data(usize),
+    Tuple,
+    Vector,
+    Map,
+    Cursor(usize),
+}
+
+/// The initialised values of a program, while they are written down.
+///
+/// A value is written down after everything in it (and so without
+/// recursion: a value can be as deep as the program made it), and the
+/// environment of a closure, with the one it is linked to before its own
+/// variables, before the closure.  A value that is equal to one written
+/// down already is that object: values cannot be changed, so nothing can
+/// tell two that are equal apart.  (Environments can be changed, and are
+/// what they are: one that is reached twice is written down once.)
+struct Shot {
+    /// the number of the constructor at an address
+    ctors: HashMap<usize, usize>,
+    objects: Vec<Rc<Object>>,
+    /// the number of each object
+    numbers: HashMap<Rc<Object>, usize>,
+    /// the number of the object that the value at an address became
+    met: HashMap<usize, usize>,
+    envs: BTreeMap<u64, EnvDef>,
+    begun: HashSet<u64>,
+}
+
+impl Shot {
+    fn new(ctors: &[Rc<CtorDef>]) -> Shot {
+        Shot {
+            ctors: ctors.iter().enumerate().map(|(i, ctor)| (Rc::as_ptr(ctor) as usize, i)).collect(),
+            objects: Vec::new(),
+            numbers: HashMap::new(),
+            met: HashMap::new(),
+            envs: BTreeMap::new(),
+            begun: HashSet::new(),
+        }
+    }
+
+    /// The number of the object, which is a new one unless there is one
+    /// like it.
+    fn object(&mut self, object: Object) -> usize {
+        if let Some(number) = self.numbers.get(&object) {
+            return *number;
+        }
+        let (object, number) = (Rc::new(object), self.objects.len());
+        self.objects.push(object.clone());
+        self.numbers.insert(object, number);
+        number
+    }
+
+    /// Writes down `main` and all that it can reach.  Returns the image
+    /// and the number of the object that `main` is.
+    fn take(mut self, main: Value) -> Result<(Image, usize), String> {
+        let mut work = vec![Task::Value(main)];
+        let mut left: Vec<Ref> = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                Task::Value(value) => self.value(value, &mut work, &mut left)?,
+                Task::Build(built, count, address) => {
+                    let mut items = left.split_off(left.len() - count);
+                    let object = match built {
+                        Built::Clos(quot, env) => Object::Clos(quot, env),
+                        Built::Data(ctor) => Object::Data(ctor, items),
+                        Built::Tuple => Object::Tuple(items),
+                        Built::Vector => Object::Vector(items),
+                        Built::Map => Object::Map(items),
+                        Built::Cursor(at) => Object::Cursor(at, items.pop().unwrap_or(Ref::None)),
+                    };
+                    let number = self.object(object);
+                    if address != 0 {
+                        self.met.insert(address, number);
+                    }
+                    left.push(Ref::Obj(number));
+                }
+                Task::Env(env) => {
+                    if !self.begun.insert(env.id) {
+                        continue;
+                    }
+                    let vars = env.vars.borrow();
+                    let parent = env.parent.as_ref().ok_or("an environment has no access link")?;
+                    work.push(Task::EnvDone(env.id, parent.id, vars.len()));
+                    work.extend(vars.iter().rev().cloned().map(Task::Value));
+                    if parent.id != 0 {
+                        work.push(Task::Env(parent.clone()));
+                    }
+                }
+                Task::EnvDone(id, parent, count) => {
+                    let vars = left.split_off(left.len() - count);
+                    self.envs.insert(id, EnvDef { id, parent, vars });
+                }
+            }
+        }
+        let main = match left.pop() {
+            Some(Ref::Obj(number)) => number,
+            _ => return Err("main is not a function".to_string()),
+        };
+        let Shot { objects, numbers, envs, .. } = self;
+        // (each object is in the list and in the table: the table goes first)
+        drop(numbers);
+        let objects = objects
+            .into_iter()
+            .map(|object| Rc::try_unwrap(object).unwrap_or_else(|shared| (*shared).clone()))
+            .collect();
+        Ok((Image { envs: envs.into_values().collect(), objects }, main))
+    }
+
+    fn value(&mut self, value: Value, work: &mut Vec<Task>, left: &mut Vec<Ref>) -> Result<(), String> {
+        // a value met before is the object it became
+        let address = match &value {
+            Value::Data(data) => Rc::as_ptr(data) as usize,
+            Value::Group(group) => Rc::as_ptr(group) as usize,
+            Value::Map(Some(node)) => Rc::as_ptr(node) as usize,
+            Value::Cursor(cursor) => Rc::as_ptr(cursor) as usize,
+            _ => 0,
+        };
+        if let Some(number) = self.met.get(&address) {
+            left.push(Ref::Obj(*number));
+            return Ok(());
+        }
+        match &value {
+            Value::None => left.push(Ref::None),
+            Value::Int(n) => left.push(Ref::Num(*n)),
+            Value::Str(text) => left.push(Ref::Str(text.to_string())),
+            Value::Quot(_) => return Err("a quotation that is not a closure".to_string()),
+            Value::Clos(quot, env) => {
+                if let Some(number) = self.numbers.get(&Object::Clos(*quot, env.id)) {
+                    left.push(Ref::Obj(*number));
+                    return Ok(());
+                }
+                work.push(Task::Build(Built::Clos(*quot, env.id), 0, 0));
+                if env.id != 0 {
+                    work.push(Task::Env(env.clone()));
+                }
+            }
+            Value::Data(data) => {
+                let ctor = self.ctors.get(&(Rc::as_ptr(&data.ctor) as usize)).copied();
+                let ctor = ctor.ok_or("a value of no constructor")?;
+                work.push(Task::Build(Built::Data(ctor), data.fields.len(), address));
+                work.extend(data.fields.iter().rev().cloned().map(Task::Value));
+            }
+            Value::Group(group) => {
+                let built = if group.shape == Shape::Tuple { Built::Tuple } else { Built::Vector };
+                work.push(Task::Build(built, group.items.len(), address));
+                work.extend(group.items.iter().rev().cloned().map(Task::Value));
+            }
+            Value::Map(tree) => {
+                let items = pairs(tree);
+                work.push(Task::Build(Built::Map, items.len(), address));
+                work.extend(items.into_iter().rev().cloned().map(Task::Value));
+            }
+            Value::Cursor(cursor) => {
+                work.push(Task::Build(Built::Cursor(cursor.at), 1, address));
+                work.push(Task::Value(cursor.over.clone()));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn jump(ip: usize, offset: i64) -> Result<usize, String> {
@@ -1382,6 +1768,7 @@ fn parse_arg(arg: &str) -> Result<Arg, String> {
             Arg::Const(Lit::Str(String::from_utf8(bytes).map_err(|_| "string is not UTF-8")?))
         }
         b'r' => Arg::Reg(number(rest)?),
+        b'@' => Arg::Image(number(rest)?),
         b'[' => {
             let (links, index) =
                 rest.split_once(']').ok_or_else(|| format!("invalid argument: {}", arg))?;
@@ -1428,6 +1815,62 @@ pub fn load(text: &str) -> Result<(Vec<Quotation>, usize), LoadError> {
     Ok((program.quots, program.entry))
 }
 
+/// What a line of the initialised values says an object or a variable
+/// holds.
+fn parse_ref(item: &str) -> Result<Ref, String> {
+    let rest = item.get(1..).ok_or("empty item")?;
+    Ok(match item.as_bytes()[0] {
+        b'-' if rest.is_empty() => Ref::None,
+        b'#' => Ref::Num(number(rest)?),
+        b'"' => {
+            let bytes = base64::decode(rest)?;
+            Ref::Str(String::from_utf8(bytes).map_err(|_| "string is not UTF-8")?)
+        }
+        b'@' => Ref::Obj(number(rest)?),
+        _ => return Err(format!("invalid item: {}", item)),
+    })
+}
+
+/// A line that is an environment: `e number link variable...`.
+fn parse_env(line: &str) -> Result<EnvDef, String> {
+    let mut parts = line.split(' ').skip(1);
+    let mut next = || parts.next().ok_or_else(|| format!("invalid environment: {}", line));
+    let (id, parent) = (number(next()?)?, number(next()?)?);
+    let vars: Result<Vec<Ref>, String> = parts.map(parse_ref).collect();
+    Ok(EnvDef { id, parent, vars: vars? })
+}
+
+/// A line that is an object: `o kind ...`.
+fn parse_object(line: &str) -> Result<Object, String> {
+    let mut parts = line.split(' ').skip(1);
+    let kind = parts.next().unwrap_or("");
+    let mut next = || parts.next().ok_or_else(|| format!("invalid object: {}", line));
+    Ok(match kind {
+        "c" => {
+            let object = Object::Clos(number(next()?)?, number(next()?)?);
+            if parts.next().is_some() {
+                return Err(format!("invalid object: {}", line));
+            }
+            object
+        }
+        "p" => {
+            let object = Object::Cursor(number(next()?)?, parse_ref(next()?)?);
+            if parts.next().is_some() {
+                return Err(format!("invalid object: {}", line));
+            }
+            object
+        }
+        "d" => {
+            let ctor = number(next()?)?;
+            Object::Data(ctor, parts.map(parse_ref).collect::<Result<_, _>>()?)
+        }
+        "t" => Object::Tuple(parts.map(parse_ref).collect::<Result<_, _>>()?),
+        "v" => Object::Vector(parts.map(parse_ref).collect::<Result<_, _>>()?),
+        "m" => Object::Map(parts.map(parse_ref).collect::<Result<_, _>>()?),
+        _ => return Err(format!("invalid object: {}", line)),
+    })
+}
+
 /// Reads a serialized program.
 pub fn load_program(text: &str) -> Result<Program, LoadError> {
     let mut lines = text.lines();
@@ -1436,6 +1879,7 @@ pub fn load_program(text: &str) -> Result<Program, LoadError> {
     let entry: usize = number(first.trim()).map_err(|m| invalid(1, m))?;
     let mut quots: Vec<Quotation> = Vec::new();
     let mut ctors: Vec<CtorDef> = Vec::new();
+    let mut image = Image::default();
     for (i, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -1443,6 +1887,10 @@ pub fn load_program(text: &str) -> Result<Program, LoadError> {
         }
         if line.starts_with("d ") {
             ctors.push(parse_ctor(line).map_err(|m| invalid(i + 2, m))?);
+        } else if line.starts_with("e ") {
+            image.envs.push(parse_env(line).map_err(|m| invalid(i + 2, m))?);
+        } else if line.starts_with("o ") {
+            image.objects.push(parse_object(line).map_err(|m| invalid(i + 2, m))?);
         } else if line.starts_with('q') {
             let sizes: Result<Vec<usize>, String> = line.split(' ').skip(1).map(number).collect();
             match sizes.map_err(|m| invalid(i + 2, m))?[..] {
@@ -1466,7 +1914,7 @@ pub fn load_program(text: &str) -> Result<Program, LoadError> {
     if entry >= quots.len() {
         return Err(LoadError::Invalid(format!("no quotation {} to start in", entry)));
     }
-    Ok(Program { quots, entry, ctors })
+    Ok(Program { quots, entry, ctors, image })
 }
 
 #[cfg(test)]

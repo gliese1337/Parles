@@ -4,9 +4,13 @@ messages.  This is the generator that found the mistakes the others missed.
 
     python3 gen_mutate.py COUNT SEED [GROUP... | --seeds FILE] > programs.txt
 
-GROUP names one of the sets of seed programs below (default: all of them but `structure`); --seeds
-FILE takes the seed programs from FILE, one per line.  The seeds of `structure` are programs, with
-a `main`, and so are what is made of them; all the others are fragments, for `parlesc --fragment`.  When working on a part of the checker, write a dozen
+GROUP names one of the sets of seed programs below (default: all of them but `structure` and
+`init`); --seeds FILE takes the seed programs from FILE, one per line.  The seeds of `structure`
+and of `init` are programs, with a `main`, and so are what is made of them; all the others are
+fragments, for `parlesc --fragment`.  The compiler runs the statements of a program that are
+outside all brackets, and a mutation can make one that never ends: give the compiler a time
+limit, as `rundiff.py`, `selfdiff.py` and `run_programs.py` do.  When working on a part of the
+checker, write a dozen
 programs about it, with the variations that matter, and mutate those.  One program per line;
 pipe through `sort -u` to drop repeats."""
 import random, re, sys
@@ -411,10 +415,78 @@ print a print b \a \b "top" "second"
 \f [1] ; \g [2] ; \x f | + g ; { } ; \h [x] ; \y h ; \main [argv argc -> y]
 \f [1] ; drop f ; \g [f] ; ; \x g ; \main [argv argc -> call kept.at 0 ; x] ; \kept #[[x]]
 ''',
+    # programs whose statements outside all brackets do some work, which the compiler runs:
+    # values of every kind made there and used by main, and everything that can stop it
+    'init': r'''
+\sq [n -> * n n] ; \table #[sq 1 sq 2 sq 3] ; \main [argv argc -> table.at 2]
+#type (list 'a) {nil | cons 'a (list 'a)} ; \upto [n -> if < n 1 [nil] [cons n upto - n 1]] ; \xs upto 5 ; \sum [acc -> #match {nil [acc] | cons [h t -> sum + acc h t]}] ; \main [argv argc -> sum 0 xs]
+\adder [n -> [+ n]] ; \add5 adder 5 ; \add7 adder 7 ; \main [argv argc -> + call add5 1 call add7 1]
+\m #{"a" 1 "b" 2} ; \m2 m.put "c" 3 ; \main [argv argc -> + m2.get "c" m.size]
+\fill [n m -> if < n 1 [m] [fill - n 1 m.put n * n n]] ; \squares fill 20 #{} ; \main [argv argc -> squares.get argc]
+\c iter #[10 20 30] ; \rest \v \k next c ; \main [argv argc -> \r2 \v2 \k2 next rest ; + v v2]
+\c iter #{"x" 1 "y" 2} ; \rest \v \k next c ; \main [argv argc -> if done rest [0] [+ v length k]]
+\s "%05d|%-4s|%x" 42 "ab" 255 ; \main [argv argc -> print s ; length s]
+\t #(1 "two" #[3 4]) ; \main [argv argc -> + t.#0 t.#2.at 1]
+#type point {x : num y : num} ; \p point 3 4 ; \q #struct point {y : 1 x : 2} ; \px p.x ; \main [argv argc -> + px q.y]
+#type even : (A num -> A bool) ; \odd [n -> if = n 0 [#f] [even - n 1]] ; \limit 10 ; \even [n -> if = n 0 [#t] [odd - n 1]] ; \ok even limit ; \main [argv argc -> if ok [0] [1]]
+\v #[1 2 3] ; \a #(v v) ; \b #(a a v) ; \main [argv argc -> if = a.#0 b.#2 [size v] [0]]
+\h [x -> x] ; \fs #[[h] [h]] ; \same = fs.at 0 fs.at 1 ; \main [argv argc -> if same [1] [2]]
+\f [+ 1] ; \g [+ 2] ; \m #{[f] 1 [g] 2} ; \main [argv argc -> m.get [g]]
+\x / 1 0 ; \main [argv argc -> x]
+\v #[1 2] ; \x v.at 5 ; \main [argv argc -> x]
+\m #{1 2} ; \x m.get 3 ; \main [argv argc -> x]
+\m #{"k" 2} ; \x m.get "it's" ; \main [argv argc -> x]
+\x "abc".char-at 9 ; \main [argv argc -> x]
+\x length "abc".slice 2 1 ; \main [argv argc -> x]
+\c iter #[1] ; \r \v \k next c ; \r2 \v2 \k2 next r ; \main [argv argc -> v2]
+\big 9223372036854775807 ; \x * big 2 ; \main [argv argc -> x]
+\big 9223372036854775807 ; \x - (- 0 big) 2 ; \main [argv argc -> x]
+\big 9223372036854775807 ; \x + big 1 ; \y * big -1 ; \main [argv argc -> x]
+\big 9223372036854775807 ; \low - (- 0 big) 1 ; \x / low -1 ; \main [argv argc -> x]
+\big 9223372036854775807 ; \low - (- 0 big) 1 ; \x * -1 * 1 low ; \main [argv argc -> x]
+\big 9223372036854775807 ; \a * 3037000499 3037000499 ; \b * -3037000500 3037000500 ; \c * 4294967296 -2147483648 ; \main [argv argc -> % + a + b c 100]
+\x "%c" 55296 ; \main [argv argc -> length x]
+\x "%c%c" 955 65 ; \main [argv argc -> print x ; length x]
+\noisy [print "x" ; 1] ; \x noisy ; \main [argv argc -> x]
+\src read ; \main [argv argc -> length src]
+\x if > 1 2 [1] [fail "no %d" 3] ; \main [argv argc -> x]
+\count [n -> if < n 1 [0] [+ 1 count - n 1]] ; \x count 500 ; \main [argv argc -> x]
+\loop [n acc -> if < n 1 [acc] [loop - n 1 + acc n]] ; \x loop 1000 0 ; \main [argv argc -> % x 256]
+\r \q /% -17 5 ; \d / -17 5 ; \e % 17 -5 ; \main [argv argc -> print "%d %d %d %d" q r d e ; 0]
+\b and #t not #f ; \c or #f < 1 2 ; \main [argv argc -> if and b c [0] [1]]
+#type shape {circle num | rect num num | empty} ; \area [#match {circle [r -> * 3 * r r] | rect [*] | empty [0]}] ; \shapes #[circle 2 rect 3 4 empty] ; \total + area shapes.at 0 + area shapes.at 1 area shapes.at 2 ; \main [argv argc -> + total area shapes.at 1]
+#type k {ka | kb num} ; \m #{ka 1 (kb 2) 3 (kb 1) 5} ; \sum [c acc -> if done c [acc] [next c | {key v rest -> sum rest + acc v}]] ; \t sum iter m 0 ; \main [argv argc -> + t m.get kb 1]
+\mk [a -> [b -> [c -> + a + b c]]] ; \f call mk 1 2 ; \main [argv argc -> call f 3]
+\mk [n -> [+ n]] ; \fs #[mk 1 mk 2 mk 3] ; \main [argv argc -> call fs.at 1 10]
+\tmp #[1 2 3] ; \n size tmp ; \main [argv argc -> n]
+\helper [* 2] ; \x helper 21 ; \main [argv argc -> x]
+\x 1 ; \y + x 1
+\s "λx\ty" ; \main [argv argc -> print s ; length s]
+\c iter #{1 "a" 2 "b" 3 "c"} ; \r \v \k next c ; \main [argv argc -> \r2 \v2 \k2 next r ; + k2 length v2]
+\a #[#(1 "x") #(2 "y")] ; \b #[#(1 "x") #(2 "y")] ; \main [argv argc -> if = a b [0] [1]]
+\s "%+d|% d|%#o|%#X|%.3d|%5.1s|%-6d|%06d|%#x|%.0d|%3c|%o" 5 6 8 255 7 "abc" 42 -42 0 0 65 -1 ; \main [argv argc -> print s ; 0]
+#type t {a | b num | c} ; \f [#match {b [n -> n] | #else [v -> 0]}] ; \x + f b 4 f c ; \main [argv argc -> x]
+\area [r -> * r r] ; \area [w : str -> length w] ; \x + area 3 area "ab" ; \main [argv argc -> x]
+\keys [c -> if done c [#[]] [next c | {k v rest -> keys rest}]] ; \m #{#[1 2] "a" #[3] "b"} ; \n size keys iter m ; \main [argv argc -> + n length m.get #[3]]
+\twice [f : (A -> A) -> f f] ; \x twice [+ 1] 0 ; \inc [+ x] ; \main [argv argc -> inc argc]
+\cs #[iter #[1 2] iter #[1 2]] ; \same = cs.at 0 cs.at 1 ; \m #{(iter #[5]) 1} ; \main [argv argc -> if same [m.get iter #[5]] [0]]
+#type (opt 'a) {none | some 'a} ; \find [k m -> if m.has k [some m.get k] [none]] ; \m #{1 "one"} ; \a find 1 m ; \b find 2 m ; \main [argv argc -> #match {none [0] | some [s -> length s]} a]
+\outer [n -> \inner [m -> + n m] ; [inner 1]] ; \f outer 10 ; \g outer 20 ; \main [argv argc -> + call f call g]
+\x {\i 4 ; * i 10} ; \y (+ x 2) ; drop y ; \main [argv argc -> + x y]
+\main [argv argc -> if > argc 9 [0] [main argv + argc 1]]
+\k 3 ; \main [argv argc -> k] ; \main [x -> x]
+\y 5 | \z ; \x length "s" ; \main [argv argc -> + x z]
+\a #[#(1 "x") #(2 "y")] ; \b #[#(1 "x") #(2 "y")] ; \same = a b ; \m #{a 1 #[#(3 "z")] 2} ; \hit m.get b ; \main [argv argc -> if same [hit] [9]]
+#type k {ka | kb num (vec num)} ; \m (put #{ka 1} (kb 2 #[1 2]) 5) ; \x m.get kb 2 #[1 2] ; \h m.has kb 2 #[2 1] ; \main [argv argc -> if h [0] [+ x m.get ka]]
+\m1 #{1 #[1] 2 #[2]} ; \m2 put (put #{} 2 #[2]) 1 #[1] ; \e = m1 m2 ; \mm #{m1 "a"} ; \s mm.get m2 ; \main [argv argc -> if e [length s] [7]]
+\v #[1 2 3] ; \c iter v ; \r \x \k next c ; \r2 \x2 \k2 next iter #[1 2 3] ; \same = r r2 ; \mc #{r "one"} ; \s mc.get r2 ; \main [argv argc -> if same [length s] [9]]
+#type (list 'a) {nil | cons 'a (list 'a)} ; \rep [n acc -> if < n 1 [acc] [rep - n 1 cons 0 acc]] ; \a rep 30 nil ; \b rep 30 nil ; \e = a b ; \d = a cons 0 b ; \main [argv argc -> if and e not d [0] [1]]
+\t #(1 #[2 3] #{4 "five"}) ; \u #(1 #[2 3] #{4 "five"}) ; \e = t u ; \ne = t #(1 #[2 3] #{4 "six"}) ; \main [argv argc -> if e [if ne [2] [0]] [1]]
+''',
 }
 
 # the groups whose seeds are programs and not fragments
-PROGRAMS = ('structure',)
+PROGRAMS = ('structure', 'init')
 
 def main(argv):
     if len(argv) < 2: sys.exit(__doc__)

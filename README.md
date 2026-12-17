@@ -174,14 +174,25 @@ When the statements have all run, the program's `main` is called, if it has one.
         print "%d arguments, the first is %s" argc argv.at 0;
         0]
 
-Its type is `(U num (vec str) -> U num)`, or one that this is an instance of. As in C, the first of the arguments is the name the program was run by, and the number that `main` leaves is the exit status of the program. A word called `main` that cannot be called like that, because it takes something else or does not leave exactly one number, is a word like any other, and is not called; neither is a `main` that is a value and not a word, or one defined inside a bracket. A program without a `main` runs its statements and ends with status 0. Where several words are called `main`, the one that can be called like that is the program's `main`, wherever the others are defined: a later one hides an earlier one that takes the same, of two that could both be called the more specific is, and if neither is the more specific the program is rejected. A value called `main` hides the words before it. (The compiler in `selfhost/` looks at the last `main` only.)
+Its type is `(U num (vec str) -> U num)`, or one that this is an instance of. As in C, the first of the arguments is the name the program was run by, and the number that `main` leaves is the exit status of the program. A word called `main` that cannot be called like that, because it takes something else or does not leave exactly one number, is a word like any other, and is not called; neither is a `main` that is a value and not a word, or one defined inside a bracket. A program without a `main` does nothing when it is run, and ends with status 0: its statements were run when it was compiled (see below). Where several words are called `main`, the one that can be called like that is the program's `main`, wherever the others are defined: a later one hides an earlier one that takes the same, of two that could both be called the more specific is, and if neither is the more specific the program is rejected. A value called `main` hides the words before it. (The compiler in `selfhost/` looks at the last `main` only.)
 
-The statements outside the brackets are the program's _initialisation_, and nothing is printed or read during it: `print` and `read` are for `main` and for what `main` calls. A word that prints can be defined there, and passed around and stored; it is calling it there that stops the program, when it runs (`VM: print during initialisation: only main, and what it calls, can print`). `fail` is not printing, and can stop a program anywhere.
+The statements outside the brackets are the program's _initialisation_, and it is the compiler that runs them. What it writes is not their code but what they made: the values of the names that they bind, and the words that `main` can still call. A compiled program starts at `main`.
+
+So nothing is printed or read there: `print` and `read` are for `main` and for what `main` calls, when the program is run. A word that prints can be defined there, and passed around and stored; it is calling it there that is an error, and such a program is not compiled (`Initialisation error: only main, and what it calls, can print`).
 
     \greeting "%s, %s!" "hello" "world";    _makes a string: fine_
     \greet [print greeting];                _defines a word: fine_
-    greet;                                  _stopped when it runs_
+    greet;                                  _error: it prints_
     \main [argv argc -> greet; 0]
+
+Whatever else would stop a program stops the compiler there with the same words: a division by zero, a position that a vector does not have (`Initialisation error: at: no item 3 in a vector of 3 items`), a `fail` (`Initialisation failed:` and its message). The statements are run, not looked through, so what is found is what happens: a `print` in the branch of an `if` that is not taken is no error, and one in the branch that is taken is.
+
+    \noisy [print "working"; 1];
+    \pick [n -> if > n 0 [noisy] [0]];
+    \a pick 0;                              _fine: nothing is printed_
+    \b pick 1;                              _error_
+
+Three things follow. What is worked out there is worked out once, when the program is compiled, however often it is run: a table that takes a second to build costs the program nothing. Statements that never end are a program that is never compiled, since the compiler runs them for as long as they take. And the compiled program holds the values as they were when the last statement had run, and of those only what `main` can still get at: the code of the statements is not in it, nor is a table that was only looked things up in on the way.
 
 Declaring the type of a word
 -----
@@ -198,17 +209,17 @@ Like the declaration of a type (see "Declared Types"), it is a statement of its 
 
 A name is declared once, and the word is defined exactly once outside the brackets. A definition of the same name inside a bracket is another word, which hides the declared one there, as an argument or a value of that name does.
 
-Being in scope is not the same as having run. A declared word can be referred to anywhere, but like every variable it has no value until its definition has been reached, and calling it before then stops the program (`VM: a word was called before its definition was reached`):
+Being in scope is not the same as having run. A declared word can be referred to anywhere, but like every variable it has no value until its definition has been reached, and calling it before then is an error, which the compiler finds when it runs the statements (`Initialisation error: a word was called before its definition was reached`):
 
     #type step : (A num -> A num);
     \walk [n -> if > n 20 [n] [walk step n]];
-    \limit walk 0;      _stopped when it runs: step is two statements further on_
+    \limit walk 0;      _error: step is two statements further on_
     \step [+ 7];
 
 Fragments
 -----
 
-Code that is not a program, and may leave what it works out on the stack, is a _fragment_: what is inside a bracket is one, and so is most of what is shown in this document, where `fact 10` stands for itself and not for a statement of a program. A fragment can be compiled and run by itself (`parlesc --fragment`, `parlesvm --fragment`: see "Running"): nothing in it is held to the rules above, it may print and read where it likes, no `main` is called, and the stack it leaves is shown when it ends, the top first.
+Code that is not a program, and may leave what it works out on the stack, is a _fragment_: what is inside a bracket is one, and so is most of what is shown in this document, where `fact 10` stands for itself and not for a statement of a program. A fragment can be compiled and run by itself (`parlesc --fragment`, `parlesvm --fragment`: see "Running"): nothing in it is held to the rules above, the compiler runs none of it, it may print and read where it likes, no `main` is called, and the stack it leaves is shown when it ends, the top first.
 
 Type Variables and Signatures
 =====
@@ -661,7 +672,7 @@ There are two implementations. The one in `rust/` is the one being developed; se
     target/release/parlesc tests/programs/args.par > args.code
     target/release/parlesvm args.code - alpha beta; echo $?
 
-The message of `fail` goes to standard error, and the exit status is then 1; so does the machine's own message when it has to stop a program (`VM: division by zero`).
+The message of `fail` goes to standard error, and the exit status is then 1; so does the machine's own message when it has to stop a program (`VM: division by zero`). What stops a program in its statements outside all brackets stops `parlesc`, which runs them, in the same way (`Initialisation error: division by zero`, `Initialisation failed:` and the message of a `fail`), and nothing is compiled.
 
 A fragment (see "Fragments" above) is compiled and run by giving both `--fragment` as the first argument. The machine then prints the stack that is left, the top first, as `Final Stack: [...]`:
 

@@ -19,7 +19,7 @@
 //! --fragment`): it has no arguments, and the stack it leaves is printed
 //! after it, top first.
 
-use parles::vm::{format_stack, load_program, run_main, run_with, LoadError, Stop};
+use parles::vm::{format_stack, load_program, run_main_once, run_with, LoadError, Stop};
 use std::io::{BufWriter, Read, Write};
 use std::process::exit;
 
@@ -59,7 +59,9 @@ fn main() {
             exit(1);
         }
     };
-    let program = match load_program(&text) {
+    let loaded = load_program(&text);
+    drop(text);
+    let program = match loaded {
         Ok(loaded) => loaded,
         Err(LoadError::NoProgram) => {
             println!("VM: No Program");
@@ -78,7 +80,7 @@ fn main() {
             Err(stop) => Err(Some(stop)),
         }
     } else {
-        run_main(&program, &args, &mut input, &mut out).map_err(Some)
+        run_main_once(program, &args, &mut input, &mut out).map_err(Some)
     };
     if out.flush().is_err() {
         exit(1);
