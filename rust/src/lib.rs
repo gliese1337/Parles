@@ -32,6 +32,7 @@ pub mod codegen;
 pub mod compiler;
 pub mod data;
 pub mod format;
+pub mod modules;
 pub mod parser;
 pub mod program;
 pub mod simplify;
@@ -72,4 +73,4 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-pub use compiler::{compile, compile_fragment, serialize, Compiled};
+pub use compiler::{compile, compile_file, compile_fragment, serialize, Compiled};

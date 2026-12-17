@@ -187,6 +187,9 @@ pub enum Op {
     Jtag,
     /// What is left of the input, as a string.
     Read,
+    /// What is in the file named by the string in the first argument, as a
+    /// string.
+    File,
     /// The number of characters in the string in the first argument.
     Len,
     /// The code point of the character of the string in the first argument
@@ -238,7 +241,7 @@ pub enum Op {
     Exit,
 }
 
-const OPS: [(Op, &str); 43] = [
+const OPS: [(Op, &str); 44] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -264,6 +267,7 @@ const OPS: [(Op, &str); 43] = [
     (Op::Fld, "fld"),
     (Op::Jtag, "jtag"),
     (Op::Read, "read"),
+    (Op::File, "file"),
     (Op::Len, "len"),
     (Op::Char, "char"),
     (Op::Fail, "fail"),

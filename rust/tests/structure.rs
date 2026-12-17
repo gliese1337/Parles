@@ -66,18 +66,19 @@ fn cases() -> Vec<(&'static str, Want)> {
         // nor is a value called, though it holds such a function
         (r"\main 5", Run("", 0)),
         (r#"\id [x -> x]; \main id [argv argc -> print "a value"; 0]"#, Run("", 0)),
-        // several words called main: one that takes the same hides the
-        // one before it,
-        (r#"\main [argv argc -> print "first"; 0]; \main [argv argc -> print "second"; 1]"#, Run("second\n", 1)),
-        // one that takes something else does not, wherever it is,
+        // several words called main: one that cannot be called with the
+        // arguments is a word like any other, wherever it is,
         (r#"\main [argv argc -> print "first"; 0]; \main [x -> x]"#, Run("first\n", 0)),
         (r#"\main [x -> x]; \k 1; \main [argv argc -> print "second"; 0]"#, Run("second\n", 0)),
         (r#"\main [argv argc -> print "first"; 0]; \main [x -> x]; \main ["s"]"#, Run("first\n", 0)),
-        // of two that can be called the more specific is,
-        (r"\main [argv argc -> 1]; \main [argv : (vec str) argc : num -> 2]", Run("", 2)),
-        (r"\main [argv : (vec str) argc : num -> 2]; \main [argv argc -> 1]", Run("", 2)),
-        // and if neither is, there is no telling
-        (r"\main [argv : (vec str) argc -> 1]; \main [argv argc : num -> 2]", Reject("Cannot tell which main is the program's: more than one can be called with the number of arguments and the arguments")),
+        // but a program has one main: two that can be called are one too
+        // many, whether or not one takes the same as the other or is the
+        // more specific
+        (r#"\main [argv argc -> print "first"; 0]; \main [argv argc -> print "second"; 1]"#, Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
+        (r"\main [argv argc -> 1]; \main [argv : (vec str) argc : num -> 2]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
+        (r"\main [argv : (vec str) argc : num -> 2]; \main [argv argc -> 1]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
+        (r"\main [argv : (vec str) argc -> 1]; \main [argv argc : num -> 2]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
+        (r"\main [argv argc -> 1]; \main [argv argc -> 2]; \main [argv argc -> 3]", Reject("A program has one main: 3 words called main can be called with the number of arguments and the arguments")),
         // a value hides the words, as it does everywhere
         (r#"\main [argv argc -> print "word"; 0]; \main 5"#, Run("", 0)),
         // the other words called main are there to be called

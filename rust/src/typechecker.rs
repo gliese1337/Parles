@@ -40,7 +40,8 @@ use crate::format::{self, ArgType};
 use crate::types::{FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet};
 use crate::Error;
 use std::cell::{Cell, RefCell};
-use crate::alphavary::Overloads;
+use crate::alphavary::{Origins, Overloads};
+use crate::modules;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -433,8 +434,8 @@ enum Cand {
     /// a definition, a constructor, a field that one type has or a built-in
     /// word
     Bound(Rc<Binding>),
-    /// the field, of the name referred to, of this declared type
-    Field(usize),
+    /// the field of this declared type that has this name
+    Field(usize, String),
     /// `size` of a tuple, a vector or a map
     Size(Coll),
     /// `iter` of a vector or a map
@@ -473,6 +474,8 @@ struct Over {
     shaped: bool,
     /// settled, and waiting to be taken off the list
     done: bool,
+    /// for each candidate, the number of the import that brought it in
+    from: Rc<Vec<u32>>,
 }
 
 /// How the candidates of a use compare.
@@ -481,11 +484,29 @@ struct Order {
     le: Vec<Vec<bool>>,
     /// hidden[j]: a candidate before j takes just what j takes
     hidden: Vec<bool>,
+    /// for each candidate, the number of the import that brought it from
+    /// another module, or 0 (see `clash`); empty if none was
+    from: Rc<Vec<u32>>,
+}
+
+impl Order {
+    /// Do the two candidates take the same, and were they brought in by
+    /// two imports?  Then neither hides the other, and a use that would
+    /// mean one of them is an error.
+    fn clash(&self, i: usize, j: usize) -> bool {
+        match (self.from.get(i), self.from.get(j)) {
+            (Some(&a), Some(&b)) => a != 0 && b != 0 && a != b && self.le[i][j] && self.le[j][i],
+            _ => false,
+        }
+    }
 }
 
 /// What is known about which word an overloaded reference means.
 enum Verdict {
     Pick(usize),
+    /// It would be the first of these, but for the second, which another
+    /// import brought in and which takes the same.
+    Clash(usize, usize),
     /// with the candidates that could still fit
     Wait(Vec<usize>),
     NoFit,
@@ -628,6 +649,10 @@ pub struct Checker {
     pending: Vec<Pending>,
     /// the candidates of each overloaded reference, by the name it was given
     overloads: HashMap<String, Vec<String>>,
+    /// for the candidates of those that imports brought in, the numbers of
+    /// the imports; and the imports as they were written
+    origins: Origins,
+    imports: Vec<String>,
     /// the overloaded references that have each word as a candidate
     over_by_cand: HashMap<String, Vec<String>>,
     /// the word that each overloaded reference turned out to mean
@@ -785,6 +810,8 @@ impl Checker {
             declared: Declared::default(),
             pending: Vec::new(),
             overloads: HashMap::new(),
+            origins: HashMap::new(),
+            imports: Vec::new(),
             over_by_cand: HashMap::new(),
             resolved: HashMap::new(),
             unknown: HashSet::new(),
@@ -2194,7 +2221,7 @@ impl Checker {
         } else {
             match self.declared.numbers.get(name) {
                 Some(&number) => self.declared.types[number].params.len(),
-                None => return Err(format!("Unknown type: {}", name)),
+                None => return Err(format!("Unknown type: {}", modules::written(name))),
             }
         };
         if args != params {
@@ -2741,7 +2768,7 @@ impl Checker {
                                  the same type; use #match)",
                                 w.val, ctor, self.declared.types[*ty].name
                             ),
-                            None => format!("Unbound word: {}", w.val),
+                            None => format!("Unbound word: {}", modules::written(&w.val)),
                         })
                     }
                 };
@@ -2835,11 +2862,10 @@ impl Checker {
     /// the program has no `main`: a word called `main` that cannot be
     /// called like that is a word like any other, and nothing is changed.
     ///
-    /// Where several words are called `main` (see "Overloaded words"), the
-    /// call chooses among them as any call of an overloaded
-    /// word on a known stack does: the one that fits it, the most specific
-    /// if several do; a later one hides an earlier one that takes the same.
-    /// Only if two fit and neither is the more specific is it an error.
+    /// A program has one `main`.  Where several words are called `main`
+    /// (see "Overloaded words"), each is tried: if more than one of them
+    /// can be called like that it is an error, whether or not one takes
+    /// what another takes or is the more specific.
     fn find_main(&mut self, names: &str) -> Check<()> {
         let ground = match self.ground.clone() {
             Some(ground) => ground,
@@ -2850,24 +2876,25 @@ impl Checker {
         let name = if names.len() == 1 {
             names[0].to_string()
         } else {
-            let mut cands = Vec::new();
+            // a program has one `main`: of the words called so, at most
+            // one can be called like that
+            let mut fitting: Vec<&str> = Vec::new();
             for name in names {
-                match self.lookup(name) {
-                    Some((b, _)) if b.word => cands.push((Cand::Bound(b), name.to_string())),
-                    _ => {}
+                let before = (self.trail.len(), self.lowered.len());
+                if self.main_fits(name, &ground, given.clone()) {
+                    self.undo(before);
+                    fitting.push(name);
                 }
             }
-            let ctx = StackType { row: ground.clone(), top: given.clone() };
-            let leaves = StackType { row: ground.clone(), top: vec![Type::atom("num")] };
-            let (order, _) = self.order(&cands, "main");
-            let mut met = Vec::new();
-            match self.decide(&cands, "main", &order, &ctx, Some(&leaves), true, false, true, &mut met) {
-                Verdict::Pick(k) => cands[k].1.clone(),
-                Verdict::NoFit => return Ok(()),
-                Verdict::Wait(_) | Verdict::Ambiguous(_) => {
-                    return Err("Cannot tell which main is the program's: more than one can be \
-                                called with the number of arguments and the arguments"
-                        .to_string())
+            match fitting[..] {
+                [] => return Ok(()),
+                [name] => name.to_string(),
+                _ => {
+                    return Err(format!(
+                        "A program has one main: {} words called main can be called with the \
+                         number of arguments and the arguments",
+                        fitting.len()
+                    ))
                 }
             }
         };
@@ -3086,6 +3113,8 @@ impl Checker {
     /// the use has on top of the stack, if that is known: `size` of a tuple
     /// is of a tuple of as many items as that one has.
     fn cand_effect(&mut self, cand: &Cand, field: &str, row: Option<&Name>, top: Option<&Type>) -> FuncType {
+        // (a field has its name with it)
+        let _ = field;
         let one = |c: &mut Checker, from: Type, to: Type| {
             let r = row.cloned().unwrap_or_else(|| c.fresh());
             FuncType {
@@ -3108,7 +3137,7 @@ impl Checker {
                 }
                 self.copy_func(&f, &m)
             }
-            Cand::Field(number) => {
+            Cand::Field(number, field) => {
                 let ty = &self.declared.types[*number];
                 let (name, params) = (ty.name.clone(), ty.params.clone());
                 let written = ty.fields.get(field).cloned().expect("the type has the field");
@@ -3474,7 +3503,7 @@ impl Checker {
 
     /// How the candidates compare, and whether that can change: it can if
     /// the type of one is not all its own.
-    fn order(&mut self, cands: &[(Cand, String)], field: &str) -> (Order, bool) {
+    fn order(&mut self, cands: &[(Cand, String)], field: &str, from: &Rc<Vec<u32>>) -> (Order, bool) {
         let n = cands.len();
         let mut le = vec![vec![false; n]; n];
         let mut met = Vec::new();
@@ -3488,13 +3517,16 @@ impl Checker {
                 }
             }
         }
-        // a word hides the ones before it that take the same
-        let mut hidden = vec![false; n];
+        // a word hides the ones before it that take the same, unless the
+        // two were brought in by different imports
+        let mut order = Order { le, hidden: vec![false; n], from: from.clone() };
         for j in 0..n {
-            hidden[j] = (0..j).any(|i| !hidden[i] && le[i][j] && le[j][i]);
+            order.hidden[j] = (0..j).any(|i| {
+                !order.hidden[i] && order.le[i][j] && order.le[j][i] && !order.clash(i, j)
+            });
         }
         let open = cands.iter().any(|(c, _)| matches!(c, Cand::Bound(b) if b.varies));
-        (Order { le, hidden }, open)
+        (order, open)
     }
 
     /// Which of the candidates a use that takes `ctx` and leaves `leaves`
@@ -3513,7 +3545,7 @@ impl Checker {
         default: bool,
         met: &mut Vec<Key>,
     ) -> Verdict {
-        let Order { le, hidden } = order;
+        let Order { le, hidden, .. } = order;
         let top = self.top_item(ctx);
         let mut could = Vec::new();
         let mut fits = Vec::new();
@@ -3543,22 +3575,35 @@ impl Checker {
         if !could.iter().any(|&c| fits.iter().all(|&m| c == m || le[c][m])) {
             return Verdict::Ambiguous(fits);
         }
+        // (the other that two imports brought in, if there is one)
+        let rival = |c: usize| could.iter().copied().find(|&d| d != c && order.clash(c, d));
         for &c in &fits {
-            if could.iter().all(|&d| d == c || (le[c][d] && !le[d][c])) {
-                return Verdict::Pick(c);
+            if could.iter().all(|&d| d == c || (le[c][d] && (!le[d][c] || order.clash(c, d)))) {
+                return match rival(c) {
+                    Some(d) => Verdict::Clash(c, d),
+                    None => Verdict::Pick(c),
+                };
             }
         }
         if default {
             for &c in &could {
                 if could.iter().all(|&d| d == c || le[c][d]) {
-                    return Verdict::Pick(c);
+                    return match rival(c) {
+                        Some(d) => Verdict::Clash(c, d),
+                        None => Verdict::Pick(c),
+                    };
                 }
             }
         }
         Verdict::Wait(could)
     }
 
+    /// The name as it was written of an overloaded reference, or of a
+    /// variable.
     fn source_name(name: &str) -> &str {
+        if crate::alphavary::overloaded(name) {
+            return crate::alphavary::source(name);
+        }
         name.split(':').next().unwrap_or(name)
     }
 
@@ -3570,9 +3615,10 @@ impl Checker {
         let (id, cands, closed) = (over.id, over.cands.clone(), over.closed);
         let (input, output) = (over.effect.input.clone(), over.effect.output.clone());
         let field = Checker::source_name(&over.name).to_string();
+        let from = over.from.clone();
         let order = match &over.order {
             Some(order) => order.clone(),
-            None => Rc::new(self.order(&cands, &field).0),
+            None => Rc::new(self.order(&cands, &field, &from).0),
         };
         let mut met = Vec::new();
         let verdict = self.decide(&cands, &field, &order, &input, Some(&output), closed, false, default, &mut met);
@@ -3771,6 +3817,7 @@ impl Checker {
             closed: over.closed,
             shaped: over.shaped,
             done: over.done,
+            from: over.from.clone(),
         }
     }
 
@@ -3794,6 +3841,31 @@ impl Checker {
             Checker::where_(&over),
             self.show_stack(&over.effect.input),
             self.cand_list(&over, which)
+        )
+    }
+
+    /// The message for a use that would mean the candidate `c` if another
+    /// import had not brought in `d`, which takes the same.
+    fn clash(&mut self, i: usize, c: usize, d: usize) -> String {
+        let over = self.over_at(i);
+        self.clash_of(&over, c, d)
+    }
+
+    fn clash_of(&mut self, over: &Over, c: usize, d: usize) -> String {
+        let import = |c: &Checker, k: usize| {
+            let number = over.from.get(k).copied().unwrap_or(0) as usize;
+            c.imports.get(number.wrapping_sub(1)).cloned().unwrap_or_else(|| "an import".to_string())
+        };
+        // (the one brought in first is named first)
+        let (first, second) = (import(self, d), import(self, c));
+        format!(
+            "Cannot tell which {} is meant{}: {} and {} both bring in one of type {}; \
+             import one of them with 'as'",
+            Checker::source_name(&over.name),
+            Checker::where_(over),
+            first,
+            second,
+            self.cand_list(over, &[c])
         )
     }
 
@@ -3827,6 +3899,7 @@ impl Checker {
                 };
                 match self.decide_use(i, false) {
                     Verdict::Pick(k) => self.commit(i, k)?,
+                    Verdict::Clash(c, d) => return Err(self.clash(i, c, d)),
                     Verdict::Wait(could) => {
                         self.improve(i, &could)?;
                     }
@@ -3856,10 +3929,10 @@ impl Checker {
         let mut cands: Vec<(Cand, String)> = Vec::new();
         let mut blind = Vec::new();
         for name in names {
-            if !name.contains(':') {
+            if !crate::alphavary::variable(name) {
                 // what the name means everywhere
                 if let Some(types) = self.declared.shared.get(name).cloned() {
-                    cands.extend(types.into_iter().map(|t| (Cand::Field(t), name.clone())));
+                    cands.extend(types.into_iter().map(|t| (Cand::Field(t, name.clone()), name.clone())));
                     continue;
                 }
                 if self.lookup(name).is_none() {
@@ -3894,7 +3967,8 @@ impl Checker {
             let (i, o) = (self.fresh(), self.fresh());
             return Ok(FuncType { input: bare(&i), output: bare(&o) });
         }
-        let (order, open) = self.order(&cands, &source);
+        let from = Rc::new(self.origins.get(&w.val).cloned().unwrap_or_default());
+        let (order, open) = self.order(&cands, &source, &from);
         if let Some(written) = &w.ty {
             // a type written for the use is what it is chosen by
             let declared = self.annot(Some(written), &mut HashMap::new())?;
@@ -3909,6 +3983,21 @@ impl Checker {
                     self.resolved.insert(w.val.clone(), cands[k].1.clone());
                     let top = self.top_item(&ctx);
                     Ok(self.cand_effect(&cands[k].0, &source, None, top.as_ref()))
+                }
+                Verdict::Clash(c, d) => {
+                    let over = Over {
+                        id: 0,
+                        name: w.val.clone(),
+                        within: self.defining.last().cloned(),
+                        cands: Rc::new(cands),
+                        order: None,
+                        effect: FuncType { input: ctx.clone(), output: ctx },
+                        closed: true,
+                        shaped: false,
+                        done: false,
+                        from,
+                    };
+                    Err(self.clash_of(&over, c, d))
                 }
                 Verdict::NoFit => Err(format!(
                     "No {} takes {}, as the type written for it says",
@@ -3949,6 +4038,7 @@ impl Checker {
             closed: false,
             shaped,
             done: false,
+            from,
         };
         self.pending.push(Pending {
             taken: Taken::Over,
@@ -4018,6 +4108,7 @@ impl Checker {
                             settled |= self.improve(i, &could)?;
                             i += 1;
                         }
+                        Verdict::Clash(c, d) => return Err(self.clash(i, c, d)),
                         Verdict::NoFit => return Err(self.no_fit(i)),
                         Verdict::Ambiguous(which) => return Err(self.ambiguous(i, &which)),
                     }
@@ -4109,11 +4200,15 @@ impl Checker {
                 let mut defaulted = false;
                 for i in mark..self.pending.len() {
                     if self.pending[i].over.is_some() {
-                        if let Verdict::Pick(k) = self.decide_use(i, true) {
-                            self.commit(i, k)?;
-                            self.pending.remove(i);
-                            defaulted = true;
-                            break;
+                        match self.decide_use(i, true) {
+                            Verdict::Pick(k) => {
+                                self.commit(i, k)?;
+                                self.pending.remove(i);
+                                defaulted = true;
+                                break;
+                            }
+                            Verdict::Clash(c, d) => return Err(self.clash(i, c, d)),
+                            _ => {}
                         }
                     }
                 }
@@ -4201,7 +4296,9 @@ impl Checker {
         for name in node.arms.iter().filter_map(|arm| arm.ctor.as_ref()) {
             let of = match self.declared.ctors.get(name) {
                 Some((of, _)) => *of,
-                None => return Err(format!("#match: {} is not a constructor", name)),
+                None => {
+                    return Err(format!("#match: {} is not a constructor", modules::written(name)))
+                }
             };
             if named.contains(&name) {
                 return Err(format!("#match: there are two arms for {}", name));
@@ -5716,8 +5813,12 @@ pub fn typecheck(
     data: &Data,
     forward: &[(String, Type)],
     overloads: Overloads,
+    origins: Origins,
+    imports: &[String],
 ) -> Result<(FuncType, bool), Error> {
     let mut checker = Checker::new();
+    checker.origins = origins;
+    checker.imports = imports.to_vec();
     checker.builtins = Some(if data.is_empty() {
         env.clone()
     } else {

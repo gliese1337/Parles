@@ -6,8 +6,9 @@ message they stop with.
 
 PARLESC_CODE is selfhost/parlesc.par compiled (`parlesc ../selfhost/parlesc.par > parlesc.code`).
 With --fragment the lines are fragments and not programs.  A program on which the compiler in
-Parles takes more than a minute is counted as a timeout and not as a difference.  Exits with
-status 1 if any program differs."""
+Parles takes more than a minute is counted as a timeout and not as a difference.  Neither is a
+program that imports a file which cannot be read: the compiler in Parles has no way to find that
+out, and is stopped by the machine.  Exits with status 1 if any program differs."""
 import collections, os, resource, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -37,6 +38,11 @@ def both(src):
         os.unlink(f.name)
     native = (a.returncode, a.stdout, a.stderr)
     hosted = (b.returncode, b.stdout, b.stderr)
+    # (a file that is imported and cannot be read: the compiler says so, and the compiler in
+    # Parles is stopped by its read-file)
+    if b': the file ' in a.stderr and a.stderr.rstrip().endswith(b' cannot be read') \
+            and b.stderr.startswith(b'VM: read-file: the file '):
+        hosted = native
     kind = 'compiles' if a.returncode == 0 else a.stderr.decode(errors='replace').split(':')[0]
     return src, kind, native, hosted
 

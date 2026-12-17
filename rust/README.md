@@ -13,7 +13,10 @@ target/release/parlesc tests/programs/forward.par | target/release/parlesvm
 
 `parlesc [--fragment] [program.par]` reads a program from standard input, or
 from the file named as its argument, and writes the compiled program to
-standard output. An error goes to standard error as `Type error: ...` or
+standard output. The files that the program imports (`#import`, see
+"Modules" below) are looked for from where that file is, or from the
+working directory if the program comes from standard input, and are
+compiled into the one program that is written. An error goes to standard error as `Type error: ...` or
 `Syntax error: ...`, with exit status 1. The compiler runs the statements of
 a program that are outside all brackets (see "Initialised values" below), so
 what would stop the program there stops the compiler, in the same way:
@@ -109,6 +112,10 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
   by the types and the number of the arguments, a written type and the
   result; uses that wait; words of one name that use each other; and the
   messages for a use that nothing fits or that is ambiguous.
+* `tests/modules.rs`: `#mod`, `#export` and `#import`, with files that are
+  imported: what is in scope where and under what name, words of one name
+  from several modules, types and constructors of modules, the one `main` of
+  a program, and the messages; modules in fragments; and 2,000 modules.
 * `tests/io.rs`: `read`, `length`, `char-at`, `slice`, `=` and `fail`: each
   program with its input, and what it leaves and prints or how it stops.
 * `tests/selfhost.rs`: the compiler written in Parles (see "The compiler in
@@ -137,6 +144,7 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
 | `src/parser.rs`      | `ParlesParser.py`               | tokenizer and parser                        |
 | `src/ast.rs`         | `ParlesAST.py`                  | syntax tree; flattened form for the back end |
 | `src/types.rs`       | `ParlesTypes.py`                | types                                       |
+| `src/modules.rs`     |                                 | modules: taking them out of the tokens, reading imported files; the names in scope that the marks left behind act on |
 | `src/alphavary.rs`   | `ParlesAlphavary.py`            | unique names; scope of words; the candidates of overloaded references |
 | `src/simplify.rs`    | `ParlesSimplify.py`             | merging scopes; flattening                  |
 | `src/typechecker.rs` | `ParlesTypeChecker.py`          | type inference                              |
@@ -426,7 +434,11 @@ n = exit r0
   these numbers, which is the same when the program is run as it was when
   it was compiled. A machine that starts from such values goes on numbering
   after the greatest of them. An environment that is reached is written
-  whole, also the variables that no code left can refer to.
+  for its place among the access links, with as many variables as it has,
+  but a variable has its value there only if code that is left can refer to
+  it; the others are written `-`, as variables that were never bound, and
+  what only they held is not in the program (see "Variables that nothing
+  refers to" below).
 * The **quotations** are those that can still be called: the ones that the
   closures among the objects are of, and the ones that those make closures
   of, and so on. They keep their order and get new numbers, in the `clos`
@@ -453,7 +465,61 @@ program whose statements do little is where it was: the compiler in Parles,
 whose statements are four tables and its words, is one environment and 677
 objects, 644 of them the words.
 
-What was checked, with `tools/fuzz` (see its README):
+#### Variables that nothing refers to
+
+A scope keeps a variable in its environment because some quote in it refers
+to the variable. When the statements have run, many of those quotes can no
+longer be called: a word that was only used to work something out, and with
+it everything that only that word referred to. In
+
+```
+\tmp #[1 2 3]; \helper [* 2]; \n helper size tmp; \unused [x -> helper x];
+\main [argv argc -> n]
+```
+
+`helper` is in the environment because `unused` refers to it, and `main`
+can reach the environment, since `n` is there. But nothing that is left
+calls `unused`, so nothing refers to `helper`: the program is `e 1 0 - #6`,
+the closure of `main` and its quotation, where it used to have `helper` as
+an object and a quotation too.
+
+`vm::reached` finds the variables that count. The code that can still run
+is that of `main` and of the closures which that code makes, and of the
+closures that are the values of the variables it refers to, or are in those
+values, and so on from there: a closure is reached through such a variable
+and through nothing else. Which variables a quotation refers to is in its
+instructions (`[links]index`: so many access links up from the environment
+it runs in), and where it runs is known: in the environment of its closure,
+or in a new one linked to that, and the closures it makes are linked `dskip`
+links up from there in turn. So code is looked through as a quotation, an
+environment that exists, and the number of environments not yet made that
+it runs below that one, each such triple once; a variable of a new
+environment is of no concern, and one of an existing environment is
+written with its value, which is then looked through for closures. All the
+instructions of a quotation count, whether or not they can be reached.
+Nothing else changes: the environments keep their numbers, their links and
+their lengths, so the code refers to the variables as it did, and the
+quotations that are left are found as before, from what was written.
+
+Measured on the programs of `tools/fuzz` that compile (the build before
+against this one): of 3,163 programs that do the work of a generated
+fragment before `main`, 1,171 are smaller, and the texts together are 79%
+of what they were, with 36,764 quotations for 46,369; of 2,579 that bind
+what a fragment leaves and print it, 1,040 are smaller, together 31%; of
+2,332 with modules, 224, together 98%. None is larger. The compiler in
+Parles is what it was, to the byte: `main` reaches every word of it.
+
+What was checked: `rundiff.py`, the build before against this one, on
+38,133 programs (those above, mutations of the seed programs of `init`,
+`structure` and `modules`, to which two dozen about this were added, and
+the programs at the edges): all do what they did, but for 2 whose
+statements never end, which ran out of time in one build and out of memory
+in the other. And the compiler in Parles, which does the same (see "The
+compiler in Parles"), writes the same text for each.
+
+#### What was checked
+
+With `tools/fuzz` (see its README):
 
 * That a program does what it did. `rundiff.py` runs each program through
   the build from before this (which ran the statements each time the program
@@ -501,16 +567,15 @@ Words of one name and different types do not hide each other (see
 * **`main`.** `:main` is given every word called `main` that is in scope
   where the program ends, the innermost first: the candidates that a
   reference to `main` there would have (`alphavary::candidates`). With one,
-  the call is tried as described above. With several, the type checker
-  chooses as it does for a call of an overloaded word on a stack that is
-  known (`decide`, with the ground, a `num` and a `(vec str)` on it as what
-  is there, and the ground and a `num` as what is to be left): a word hides
-  the ones before it that take the same; the one that fits is `main`; of
-  several that fit, the most specific; none, and the program has no `main`;
-  two of which neither is the more specific, and the program is rejected
-  (`Cannot tell which main is the program's ...`). So a `main` of another
-  type is no more in the way of the program's than it is in the way of
-  anything else, and can itself be called from it. A value called `main`
+  the call is tried as described above. With several, each is tried in the
+  same way, and what the trial found out is forgotten again: none can be
+  called so, and the program has no `main`; one can, and it is the `main`;
+  more than one, and the program is rejected (`A program has one main: 2
+  words called main can be called ...`), whether or not one of them takes
+  what another takes or is the more specific. A program has one `main`,
+  with what its imports bring in counted (see "Modules"). So a `main` of
+  another type is no more in the way of the program's than it is in the way
+  of anything else, and can itself be called from it. A value called `main`
   hides the words, as values do.
 * **Declared words.** A word with a declared type is a candidate like any
   other definition, and one whose type is known from the start, in every
@@ -820,6 +885,85 @@ definition where each leaves a value on the stack (1.2 s against 0.2 s),
 six times where none does, and twelve times where they all wait for the
 type of one argument.
 
+## Modules
+
+`#mod`, `#export`, `#import` and the names written `module::name` (see
+"Modules" in the top-level README for what they mean). A module is a matter
+of names and of nothing else: the statements of `#mod m { ... }` are
+statements of the program where they are written, and the type checker, the
+code generator and the machine know nothing of modules. Two places do.
+
+**`src/modules.rs`, on tokens, before the parser** (`flatten`). The braces
+of the modules are taken away; the files that are imported are read (by a
+function that the caller gives: `compile_file`, and `parlesc` gives one that
+reads the file system) and put in front of the program, each once and each
+before the files that import it, so that a file sees nothing of its
+importers; and the module statements become _marks_, statements of one word
+that begins with a colon, which no source word does:
+
+```
+:mod k canon            the statements of module number k begin; what it
+                        declares has names that begin with canon
+:decl t+name c-name ..  the types, constructors and fields it declares,
+                        exported (+) or not (-)
+:end k name bits ..     they end; for each name that its statements bind and
+                        export, a bit for each binding of it
+:use n dst x origin * | = name ..
+                        what module n exports comes into scope with dst
+                        before each name; all of it, or what is listed
+:export key ..          the names listed are exported under their last part
+```
+
+Paths of modules (`#import a::b`, and whether `geom` is a module in scope
+or the file `geom.par`) are followed there, since which modules a module
+exports can be told from the tokens. A file is known by its path as it is
+written from the importing file, with `.` and `..` worked out (not by what
+the file system says it is), so that the compiler in Parles, which has no
+more than the text of a path, means the same file. A program with none of
+the three words is not touched: it has no marks, and is compiled exactly as
+before there were modules.
+
+**Where names are looked up**, by a table of the names in scope that the
+marks act on (`modules::Scoped`: a name's meanings, the innermost last, and
+the order they were bound in). There are three of them: in the parser for
+the names of types, and in `alphavary` for variables (the table it always
+had) and for constructors and fields. `:end` takes the names bound since
+`:mod` out of scope and keeps the exported ones as the module's; `:use`
+binds what a module kept, under a prefix, which is all that `m::name` after
+a module, `#import m` and `#import m as n` are. What a declaration in a
+module declares has a name of its own for the rest of the compiler, the path
+of its module and its name (`geom::shape`, `geom::circle`), which is also
+how messages name it; in the file that is compiled that is the plain name.
+A name that is looked for and not in scope is passed on as one that nothing
+has (`name::`), so that it cannot be found by what happens to be the name of
+something in a module that was not exported or imported.
+
+What else changed:
+
+* A word may have `::` in it, between two of its parts (`tokenize`); such a
+  name cannot be bound or declared.
+* The name that `alphavary` gives an overloaded reference is `name!N` (it
+  was `name::N`).
+* Two imports that bring words of one name which take the same: each
+  candidate of a reference has the number of the import that first brought
+  it out of a module (`alphavary::Origins`), a candidate does not hide one
+  that another import brought, and a use that would mean one of the two is
+  an error (`Verdict::Clash` in the type checker).
+* A program has one `main` (`find_main`): each word called `main` is tried,
+  and more than one that can be called is an error. Before, the call chose
+  among them as a call of an overloaded word does.
+* `read-file`, the instruction `file`: for the compiler in Parles, which
+  reads the files that a program imports with it.
+
+Nothing here recurses on the depth of modules in modules or of imports, and
+each file is a list of tokens gone through once (`tests/modules.rs` has 2,000
+modules one inside the other, and 2,000 one after the other).
+
+What there is not: separate compilation (a program is compiled whole, with
+all it imports, and a file without a `main` compiles to a program that does
+nothing but its initialisation); `#mod` and `#import` inside brackets; a
+name for the built-in words.
+
 ## High stacks
 
 Code that leaves n values on the stack (a literal of n values, `1 1 1 ...`,
@@ -899,7 +1043,14 @@ target/release/parlesvm parlesc.code program.par > program.code
 target/release/parlesvm parlesc.code fragment.par --fragment > fragment.code
 ```
 
-`program.code` is what `parlesc program.par` writes.
+`program.code` is what `parlesc program.par` writes. The name of the input
+is also where the files that the program imports are looked for from, which
+the compiler in Parles reads with `read-file`; so a program that imports
+files is not given as `-`. One thing is different there: a file that cannot
+be read stops it (`VM: read-file: the file geom.par cannot be read`), where
+`parlesc` has a message of its own (`Syntax error: #import geom: there is no
+module geom in scope: the file geom.par cannot be read`). A Parles program
+has no way to find out whether a file can be read but to read it.
 
 It has the passes of this crate in the same order, and each part of the file
 names the file here that it follows: the tokenizer, comments and the parser
@@ -957,9 +1108,33 @@ What is different is what Parles does not have:
   And where the machine stops: adding, multiplying and dividing look first
   whether the machine could, formats are put together from the plain
   directives with the padding done by hand, and the messages show a value
-  as the machine shows it. An environment is never let go of, since nothing
-  says when the last closure that refers to it is gone, so the memory it
-  takes grows with the calls made, not with what is kept.
+  as the machine shows it.
+* Its machine lets go of the environments that are no longer in use. They
+  are in a map by number, since they can be changed and nothing in Parles
+  can; and nothing says when the last closure that refers to one is gone.
+  So when as many have been made as a limit says, the ones that can still
+  be reached are found, from the stack, the stacks put aside by the
+  literals under way, the registers and the environments of the calls under
+  way, and the environment the call about to be made is linked to
+  (`x-collect`), and the map is made again of those. The next limit is as
+  many again as were kept, or a quarter of what was gone through to find
+  them, and never fewer than 1,024 (`x-spare`): the work is then a few
+  steps for each environment made, and what is held is a few times what is
+  in use, not what was ever made. To find the closures in a value without
+  going through all of it, the mark of a value made of others is below 0 if
+  there is no closure anywhere in it, which is known when it is made, from
+  what it is made of: a list of a million numbers is passed over in one
+  step. (The machine in Rust counts references, and so keeps the
+  environment of every scope that defines a recursive word; this one does
+  not.) A program whose statements call a word 100,000 times that makes a
+  closure each time took the compiler in Parles 75 MB, and 276 MB for
+  400,000 times; it takes 9 MB for both. In steps of the machine underneath
+  that costs 1.2% (45.2 to 45.8 million for 10,000 times), and compiling
+  itself 1.3%; with a limit of 1, when the environments are gone through at
+  every call that makes one, the first is 15% more.
+* It finds the variables that the code which is left refers to as `parlesc`
+  does (`x-reached`; see "Variables that nothing refers to"), and writes the
+  others as `-`: what is written is the same text.
 * It recurses along the tree. The machine keeps its frames on the heap, so
   the depth of a program is bounded by memory there too.
 * The type checker is the plain algorithm: the variables of a quote's or a
@@ -1029,7 +1204,10 @@ took before (9 to 15 s for both, measured in turn, on a busy machine) and
 instruction, a hundred times what the machine it runs on takes: a list of
 100,000 numbers and a map of 20,000 strings made before `main` take it 24 s
 and 350 MB (`parlesc`: 0.2 s), and time grows with the instructions run,
-twice the loop being twice the time. Checked against `parlesc`
+twice the loop being twice the time. (Since its machine lets go of
+environments and looks for the variables still referred to, a program like
+that takes 3% more steps, 483 million for 469, and 249 MB where it took
+340.) Checked against `parlesc`
 as described under "Initialised values": the same text or the same message
 for 39,330 programs.
 

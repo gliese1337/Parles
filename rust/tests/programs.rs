@@ -8,6 +8,8 @@
 //! are its arguments after the name of the input.  A program that does not
 //! end with status 0 has its status as the last line.
 //!
+//! The files that the programs import are in tests/programs/lib.
+//!
 //! Set PARLES_UPDATE=1 to rewrite the .expected files instead.
 
 use std::ffi::OsStr;
@@ -35,7 +37,12 @@ fn pipe(exe: &str, args: &[&OsStr], input: &[u8]) -> (Option<i32>, String, Strin
 
 fn execute(source: &Path, fragment: bool) -> String {
     let mode: Vec<&OsStr> = if fragment { vec![OsStr::new("--fragment")] } else { vec![] };
-    let (status, code, errors) = pipe(env!("CARGO_BIN_EXE_parlesc"), &mode, &fs::read(source).unwrap());
+    // (a program is given by its name, so that the files it imports are
+    // found beside it; a fragment is piped in)
+    let (status, code, errors) = match fragment {
+        true => pipe(env!("CARGO_BIN_EXE_parlesc"), &mode, &fs::read(source).unwrap()),
+        false => pipe(env!("CARGO_BIN_EXE_parlesc"), &[source.as_os_str()], b""),
+    };
     if status != Some(0) {
         return format!("{}\n", errors.trim());
     }

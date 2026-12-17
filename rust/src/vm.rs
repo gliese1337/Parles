@@ -42,7 +42,9 @@
 //! The compiler runs the initialisation of a program on this machine
 //! (`initialise`): the run stops where `main` would be called, and what
 //! `main` can reach from there is written down (`Shot`) as the program's
-//! initialised values, a `program::Image`.  A machine that is given a
+//! initialised values, a `program::Image`: of the variables in the
+//! environments, those that the code which can still run refers to
+//! (`reached`).  A machine that is given a
 //! program with such values makes them before it starts (`restore`).
 
 use crate::ast::Lit;
@@ -1202,6 +1204,17 @@ fn execute<W: Write>(
                 input.read_to_end(&mut bytes).map_err(|e| format!("cannot read the input: {}", e))?;
                 Value::Str(Text::new(String::from_utf8(bytes).map_err(|_| "the input is not UTF-8")?))
             }
+            Op::File => {
+                if init {
+                    return Err(initialising("read-file", mode));
+                }
+                let name = text(&v1)?.to_string();
+                match std::fs::read(&name).map(String::from_utf8) {
+                    Ok(Ok(contents)) => Value::Str(Text::new(contents)),
+                    Ok(Err(_)) => return Err(format!("read-file: the file {} is not UTF-8", name)),
+                    Err(_) => return Err(format!("read-file: the file {} cannot be read", name)),
+                }
+            }
             Op::Len => Value::Int(text(&v1)?.length() as i64),
             Op::Char => {
                 let (text, position) = (text(&v1)?, int(&v2)?);
@@ -1430,7 +1443,8 @@ fn execute<W: Write>(
                             Some(Instr { op: Op::Call, arg1, .. }) => getv(arg1, frame, &objects)?,
                             _ => return Err("args: no call of main follows".to_string()),
                         };
-                        let (image, main) = Shot::new(&ctors).take(main)?;
+                        let live = reached(prog, &main)?;
+                        let (image, main) = Shot::new(&ctors, live).take(main)?;
                         return Ok(End::Main(image, main));
                     }
                 };
@@ -1556,6 +1570,95 @@ fn restore(
     Ok((objects, made))
 }
 
+/// The variables that the code which can still run can refer to, when the
+/// initialisation of a program is over and `main` is what will be called:
+/// each is the number of its environment and its place there.
+///
+/// The code that can still run is that of the closures that `main` can
+/// reach, `main` being one, and of the closures which that code makes.  A
+/// closure is reached through the values of such variables, and through
+/// nothing else: a variable that no such code names keeps nothing alive,
+/// whatever the environment it is in, and however that is reached.
+///
+/// The code of a quotation says which variables it refers to by how many
+/// links up from the environment it runs in they are.  It runs in the
+/// closure's environment, or in a new one linked to that, and the closures
+/// it makes are in turn linked to one of those: so where code can run is a
+/// known environment and a number of new ones below it (`below`), which
+/// are not made yet and whose variables are of no concern here.
+fn reached(prog: &[Quotation], main: &Value) -> Result<HashSet<(u64, usize)>, String> {
+    let mut live: HashSet<(u64, usize)> = HashSet::new();
+    // the values to look through, and the ones that have been (by address)
+    let mut values: Vec<Value> = vec![main.clone()];
+    let mut met: HashSet<usize> = HashSet::new();
+    // the code to look through: a quotation, how many new environments it
+    // runs below a known one, and that one; and what has been
+    let mut code: Vec<(usize, usize, Rc<Env>)> = Vec::new();
+    let mut run: HashSet<(usize, usize, u64)> = HashSet::new();
+    // the environment so many links up from where code runs, unless it is
+    // one of the new ones: then how many of those are still below it
+    fn up(below: usize, env: &Rc<Env>, links: usize) -> Result<(usize, Rc<Env>), String> {
+        if links < below {
+            Ok((below - links, env.clone()))
+        } else {
+            Ok((0, ancestor(env, links - below)?.clone()))
+        }
+    }
+    loop {
+        if let Some(value) = values.pop() {
+            let address = match &value {
+                Value::Data(data) => Rc::as_ptr(data) as usize,
+                Value::Group(group) => Rc::as_ptr(group) as usize,
+                Value::Map(Some(node)) => Rc::as_ptr(node) as usize,
+                Value::Cursor(cursor) => Rc::as_ptr(cursor) as usize,
+                _ => 0,
+            };
+            if address != 0 && !met.insert(address) {
+                continue;
+            }
+            match &value {
+                Value::Clos(quot, env) => {
+                    let q = prog.get(*quot).ok_or_else(|| format!("no quotation {}", quot))?;
+                    let below = usize::from(q.vsize != 0);
+                    if run.insert((*quot, below, env.id)) {
+                        code.push((*quot, below, env.clone()));
+                    }
+                }
+                Value::Data(data) => values.extend(data.fields.iter().cloned()),
+                Value::Group(group) => values.extend(group.items.iter().cloned()),
+                Value::Map(tree) => values.extend(pairs(tree).into_iter().cloned()),
+                Value::Cursor(cursor) => values.push(cursor.over.clone()),
+                Value::None | Value::Int(_) | Value::Str(_) | Value::Quot(_) => {}
+            }
+        } else if let Some((quot, below, env)) = code.pop() {
+            for instr in &prog[quot].instrs {
+                if let (Op::Clos, Arg::Display(_, made)) = (instr.op, &instr.arg1) {
+                    // a closure that this code makes: its code runs too
+                    let q = prog.get(*made).ok_or_else(|| format!("no quotation {}", made))?;
+                    let (below, env) = up(below, &env, q.dskip)?;
+                    let below = below + usize::from(q.vsize != 0);
+                    if run.insert((*made, below, env.id)) {
+                        code.push((*made, below, env));
+                    }
+                    continue;
+                }
+                for arg in [&instr.arg1, &instr.arg2] {
+                    let Arg::Display(links, index) = arg else { continue };
+                    let (below, env) = up(below, &env, *links)?;
+                    // (the global environment holds the quotations)
+                    if below == 0 && env.id != 0 && live.insert((env.id, *index)) {
+                        if let Some(value) = env.vars.borrow().get(*index) {
+                            values.push(value.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            return Ok(live);
+        }
+    }
+}
+
 /// What is to be done next in writing down a value.
 enum Task {
     /// write down this value, and leave what stands for it
@@ -1588,6 +1691,12 @@ enum Built {
 /// down already is that object: values cannot be changed, so nothing can
 /// tell two that are equal apart.  (Environments can be changed, and are
 /// what they are: one that is reached twice is written down once.)
+///
+/// An environment is written down for its place among the access links,
+/// with as many variables as it has; but only those that the code which
+/// can still run refers to (`reached`) are written down with their values.
+/// The others are written as variables that have none, and what only they
+/// held is not in the program.
 struct Shot {
     /// the number of the constructor at an address
     ctors: HashMap<usize, usize>,
@@ -1598,10 +1707,12 @@ struct Shot {
     met: HashMap<usize, usize>,
     envs: BTreeMap<u64, EnvDef>,
     begun: HashSet<u64>,
+    /// the variables that are written down with their values
+    live: HashSet<(u64, usize)>,
 }
 
 impl Shot {
-    fn new(ctors: &[Rc<CtorDef>]) -> Shot {
+    fn new(ctors: &[Rc<CtorDef>], live: HashSet<(u64, usize)>) -> Shot {
         Shot {
             ctors: ctors.iter().enumerate().map(|(i, ctor)| (Rc::as_ptr(ctor) as usize, i)).collect(),
             objects: Vec::new(),
@@ -1609,6 +1720,7 @@ impl Shot {
             met: HashMap::new(),
             envs: BTreeMap::new(),
             begun: HashSet::new(),
+            live,
         }
     }
 
@@ -1655,7 +1767,10 @@ impl Shot {
                     let vars = env.vars.borrow();
                     let parent = env.parent.as_ref().ok_or("an environment has no access link")?;
                     work.push(Task::EnvDone(env.id, parent.id, vars.len()));
-                    work.extend(vars.iter().rev().cloned().map(Task::Value));
+                    for (index, var) in vars.iter().enumerate().rev() {
+                        let kept = self.live.contains(&(env.id, index));
+                        work.push(Task::Value(if kept { var.clone() } else { Value::None }));
+                    }
                     if parent.id != 0 {
                         work.push(Task::Env(parent.clone()));
                     }

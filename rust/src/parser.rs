@@ -22,7 +22,8 @@ use crate::ast::{
     Arm, Build, Field, Lit, Literal, Match, Node, Program, Scope, ScopeKind, SeqKind, TypeDecl,
     Variant, Word, WordDecl, ENTRY, START, TOP,
 };
-use crate::data::RESERVED;
+use crate::data::{builtin_app, BUILTIN_TYPES, RESERVED};
+use crate::modules::{self, Loader, Mark, Scoped, Tag, SEP};
 use crate::format::{self, Piece};
 use crate::types::{FuncType, Kind, StackType, Type, VarSet};
 use crate::Error;
@@ -35,7 +36,7 @@ fn syntax<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     ArgArrow,
     Number(i64),
     Word(String),
@@ -146,7 +147,15 @@ fn escape(c: char) -> Option<char> {
     })
 }
 
-fn tokenize(chars: &str) -> Vec<Tok> {
+/// Can the character be part of a word?
+fn in_word(c: char) -> bool {
+    !matches!(
+        c,
+        '(' | ')' | '[' | ']' | '{' | '}' | ';' | '|' | '.' | '\\' | '!' | ':' | '"' | ' ' | '\t' | '\r' | '\n'
+    )
+}
+
+pub(crate) fn tokenize(chars: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
     let mut wrd = String::new();
     let mut strmode = false;
@@ -154,7 +163,15 @@ fn tokenize(chars: &str) -> Vec<Tok> {
     let mut escaped = false;
     // in a string: the first thing found wrong with it
     let mut bad: Option<String> = None;
-    for c in chars.chars() {
+    let all: Vec<char> = chars.chars().collect();
+    // a colon to pass over: the second of the two in `a::b`
+    let mut joined = false;
+    for (at, &c) in all.iter().enumerate() {
+        if joined {
+            joined = false;
+            wrd.push(c);
+            continue;
+        }
         if strmode {
             if escaped {
                 escaped = false;
@@ -207,6 +224,15 @@ fn tokenize(chars: &str) -> Vec<Tok> {
             // after the first character of a word it is part of the word
             '\u{3bb}' if wrd.is_empty() => Some(Tok::Lambda),
             '!' => Some(Tok::Bind),
+            // two colons with a word on each side are part of one word,
+            // `module::name`; any other colon declares a type
+            ':' if !wrd.is_empty()
+                && all.get(at + 1) == Some(&':')
+                && all.get(at + 2).is_some_and(|&c| in_word(c)) =>
+            {
+                joined = true;
+                None
+            }
             ':' => Some(Tok::Type),
             _ => None,
         };
@@ -310,6 +336,33 @@ fn skip_node(toks: &[Tok], i: usize) -> std::result::Result<usize, String> {
         Some(Tok::Word(w)) if w == "#match" && toks.get(i + 1) == Some(&Tok::OpenBlock) => {
             skip_group(toks, i + 1)?
         }
+        // a module goes as a whole, and so does an import
+        Some(Tok::Word(w)) if w == "#mod" => match (toks.get(i + 1), toks.get(i + 2)) {
+            (Some(Tok::Word(_)), Some(Tok::OpenBlock)) => return skip_group(toks, i + 2),
+            _ => return Ok(i + 1),
+        },
+        Some(Tok::Word(w)) if w == "#import" => {
+            let mut next = match toks.get(i + 1) {
+                Some(Tok::Word(_) | Tok::Str(_)) => i + 2,
+                _ => return Ok(i + 1),
+            };
+            if toks.get(next) == Some(&Tok::OpenBlock) {
+                next = skip_group(toks, next)?;
+            }
+            if toks.get(next) == Some(&Tok::Word("as".to_string())) && matches!(toks.get(next + 1), Some(Tok::Word(_))) {
+                next += 2;
+            }
+            return Ok(next);
+        }
+        // `#export` goes with the module, the import or the declaration it
+        // is written before; before anything else it goes alone, and what
+        // it was written before stays, unexported
+        Some(Tok::Word(w)) if w == "#export" => match toks.get(i + 1) {
+            Some(Tok::Word(w)) if w == "#mod" || w == "#import" || w == "#type" => {
+                return skip_node(toks, i + 1)
+            }
+            _ => return Ok(i + 1),
+        },
         Some(Tok::Word(_) | Tok::Number(_) | Tok::Str(_) | Tok::Bad(_)) => i + 1,
         // an operator goes alone: what it applied to stays
         Some(
@@ -339,7 +392,7 @@ fn skip_node(toks: &[Tok], i: usize) -> std::result::Result<usize, String> {
 
 /// Removes the comments from a token list.  A comment that cannot be
 /// delimited becomes a `Bad` token.
-fn strip_comments(toks: Vec<Tok>) -> Vec<Tok> {
+pub(crate) fn strip_comments(toks: Vec<Tok>) -> Vec<Tok> {
     if !toks.contains(&Tok::Comment) {
         return toks;
     }
@@ -536,6 +589,9 @@ fn scope(kind: ScopeKind, args: Vec<Node>, body: Line, tok: &Tok) -> Result<Node
     let mut words = Vec::with_capacity(args.len());
     for arg in args {
         match arg {
+            Node::Word(w) if w.val.contains(SEP) => {
+                return syntax(format!("{} is a name in a module and cannot be bound", w.val))
+            }
             Node::Word(w) => words.push(w),
             _ => return syntax("Invalid argument list: arguments must be names"),
         }
@@ -567,6 +623,41 @@ fn plain_name(tok: Tok, what: &str) -> Result<String> {
     }
 }
 
+/// A name that a declaration gives to something of its own: it has no
+/// module written before it.
+fn own_name(tok: Tok, what: &str) -> Result<String> {
+    match plain_name(tok, what)? {
+        name if name.contains(SEP) => {
+            syntax(format!("{} is a name in a module and cannot be {}", name, what))
+        }
+        name => Ok(name),
+    }
+}
+
+/// Why a name cannot be brought into a module by an import: it would mean
+/// two things there.
+pub(crate) fn clash(what: &str, name: &str, tag: &Tag, other: Tag, imports: &[String]) -> String {
+    let import = |number: u32| {
+        let written = (number as usize).checked_sub(1).and_then(|i| imports.get(i));
+        written.map_or("an import", |i| i.as_str())
+    };
+    match other.via {
+        0 => format!(
+            "{} brings in a {} called {}, and the module declares one itself: import it with 'as'",
+            import(tag.via),
+            what,
+            name
+        ),
+        via => format!(
+            "{} and {} both bring in a {} called {}: import one of them with 'as'",
+            import(via),
+            import(tag.via),
+            what,
+            name
+        ),
+    }
+}
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
@@ -579,6 +670,15 @@ struct Parser {
     /// Was the last statement of the program's own line the definition of
     /// a word (see `statement_end`)?
     defined: bool,
+    /// In a program that has modules (see modules.rs): the names of types
+    /// that are in scope, each with the name the type has for the rest of
+    /// the compiler.
+    types: Option<Scoped>,
+    /// The modules that are open, the innermost last: the number of each
+    /// and what the names of its declarations begin with.
+    open: Vec<(usize, String)>,
+    /// The imports as they were written, by their numbers.
+    imports: Vec<String>,
 }
 
 /// What a `#type` declares.
@@ -631,6 +731,98 @@ impl Parser {
     // variable; `any` is an anonymous one.  Both are left as atoms here and
     // given their meaning by the type checker, which knows their scope.
 
+    /// The name that a type has for the rest of the compiler, given its
+    /// name as written.  Without modules they are the same.
+    fn type_name(&self, name: &str) -> String {
+        let table = match &self.types {
+            Some(table) => table,
+            None => return name.to_string(),
+        };
+        let builtin = is_value_var(name)
+            || name == "any"
+            || BUILTIN_TYPES.contains(&name)
+            || builtin_app(name).is_some();
+        match table.get(name) {
+            _ if builtin => name.to_string(),
+            Some(canon) => canon.clone(),
+            None => modules::missing(name),
+        }
+    }
+
+    /// A type that is a single word.
+    fn atom(&self, name: &str) -> Type {
+        Type::atom(&self.type_name(name))
+    }
+
+    /// What the module being read calls the thing it declares as `name`.
+    fn declared_name(&self, name: &str) -> String {
+        match self.open.last() {
+            Some((_, canon)) => format!("{}{}", canon, name),
+            None => name.to_string(),
+        }
+    }
+
+    /// Acts on a mark of `modules::flatten` as far as the names of types
+    /// go.  Returns the mark, with what was found of its names noted.
+    fn mark(&mut self, word: &str) -> Result<String> {
+        let table = match &mut self.types {
+            Some(table) => table,
+            None => return Ok(word.to_string()),
+        };
+        let is_type = |tag: &Tag| tag.kind == b't';
+        let mut found: Vec<bool> = Vec::new();
+        match modules::mark(word) {
+            Some(Mark::Mod { k, canon }) => {
+                table.open();
+                self.open.push((k, canon.to_string()));
+            }
+            Some(Mark::Decl(items)) => {
+                let canon = self.open.last().map_or("", |(_, canon)| canon.as_str());
+                for (kind, exported, name) in items {
+                    if kind == b't' {
+                        let tag = Tag { exported, kind, ..Tag::default() };
+                        table.bind(name, format!("{}{}", canon, name), tag);
+                    }
+                }
+            }
+            Some(Mark::End { k, .. }) => {
+                table.close(k, &mut |_, _| false, &|_| false);
+                self.open.pop();
+            }
+            Some(Mark::Use { n, dst, exported, origin, only }) => {
+                let names: Option<Vec<&str>> =
+                    only.as_ref().map(|items| items.iter().map(|i| i.name).collect());
+                // what the names meant in this module before
+                let brought = table.bring(n, dst, exported, origin, names.as_deref());
+                for (key, canon, tag) in &brought {
+                    if !is_type(tag) {
+                        continue;
+                    }
+                    let here = table.here(key);
+                    if let Some((_, other)) = here.iter().find(|(c, _)| *c != canon) {
+                        return Err(Error::Type(clash("type", key, tag, *other, &self.imports)));
+                    }
+                }
+                if let Some(names) = &names {
+                    for name in names {
+                        let prefix = format!("{}{}", name, SEP);
+                        found.push(brought.iter().any(|(key, _, _)| {
+                            let key = &key[dst.len()..];
+                            key == *name || key.starts_with(&prefix)
+                        }));
+                    }
+                }
+            }
+            Some(Mark::Export(items)) => {
+                for item in items {
+                    found.push(table.export(item.name));
+                }
+            }
+            None => {}
+        }
+        Ok(modules::note(word, &found))
+    }
+
     /// The row variable that a stack starts with.
     fn parse_row(&mut self, first: Option<Tok>) -> Result<String> {
         let first = match first {
@@ -673,7 +865,7 @@ impl Parser {
         let mut func = self.open_func()?;
         loop {
             match self.next()? {
-                Tok::Word(w) => func.items.push(Type::atom(&w)),
+                Tok::Word(w) => func.items.push(self.atom(&w)),
                 Tok::OpenParen => {
                     outer.push(func);
                     func = self.open_func()?;
@@ -683,7 +875,7 @@ impl Parser {
                     let ty = match func.input.take() {
                         None if tok == Tok::CloseParen && func.quantified.is_none() => {
                             // no `->`: a declared type and its arguments
-                            Type::app(&func.row, std::mem::take(&mut func.items))
+                            Type::app(&self.type_name(&func.row), std::mem::take(&mut func.items))
                         }
                         None => {
                             if tok != Tok::ArgArrow {
@@ -716,7 +908,7 @@ impl Parser {
 
     fn parse_type(&mut self) -> Result<Type> {
         match self.next()? {
-            Tok::Word(w) => Ok(Type::atom(&w)),
+            Tok::Word(w) => Ok(self.atom(&w)),
             Tok::OpenParen => self.parse_func(),
             tok => syntax(format!("Invalid type declaration: {}", tok)),
         }
@@ -728,6 +920,9 @@ impl Parser {
         let mut arg = match self.next()? {
             Tok::Word(w) if RESERVED.contains(&w.as_str()) => {
                 return syntax(format!("{} is a reserved word and cannot be bound", w))
+            }
+            Tok::Word(w) if w.contains(SEP) => {
+                return syntax(format!("{} is a name in a module and cannot be bound", w))
             }
             Tok::Word(w) => Word { val: w, ty: None },
             tok => return syntax(format!("Missing lambda argument: {}", tok)),
@@ -763,7 +958,7 @@ impl Parser {
         let mut params = Vec::new();
         let name = match self.next()? {
             Tok::OpenParen => {
-                let name = plain_name(self.next()?, "the name of a type")?;
+                let name = own_name(self.next()?, "the name of a type")?;
                 loop {
                     match self.next()? {
                         Tok::Word(w) if is_value_var(&w) => params.push(w),
@@ -780,7 +975,7 @@ impl Parser {
                 name
             }
             tok => {
-                let name = plain_name(tok, "the name of a type")?;
+                let name = own_name(tok, "the name of a type")?;
                 if self.colon_next() {
                     self.pos += 1;
                     let ty = self.parse_type()?;
@@ -791,7 +986,8 @@ impl Parser {
                             name
                         ));
                     }
-                    return Ok(Decl::Word(WordDecl { name, ty }));
+                    let module = self.open.last().map_or(0, |(k, _)| *k);
+                    return Ok(Decl::Word(WordDecl { name, ty, module }));
                 }
                 name
             }
@@ -813,14 +1009,16 @@ impl Parser {
             let end = loop {
                 match self.next()? {
                     Tok::Word(w) if self.colon_next() => {
-                        let field = plain_name(Tok::Word(w), "the name of a field")?;
+                        let field = own_name(Tok::Word(w), "the name of a field")?;
                         self.pos += 1;
+                        let field = self.declared_name(&field);
                         fields.push(Field { name: Some(field), ty: self.parse_type()? });
                     }
                     Tok::Word(w) if empty => {
-                        ctor = Some(plain_name(Tok::Word(w), "the name of a constructor")?);
+                        let name = own_name(Tok::Word(w), "the name of a constructor")?;
+                        ctor = Some(self.declared_name(&name));
                     }
-                    Tok::Word(w) => fields.push(Field { name: None, ty: Type::atom(&w) }),
+                    Tok::Word(w) => fields.push(Field { name: None, ty: self.atom(&w) }),
                     Tok::OpenParen => fields.push(Field { name: None, ty: self.parse_func()? }),
                     tok @ (Tok::Pipe | Tok::CloseBlock) => break tok,
                     tok => return syntax(format!("Invalid #type declaration: '{}'", tok)),
@@ -838,7 +1036,7 @@ impl Parser {
                 }
                 // fields alone: a struct, whose constructor is called as the
                 // type is
-                None if last && variants.is_empty() => name.clone(),
+                None if last && variants.is_empty() => self.declared_name(&name),
                 None => {
                     return syntax(format!(
                         "Invalid #type declaration: each constructor of {} needs a name",
@@ -848,6 +1046,7 @@ impl Parser {
             };
             variants.push(Variant { name: ctor, fields });
             if last {
+                let name = self.declared_name(&name);
                 return Ok(Decl::Data(TypeDecl { name, params, variants }));
             }
         }
@@ -910,7 +1109,12 @@ impl Parser {
             }
             _ => false,
         };
-        let nothing = parts.iter().all(|part| matches!(part, Pending::Seq(None)));
+        // (a mark of `modules::flatten` is taken out again: see alphavary)
+        let nothing = parts.iter().all(|part| match part {
+            Pending::Seq(None) => true,
+            Pending::Seq(Some(Node::Word(w))) => self.types.is_some() && modules::is_mark(&w.val),
+            _ => false,
+        });
         if definition {
             self.defined = true;
         } else if !nothing {
@@ -1149,6 +1353,10 @@ impl Parser {
                 Tok::Word(w) if w == "#else" => {
                     return syntax("#else can only begin the last arm of a #match")
                 }
+                Tok::Word(w) if modules::is_mark(&w) => {
+                    let noted = self.mark(&w)?;
+                    line.items.push(Node::word(&noted));
+                }
                 Tok::Word(w) => line.items.push(Node::Word(Word { val: w, ty: None })),
                 Tok::Number(n) => line
                     .items
@@ -1316,16 +1524,33 @@ fn shown(ctor: &Option<String>) -> &str {
 
 /// Parses a program or a fragment: its declarations and its code.
 pub fn parse_as(input: &str, mode: Mode) -> Result<Program> {
+    parse_file(input, mode, "", &mut modules::no_files)
+}
+
+/// Parses a program or a fragment that is the file at `path` (empty if it
+/// is no file), with the files it imports, which `loader` reads.
+pub fn parse_file(input: &str, mode: Mode, path: &str, loader: &mut Loader) -> Result<Program> {
+    let mut toks = strip_comments(tokenize(input));
+    let mut imports = Vec::new();
+    let modular = modules::has_modules(&toks);
+    if modular {
+        let flat = modules::flatten(toks, path, loader)?;
+        toks = flat.toks;
+        imports = flat.imports;
+    }
     let mut parser = Parser {
-        toks: strip_comments(tokenize(input)),
+        toks,
         pos: 0,
         decls: Vec::new(),
         words: Vec::new(),
         program: mode == Mode::Program,
         defined: false,
+        types: if modular { Some(Scoped::default()) } else { None },
+        open: Vec::new(),
+        imports,
     };
     let code = parser.parse_program()?;
-    Ok(Program { types: parser.decls, words: parser.words, code })
+    Ok(Program { types: parser.decls, words: parser.words, code, modular, imports: parser.imports })
 }
 
 /// Parses a program: its declarations and its code.

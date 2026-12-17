@@ -35,8 +35,14 @@
 //! no variable hides them, the constructor, the fields and the built-in
 //! word of that name.  Which of them a reference means depends on types.
 //! Where there is more than one, the reference is given a name of its own,
-//! `name::N`, and the candidates are handed to the type checker
+//! `name!N`, and the candidates are handed to the type checker
 //! (`Overloads`), which puts the name of the one that is meant in its place.
+//!
+//! In a program that has modules (see modules.rs) the code has marks in
+//! it, which are acted on here and taken out: a mark changes what the names
+//! written after it mean.  What declarations make has names of its own
+//! there (`geom::circle`), and a constructor or a field is found through
+//! the name it has where it is written, as a variable is.
 //!
 //! The names in scope are kept in one table that is changed on entering a
 //! scope and restored on leaving it, so that looking a name up takes the same
@@ -47,6 +53,7 @@ use crate::ast::{
     WordDecl, ENTRY,
 };
 use crate::data::Data;
+use crate::modules::{self, Mark, Scoped, Tag, SEP};
 use crate::types::Type;
 use crate::Error;
 use std::cell::{Cell, RefCell};
@@ -58,9 +65,31 @@ use std::collections::{HashMap, HashSet};
 /// word has the name referred to, that name.
 pub type Overloads = HashMap<String, Vec<String>>;
 
-/// Is this the name that `alphavary` gave an overloaded reference?
+/// For the overloaded references that have candidates which imports
+/// brought in: for each candidate, the number of the import that first
+/// brought it from one module into another, or 0.
+pub type Origins = HashMap<String, Vec<u32>>;
+
+/// Is this the name that `alphavary` gave an overloaded reference?  (No
+/// word can be written with a `!` in it.)
 pub fn overloaded(name: &str) -> bool {
-    name.contains("::")
+    name.contains('!')
+}
+
+/// The name that was written where `alphavary` put the name `name` of an
+/// overloaded reference.
+pub fn source(name: &str) -> &str {
+    match name.rfind('!') {
+        Some(i) => &name[..i],
+        None => name,
+    }
+}
+
+/// Is this the name that `alphavary` gave a variable?  (What declarations
+/// make and the built-in words keep their names, in which there is no
+/// colon, or two together.)
+pub fn variable(name: &str) -> bool {
+    name.contains(':') && !name.contains(SEP)
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -79,11 +108,27 @@ struct Names<'d> {
     /// binder that defines the word
     declared: HashMap<usize, &'d Type>,
     /// the names in scope: for each source name, the new names of the
-    /// variables that have it, innermost last
-    bound: HashMap<String, Vec<String>>,
-    /// the source names bound so far, in order, so that a scope can be left
-    /// by undoing its bindings
-    trail: Vec<String>,
+    /// variables that have it, innermost last; and the source names bound
+    /// so far, in order, so that a scope can be left by undoing its
+    /// bindings
+    vars: Scoped,
+    /// Does the program have modules?
+    modular: bool,
+    /// with modules: the names in scope of constructors and fields, each
+    /// with the name it has in the declarations
+    made: Scoped,
+    /// what the names of the declarations of the open modules begin with
+    open: Vec<String>,
+    /// the words with declared types, by the number of their module: source
+    /// name and new name
+    forward: HashMap<usize, Vec<(String, String)>>,
+    /// for a name and a variable that an import brought into scope under
+    /// it: the number of the import
+    origins: HashMap<String, HashMap<String, u32>>,
+    /// the imports as they were written
+    imports: &'d [String],
+    /// what `Origins` is made of
+    brought: RefCell<Origins>,
     /// the new names of the words bound to quotes (definitions)
     words: HashSet<String>,
     /// the names of the built-in words
@@ -101,8 +146,14 @@ impl<'d> Names<'d> {
             prenamed: HashMap::new(),
             grouped: HashSet::new(),
             declared: HashMap::new(),
-            bound: HashMap::new(),
-            trail: Vec::new(),
+            vars: Scoped::default(),
+            modular: false,
+            made: Scoped::default(),
+            open: Vec::new(),
+            forward: HashMap::new(),
+            origins: HashMap::new(),
+            imports: &[],
+            brought: RefCell::new(HashMap::new()),
             words: HashSet::new(),
             builtins: crate::builtins::typetable()
                 .into_iter()
@@ -119,14 +170,17 @@ impl<'d> Names<'d> {
     /// first on top.
     fn build(&mut self, build: &Build) -> Result<Node> {
         let error = |msg: String| Err(Error::Type(msg));
-        let ctor = match self.data.ctor(&build.ctor) {
+        let canon = self.ctor_name(&build.ctor);
+        let ctor = match self.data.ctor(&canon) {
             Some(ctor) => ctor,
             None => return error(format!("#struct: {} is not a constructor", build.ctor)),
         };
+        // (the fields have the names that the constructor's module gives)
+        let prefix = &canon[..canon.len() - modules::last_part(&canon).len()];
         let mut declared = Vec::with_capacity(ctor.fields.len());
         for field in &ctor.fields {
             match &field.name {
-                Some(name) => declared.push(name),
+                Some(name) => declared.push(&name[prefix.len()..]),
                 None => {
                     return error(format!(
                         "#struct: {} has a field without a name, so its fields can only be \
@@ -137,20 +191,20 @@ impl<'d> Names<'d> {
             }
         }
         for (i, name) in build.fields.iter().enumerate() {
-            if !declared.contains(&name) {
+            if !declared.contains(&name.as_str()) {
                 return error(format!("#struct: {} has no field {}", build.ctor, name));
             }
             if build.fields[..i].contains(name) {
                 return error(format!("#struct: the field {} is given twice", name));
             }
         }
-        if let Some(missing) = declared.iter().find(|name| !build.fields.contains(name)) {
+        if let Some(missing) = declared.iter().find(|name| !build.fields.iter().any(|f| f == *name)) {
             return error(format!("#struct: the field {} of {} is not given", missing, build.ctor));
         }
         // {given.. -> ctor declared..}
         let args: Vec<Word> =
             build.fields.iter().map(|name| Word { val: self.genvar(name), ty: None }).collect();
-        let mut body = vec![Node::word(&build.ctor)];
+        let mut body = vec![Node::word(&canon)];
         for name in declared {
             let given = build.fields.iter().position(|n| n == name).expect("the field is given");
             body.push(Node::word(&args[given].val));
@@ -168,30 +222,143 @@ impl<'d> Names<'d> {
     }
 
     fn get(&self, index: &str) -> Option<&String> {
-        self.bound.get(index)?.last()
+        self.vars.get(index)
     }
 
     fn bind(&mut self, index: &str, name: String) {
-        match self.bound.get_mut(index) {
-            Some(names) => names.push(name),
-            None => {
-                self.bound.insert(index.to_string(), vec![name]);
-            }
-        }
-        self.trail.push(index.to_string());
+        self.vars.bind(index, name, Tag::default());
     }
 
     /// Undoes every binding made since the trail was `mark` long.
     fn leave(&mut self, mark: usize) {
-        while self.trail.len() > mark {
-            let index = self.trail.pop().expect("the trail is longer than the mark");
-            if let Some(names) = self.bound.get_mut(&index) {
-                names.pop();
-                if names.is_empty() {
-                    self.bound.remove(&index);
+        self.vars.leave(mark);
+    }
+
+    /// With modules: what the name written means as a constructor or as a
+    /// field that is a word, the innermost first.  Only the innermost
+    /// constructor counts.
+    fn made(&self, name: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut ctor = false;
+        for canon in self.made.bound.get(name).into_iter().flatten().rev() {
+            if found.contains(canon) {
+                continue;
+            }
+            if self.data.ctor(canon).is_some() {
+                if !ctor {
+                    found.push(canon.clone());
                 }
+                ctor = true;
+            } else if self.data.accessor(canon).is_some() {
+                found.push(canon.clone());
             }
         }
+        found
+    }
+
+    /// The name that the constructor written as `name` has in the
+    /// declarations.  If there is none, a name that no constructor has.
+    fn ctor_name(&self, name: &str) -> String {
+        if !self.modular {
+            return name.to_string();
+        }
+        let chain = self.made.bound.get(name).into_iter().flatten();
+        match chain.rev().find(|canon| self.data.ctor(canon).is_some()) {
+            Some(canon) => canon.clone(),
+            None if self.data.ctor(name).is_some() => modules::missing(name),
+            None => name.to_string(),
+        }
+    }
+
+    /// Acts on a mark of `modules::flatten`.
+    fn mark(&mut self, word: &str) -> Result<()> {
+        let error = |msg: String| Err(Error::Type(msg));
+        match modules::mark(word) {
+            Some(Mark::Mod { k, canon }) => {
+                self.vars.open();
+                self.made.open();
+                self.open.push(canon.to_string());
+                // the words with declared types are in scope in the whole
+                // module
+                for (name, new) in self.forward.remove(&k).unwrap_or_default() {
+                    self.bind(&name, new);
+                }
+            }
+            Some(Mark::Decl(items)) => {
+                let canon = self.open.last().cloned().unwrap_or_default();
+                for (kind, exported, name) in items {
+                    if kind != b't' {
+                        let tag = Tag { exported, kind, ..Tag::default() };
+                        self.made.bind(name, format!("{}{}", canon, name), tag);
+                    }
+                }
+            }
+            Some(Mark::End { k, bits }) => {
+                let bits: HashMap<&str, &[u8]> =
+                    bits.iter().map(|(name, bits)| (*name, bits.as_bytes())).collect();
+                let words = &self.words;
+                self.vars.close(
+                    k,
+                    &mut |name, n| match bits.get(name) {
+                        Some(bits) => bits.get(n).or(bits.last()) == Some(&b'1'),
+                        None => false,
+                    },
+                    &|new| !words.contains(new),
+                );
+                self.made.close(k, &mut |_, _| false, &|_| false);
+                self.open.pop();
+            }
+            Some(Mark::Use { n, dst, exported, origin, only }) => {
+                let names: Option<Vec<&str>> =
+                    only.as_ref().map(|items| items.iter().map(|i| i.name).collect());
+                let vars = self.vars.bring(n, dst, exported, origin, names.as_deref());
+                for (key, new, tag) in &vars {
+                    if tag.origin != 0 {
+                        self.origins.entry(key.clone()).or_default().insert(new.clone(), tag.origin);
+                    }
+                }
+                let made = self.made.bring(n, dst, exported, origin, names.as_deref());
+                for (key, canon, tag) in &made {
+                    if tag.kind != b'c' {
+                        continue;
+                    }
+                    let here = self.made.here(key);
+                    let other = here.iter().find(|(c, t)| t.kind == b'c' && *c != canon);
+                    if let Some((_, other)) = other {
+                        return error(crate::parser::clash("constructor", key, tag, *other, self.imports));
+                    }
+                }
+                for item in only.iter().flatten() {
+                    let prefix = format!("{}{}", item.name, SEP);
+                    let has = |key: &String| {
+                        let key = &key[dst.len()..];
+                        key == item.name || key.starts_with(&prefix)
+                    };
+                    let found = item.found
+                        || vars.iter().any(|(key, _, _)| has(key))
+                        || made.iter().any(|(key, _, _)| has(key));
+                    if !found {
+                        let import = self.imports.get((origin as usize).wrapping_sub(1));
+                        return error(format!(
+                            "{}: the module exports nothing called {}",
+                            import.map_or("#import", |i| i.as_str()),
+                            item.name
+                        ));
+                    }
+                }
+            }
+            Some(Mark::Export(items)) => {
+                for item in items {
+                    let var = self.vars.export(item.name);
+                    let made = self.made.export(item.name);
+                    if !(var || made || item.found) {
+                        return error(format!("#export: nothing called {} is in scope", item.name));
+                    }
+                }
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     /// The new names of the arguments of a scope.  The first argument of a
@@ -327,7 +494,7 @@ fn next_arm<'a>(
     match arms.get(out.len()) {
         Some(arm) => {
             frames.push(Frame::Match { arms, out });
-            enter_scope(&arm.body, names.trail.len(), names, frames)
+            enter_scope(&arm.body, names.vars.trail.len(), names, frames)
         }
         None => Ok(Step::Return(Some(Node::Match(Match { arms: out })))),
     }
@@ -338,8 +505,8 @@ fn next_arm<'a>(
 /// rest; and if there is none, what the name means everywhere.
 fn candidates(name: &str, names: &Names) -> Vec<String> {
     let mut cands: Vec<String> = Vec::new();
-    if let Some(chain) = names.bound.get(name) {
-        let mut hidden = false;
+    let mut hidden = false;
+    if let Some(chain) = names.vars.bound.get(name) {
         for n in chain.iter().rev() {
             if cands.contains(n) {
                 continue;
@@ -350,16 +517,41 @@ fn candidates(name: &str, names: &Names) -> Vec<String> {
             }
             cands.push(n.clone());
         }
-        if !cands.is_empty() && !hidden {
-            let global = names.builtins.contains(name)
-                || names.data.ctor(name).is_some()
-                || names.data.accessor(name).is_some();
-            if global {
-                cands.push(name.to_string());
-            }
+    }
+    if hidden {
+        return cands;
+    }
+    if names.modular {
+        // what declarations make is found by the name it has here
+        cands.extend(names.made(name));
+        if names.builtins.contains(name) {
+            cands.push(name.to_string());
+        }
+    } else if !cands.is_empty() {
+        let global = names.builtins.contains(name)
+            || names.data.ctor(name).is_some()
+            || names.data.accessor(name).is_some();
+        if global {
+            cands.push(name.to_string());
         }
     }
     cands
+}
+
+/// The name that a reference to several words is given, with the
+/// candidates noted for the type checker.
+fn several(written: &str, cands: Vec<String>, names: &Names) -> String {
+    let k = names.overloaded.get();
+    names.overloaded.set(k + 1);
+    let name = format!("{}!{}", written, k);
+    if let Some(origins) = names.origins.get(written) {
+        let from: Vec<u32> = cands.iter().map(|c| origins.get(c).copied().unwrap_or(0)).collect();
+        if from.iter().any(|o| *o != 0) {
+            names.brought.borrow_mut().insert(name.clone(), from);
+        }
+    }
+    names.overloads.borrow_mut().insert(name.clone(), cands);
+    name
 }
 
 fn rename(word: &Word, names: &Names) -> Node {
@@ -377,22 +569,36 @@ fn rename(word: &Word, names: &Names) -> Node {
             true => Node::Word(word.clone()),
         };
     }
-    let cands = candidates(&word.val, names);
+    let mut cands = candidates(&word.val, names);
     if cands.len() >= 2 {
-        let k = names.overloaded.get();
-        names.overloaded.set(k + 1);
-        let name = format!("{}::{}", word.val, k);
-        names.overloads.borrow_mut().insert(name.clone(), cands);
+        let name = several(&word.val, cands, names);
         return Node::Word(Word { val: name, ty: word.ty.clone() });
     }
-    Node::Word(match names.get(&word.val) {
-        Some(name) => Word { val: name.clone(), ty: word.ty.clone() },
-        None => word.clone(),
-    })
+    let val = match (cands.pop(), names.get(&word.val)) {
+        (Some(name), _) if names.modular => name,
+        (_, Some(name)) => name.clone(),
+        (_, None) if names.modular => {
+            // not in scope here.  It is not to be found by this name later
+            // either, where it is the name of what a module declares; a
+            // field that only some constructors have is, for the message
+            match names.made.get(&word.val) {
+                Some(canon) => canon.clone(),
+                None if names.data.ctor(&word.val).is_some() => modules::missing(&word.val),
+                None if names.data.field_id(&word.val).is_some() => modules::missing(&word.val),
+                None => word.val.clone(),
+            }
+        }
+        (_, None) => word.val.clone(),
+    };
+    Node::Word(Word { val, ty: word.ty.clone() })
 }
 
 fn enter<'a>(node: &'a Node, names: &mut Names, frames: &mut Vec<Frame<'a>>) -> Result<Step<'a>> {
     Ok(match node {
+        Node::Word(w) if names.modular && modules::is_mark(&w.val) => {
+            names.mark(&w.val)?;
+            Step::Return(None)
+        }
         Node::Word(w) => Step::Return(Some(rename(w, names))),
         Node::Literal(_) => Step::Return(Some(node.clone())),
         Node::Sequence(s) if s.kind == SeqKind::Seq => {
@@ -403,7 +609,7 @@ fn enter<'a>(node: &'a Node, names: &mut Names, frames: &mut Vec<Frame<'a>>) -> 
             frames.push(Frame::Pair { kind: s.kind, right: &s.right, left: None });
             Step::Enter(Some(&s.left))
         }
-        Node::Scope(s) => enter_scope(s, names.trail.len(), names, frames)?,
+        Node::Scope(s) => enter_scope(s, names.vars.trail.len(), names, frames)?,
         Node::Match(m) => next_arm(&m.arms, Vec::with_capacity(m.arms.len()), names, frames)?,
         Node::Build(b) => Step::Return(Some(names.build(b)?)),
         Node::Typed(t) => {
@@ -432,7 +638,7 @@ fn resume<'a>(
                 return Ok(Step::Enter(scope.body.as_deref()));
             }
             while next < items.len() {
-                let before = names.trail.len();
+                let before = names.vars.trail.len();
                 let pair = match items.get(next + 1) {
                     Some(after) => islet(items[next], after),
                     None => None,
@@ -444,7 +650,7 @@ fn resume<'a>(
                     let args = names.name_args(binder)?;
                     // inside the quote the word's name means that word,
                     // whatever else in its group has the same name
-                    let inside = names.trail.len();
+                    let inside = names.vars.trail.len();
                     let own = names.prenamed[&node_id(binder)].clone();
                     names.bind(&binder.args[0].val, own);
                     let binder = Some((binder, args, before));
@@ -454,6 +660,9 @@ fn resume<'a>(
                 let item = items[next];
                 next += 1;
                 match item {
+                    Node::Word(w) if names.modular && modules::is_mark(&w.val) => {
+                        names.mark(&w.val)?
+                    }
                     Node::Word(w) => out.push(rename(w, names)),
                     Node::Literal(_) => out.push(item.clone()),
                     Node::Scope(s) => {
@@ -466,7 +675,7 @@ fn resume<'a>(
                     }
                 }
             }
-            Ok(Step::Return(Some(chain(out))))
+            Ok(Step::Return(if out.is_empty() { None } else { Some(chain(out)) }))
         }
         Frame::Scope { kind, args, before } => {
             names.leave(before);
@@ -487,7 +696,8 @@ fn resume<'a>(
                 Some(Node::Scope(body)) => body,
                 _ => unreachable!("an arm is a scope"),
             };
-            out.push(Arm { ctor: arms[out.len()].ctor.clone(), body });
+            let ctor = arms[out.len()].ctor.as_ref().map(|name| names.ctor_name(name));
+            out.push(Arm { ctor, body });
             next_arm(arms, out, names, frames)
         }
     }
@@ -516,17 +726,36 @@ fn vary(node: Option<&Node>, names: &mut Names) -> Result<Option<Node>> {
 }
 
 /// The definitions of words among the statements outside all brackets:
-/// for each name, the binders, in order.  (A statement that binds a name is
-/// a block which holds the statements after it, so the program's own line
-/// is the code that runs last at each level.)
-fn definitions(node: &Node) -> HashMap<&str, Vec<&Scope>> {
-    let mut found: HashMap<&str, Vec<&Scope>> = HashMap::new();
+/// for each module (0 where there are none) and name, the binders, in
+/// order.  (A statement that binds a name is a block which holds the
+/// statements after it, so the program's own line is the code that runs
+/// last at each level.)
+fn definitions(node: &Node) -> HashMap<(usize, &str), Vec<&Scope>> {
+    let mut found: HashMap<(usize, &str), Vec<&Scope>> = HashMap::new();
+    // the modules that are open, and the one whose statements these are
+    let mut open: Vec<usize> = Vec::new();
+    let mut module = 0;
     let mut level = Some(node);
     while let Some(node) = level.take() {
         let items = flat(node);
-        for pair in items.windows(2) {
-            if let Some((_, binder)) = islet(pair[0], pair[1]) {
-                found.entry(binder.args[0].val.as_str()).or_default().push(binder);
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                Node::Word(w) if w.val.starts_with(":mod ") || w.val.starts_with(":end ") => {
+                    match modules::mark(&w.val) {
+                        Some(Mark::Mod { k, .. }) => {
+                            open.push(module);
+                            module = k;
+                        }
+                        Some(Mark::End { .. }) => module = open.pop().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if let Some(after) = items.get(i + 1) {
+                if let Some((_, binder)) = islet(item, after) {
+                    found.entry((module, binder.args[0].val.as_str())).or_default().push(binder);
+                }
             }
         }
         if let Some(Node::Scope(last)) = items.last() {
@@ -539,8 +768,9 @@ fn definitions(node: &Node) -> HashMap<&str, Vec<&Scope>> {
 }
 
 /// Brings the words that have a type declared with `#type` into scope for
-/// the whole program.  Each must be defined exactly once outside all
-/// brackets, by a definition that declares no type of its own.
+/// the whole program, or with modules for the whole of their module, when
+/// it begins.  Each must be defined exactly once by a statement of its
+/// module, by a definition that declares no type of its own.
 ///
 /// (One declaration for each name, for now.  When words of one name and
 /// different types can stand side by side, a name will be declared once for
@@ -554,13 +784,14 @@ fn declare<'d>(node: &'d Node, words: &'d [WordDecl], names: &mut Names<'d>) -> 
     }
     let mut seen = HashSet::new();
     for word in words {
-        if !seen.insert(&word.name) {
+        if !seen.insert((word.module, &word.name)) {
             return error(format!("The type of the word {} is declared twice", word.name));
         }
     }
     let defined = definitions(node);
     for word in words {
-        let binder = match defined.get(word.name.as_str()).map(|binders| binders.as_slice()) {
+        let key = (word.module, word.name.as_str());
+        let binder = match defined.get(&key).map(|binders| binders.as_slice()) {
             None | Some([]) => {
                 return error(format!(
                     "The word {} has a declared type but no definition outside all brackets",
@@ -585,22 +816,40 @@ fn declare<'d>(node: &'d Node, words: &'d [WordDecl], names: &mut Names<'d>) -> 
         names.words.insert(name.clone());
         names.prenamed.insert(node_id(binder), name.clone());
         names.declared.insert(node_id(binder), &word.ty);
-        names.bind(&word.name, name.clone());
+        if names.modular {
+            names.forward.entry(word.module).or_default().push((word.name.clone(), name.clone()));
+        } else {
+            names.bind(&word.name, name.clone());
+        }
         forward.push((name, word.ty.clone()));
     }
     Ok(forward)
 }
 
-/// Renames the program `node`.  `words` are the types declared for words;
-/// returned with the code are the new names of those words, each with its
-/// declared type, and the references that several words could be meant by.
-pub fn alphavary(
-    node: &Node,
-    data: &Data,
-    words: &[WordDecl],
-) -> Result<(Node, Vec<(String, Type)>, Overloads)> {
+/// What `alphavary` gives besides the code.
+pub struct Renamed {
+    /// the new names of the words with declared types, each with its type
+    pub forward: Vec<(String, Type)>,
+    /// the references that several words could be meant by
+    pub overloads: Overloads,
+    pub origins: Origins,
+}
+
+/// Renames the program `node`.  `words` are the types declared for words.
+/// `modular`: the program has modules, and so marks in its code; `imports`
+/// are its imports as they were written.
+pub fn alphavary<'d>(
+    node: &'d Node,
+    data: &'d Data,
+    words: &'d [WordDecl],
+    modular: bool,
+    imports: &'d [String],
+) -> Result<(Option<Node>, Renamed)> {
     let mut names = Names::new(data);
+    names.modular = modular;
+    names.imports = imports;
     let forward = declare(node, words, &mut names)?;
     let renamed = vary(Some(node), &mut names)?;
-    Ok((renamed.expect("code stays code"), forward, names.overloads.into_inner()))
+    let overloads = names.overloads.into_inner();
+    Ok((renamed, Renamed { forward, overloads, origins: names.brought.into_inner() }))
 }

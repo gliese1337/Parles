@@ -8,6 +8,7 @@
 //! left out: `cargo test --release`.
 
 use parles::vm::{load_program, run_main, Program, Stop};
+use parles::parser::Mode;
 use parles::{compile, compile_fragment};
 use std::path::Path;
 
@@ -27,9 +28,15 @@ fn compiler() -> (String, Program) {
 /// What the compiler in Parles writes for a program or a fragment, or its
 /// message.
 fn selfhosted(compiler: &Program, src: &str, fragment: bool) -> Result<String, String> {
+    selfhosted_file(compiler, src, fragment, "-")
+}
+
+/// The same for the program that is the file at `path`, from where the
+/// files it imports are looked for.
+fn selfhosted_file(compiler: &Program, src: &str, fragment: bool, path: &str) -> Result<String, String> {
     let mut out = Vec::new();
     // its arguments: its own name, the name of its input and the mode
-    let mut args = vec!["parlesc.code".to_string(), "-".to_string()];
+    let mut args = vec!["parlesc.code".to_string(), path.to_string()];
     if fragment {
         args.push("--fragment".to_string());
     }
@@ -50,6 +57,14 @@ fn native(src: &str, fragment: bool) -> Result<String, String> {
     compiled.map(|c| format!("{}\n", c.serialize())).map_err(|e| e.to_string())
 }
 
+/// The same for the program that is the file at `path`.
+fn native_file(src: &str, fragment: bool, path: &str) -> Result<String, String> {
+    let mode = if fragment { Mode::Fragment } else { Mode::Program };
+    let mut read = |path: &str| std::fs::read_to_string(path).map_err(|e| e.to_string());
+    let compiled = parles::compile_file(src, mode, path, &mut read);
+    compiled.map(|c| format!("{}\n", c.serialize())).map_err(|e| e.to_string())
+}
+
 #[test]
 fn compiles_programs_as_parlesc_does() {
     let (_, compiler) = compiler();
@@ -60,7 +75,8 @@ fn compiles_programs_as_parlesc_does() {
         for entry in std::fs::read_dir(dir.join(sub)).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().map_or(false, |e| e == "par") {
-                sources.push((std::fs::read_to_string(&path).unwrap(), fragment));
+                let name = path.to_string_lossy().into_owned();
+                sources.push((std::fs::read_to_string(&path).unwrap(), fragment, name));
             }
         }
     }
@@ -135,12 +151,71 @@ fn compiles_programs_as_parlesc_does() {
         r#"\show [n : num -> "%d" n]; \show [s : str -> s]; \main [argv argc -> print show #t; 0]"#,
         r"\f [a : num b -> 1]; \f [a b : num -> 2]; \main [argv argc -> f 1 1]",
         r#"#type show : (A num -> A str); \show ["%d"]; \show [s : str -> s]; \main [argv argc -> 0]"#,
+        // modules (see tests/modules.rs), without files
+        r#"#mod m {\a 1; #export \b [+ a]}; \main [argv argc -> print "%d" m::b 2; 0]"#,
+        r"#mod m {\a 1; #export \b [+ a]}; \main [argv argc -> m::a]",
+        r"#mod o {\k 2; #export #mod i {#export \dbl [* k]}; #export \quad [n -> i::dbl i::dbl n]}; \main [argv argc -> o::quad o::i::dbl 1]",
+        r"#mod a {#export #mod b {#export #mod c {#export \x 7}}}; #import a::b; #import a::b::c as d; \main [argv argc -> + c::x d::x]",
+        r"#mod m {#export \a 1; #export \b 2; #export #mod i {#export \c 3}}; #import m {a i}; \main [argv argc -> + a i::c]",
+        r"#mod m {#export \a 1}; #import m {zz}; \main [argv argc -> 0]",
+        r"#mod a {#export \x 1; #export #mod i {#export \y 2}}; #mod b {#import a as q; #export q::x q::i q}; \main [argv argc -> + b::x + b::i::y b::q::i::y]",
+        r"#mod m {#export nope}; \main [argv argc -> 0]",
+        r#"#mod m {#export \v [n : num -> 1]; \v 7; #export \v [s : str -> 2]}; \main [argv argc -> m::v "s"]"#,
+        r#"#mod a {#export \show [n : num -> "a%d" n]}; #mod b {#export \show [n : num -> "b%d" n]}; #import a; #import b; \main [argv argc -> print show 5; 0]"#,
+        r#"#mod a {#export \show [n : num -> "a"]}; #mod b {#export \show [n : num -> "b"]}; #mod c {#export #import a; #export #import b}; #import c; \main [argv argc -> print show 1; 0]"#,
+        r"#mod a {#export #type pt {x : num y : num}}; \main [argv argc -> \p #struct a::pt {y : 2 x : 1}; + p.a::x * 10 p.a::y]",
+        r"#mod a {#type t {leaf num}; #export \mk [leaf]}; \main [argv argc -> #match {a::leaf [n -> n]} a::mk 1]",
+        r"#mod a {#export #type t {leaf num}}; #mod b {#export #type u {leaf str}}; #import a; #import b; \main [argv argc -> 0]",
+        r"#mod a {#export #type t {leaf num}}; #type t {mine}; #import a; \main [argv argc -> 0]",
+        r#"#mod m {#type f : (A num -> A num); #export \g [f]; #export \f [+ 1]}; #type f : (A str -> A str); \f [s -> s]; \main [argv argc -> print f "s"; m::g m::f 1]"#,
+        r"#mod m {#type f : (A num -> A num); #export \f [+ 1]; \f 3}; \main [argv argc -> 0]",
+        r"#mod m {#export \main [argv argc -> 9]}; #import m; \main [argv argc -> 2]",
+        r"\main [argv argc -> 1]; \main [argv argc -> 2]; \main [s : str -> s]",
+        r"\q [#mod m {\x 1}; 1]; \main [argv argc -> 0]",
+        r"#mod m {\x 1}; #mod m {\y 2}; \main [argv argc -> 0]",
+        r"#mod m {}; #import m as; \main [argv argc -> 0]",
+        r"#mod m {#export \x 1}; \f [m::x -> 2]; \main [argv argc -> 0]",
+        r"#; #mod m {#export \x 1}; #mod n {#; #export \x 1; #export \y 2}; #; #export #mod z {\q 1}; \main [argv argc -> n::y]",
+        r"#mod m {#export \x 5}; #import m; #export x",
+        // (what a name that was imported more than once exports)
+        r"#mod a {#export \v 3}; #mod b {#export #import a; #import a}; \main [argv argc -> b::v]",
+        r"#mod a {#export \v 3}; #mod b {#import a; #export #import a}; \main [argv argc -> b::v]",
+        r"#mod b {\v 0; #export v; #mod a {#export v}; #import a}; \main [argv argc -> b::v]",
+        r"#mod b {#export \v 4; #mod a {#export v}; #import a}; \main [argv argc -> b::v]",
+        // (an import that is repeated)
+        r"#mod a {#export \f [n : num -> 1]}; #import a; \f [n : num -> 2]; #import a; \main [argv argc -> f 0]",
+        r"#mod a {#export \v 3}; #import a; \v 0; #import a; \main [argv argc -> v]",
+        r"#mod a {#export \v 3; #export \f [n : num -> 1]}; #import a {v}; \f [n : num -> 2]; #import a; \main [argv argc -> + v f 0]",
+        r"#mod a {#export \v 3; #export \v [n : num -> 1]}; #mod b {#export #import a; #import a}; \main [argv argc -> b::v 1]",
+        r"#mod a {#export #type t {c num}}; #mod b {#import a; #export #import a}; \main [argv argc -> #match {b::c [n -> n]} b::c 5]",
+        r"#mod a {#export \f [n : num -> 1]}; #mod b {#import a; \f [n : num -> 2]; #export #import a; #export \g [f 0]}; \main [argv argc -> + b::g * 10 b::f 0]",
+        r"#mod a {#export \v 3}; #mod b {#import a; \v 0; #export #import a}; \main [argv argc -> b::v]",
+        r"#mod a {#export \v [n : num -> 1]}; #mod b {#export #import a; #export \v [n : num -> 2]; #import a; #export \w [v 5]}; \main [argv argc -> + b::w * 10 b::v 5]",
+        r"#mod b {#export \v [n : num -> 1]; #mod d {#export v}; #export \v [n : num -> 2]; #import d}; \main [argv argc -> b::v 5]",
+        r"#mod a {#export \v 3; #export \v [n : num -> 1]}; #mod b {#import a; #export v; \v [n : num -> 8]; #mod d {#export v}; #export #import d; #export v}; \main [argv argc -> b::v 1]",
+        r"#mod b {\v 0; #mod a {#export v}; #import a}; \main [argv argc -> b::v]",
+        r"#mod a {#export \v 3}; #mod b {#import a; #export v; #import a {v}}; \main [argv argc -> b::v]",
+        r"#mod a {#export \v 3}; #mod b {#export #import a; \v 0; #import a}; \main [argv argc -> b::v]",
+        r"#mod a {#export \v 3}; #mod c {#export \v [n : num -> 1]}; #mod b {#export #import a; #import c; #import a}; \main [argv argc -> b::v]",
+        r"#mod a {#export \v [n : num -> 1]}; #mod b {#export #import a; #import a}; \main [argv argc -> b::v 5]",
+        r"#mod a {#export \v [n : num -> 1]}; #mod b {#export #import a; \v 0; #import a}; \main [argv argc -> b::v 5]",
+        r"#mod a {#export \v [n : num -> 1]}; #mod b {#import a; #export v; \v 0; #import a}; \main [argv argc -> b::v 5]",
+        r#"#mod a {#export \show [s : str -> 1]; #mod c {#export show}; #import c}; \main [argv argc -> a::show "s"]"#,
+        r#"#mod a {\show [s : str -> 1]; #export \show [n : num -> 2]; #mod c {#export show}; #import c}; \main [argv argc -> a::show "s"]"#,
+        r"#mod a {\show [s : str -> 1]; #export \show [n : num -> 2]; #mod c {#export show}; #import c}; \main [argv argc -> a::show 1]",
+        r#"#mod a {\show [s : str -> 1]; \show [n : num -> 2]; #mod c {#export show}; #export #import c}; \main [argv argc -> + a::show 1 a::show "s"]"#,
     ];
     for src in programs {
         assert_eq!(selfhosted(&compiler, src, false), native(src, false), "{}", src);
     }
-    for (src, fragment) in &sources {
-        assert_eq!(selfhosted(&compiler, src, *fragment), native(src, *fragment), "{}", src);
+    // (each is the file it is, so that the files it imports are found)
+    for (src, fragment, path) in &sources {
+        assert_eq!(
+            selfhosted_file(&compiler, src, *fragment, path),
+            native_file(src, *fragment, path),
+            "{}",
+            src
+        );
     }
     // fragments, which are also compared as programs: most of them leave
     // something on the stack, and are rejected for it

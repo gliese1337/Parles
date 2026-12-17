@@ -25,6 +25,8 @@ fn main() {
     if fragment {
         args.remove(0);
     }
+    // the files that the program imports are looked for from where it is
+    let path = args.first().cloned().unwrap_or_default();
     let source = match args.as_slice() {
         [] => {
             let mut source = String::new();
@@ -45,8 +47,9 @@ fn main() {
             exit(1);
         }
     };
-    let compiled =
-        if fragment { parles::compile_fragment(&source) } else { parles::compile(&source) };
+    let mode = if fragment { parles::parser::Mode::Fragment } else { parles::parser::Mode::Program };
+    let mut loader = |path: &str| std::fs::read_to_string(path).map_err(|e| e.to_string());
+    let compiled = parles::compile_file(&source, mode, &path, &mut loader);
     match compiled {
         Ok(compiled) => {
             let text = compiled.serialize();

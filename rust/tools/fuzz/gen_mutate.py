@@ -4,12 +4,12 @@ messages.  This is the generator that found the mistakes the others missed.
 
     python3 gen_mutate.py COUNT SEED [GROUP... | --seeds FILE] > programs.txt
 
-GROUP names one of the sets of seed programs below (default: all of them but `structure` and
-`init`); --seeds FILE takes the seed programs from FILE, one per line.  The seeds of `structure`
-and of `init` are programs, with a `main`, and so are what is made of them; all the others are
-fragments, for `parlesc --fragment`.  The compiler runs the statements of a program that are
-outside all brackets, and a mutation can make one that never ends: give the compiler a time
-limit, as `rundiff.py`, `selfdiff.py` and `run_programs.py` do.  When working on a part of the
+GROUP names one of the sets of seed programs below (default: all of them but `structure`,
+`init` and `modules`); --seeds FILE takes the seed programs from FILE, one per line.  The seeds of
+`structure`, `init` and `modules` are programs, with a `main`, and so are what is made of them; all
+the others are fragments, for `parlesc --fragment`.  The compiler runs the statements of a program
+that are outside all brackets, and a mutation can make one that never ends: give the compiler a
+time limit, as `rundiff.py`, `selfdiff.py` and `run_programs.py` do.  When working on a part of the
 checker, write a dozen
 programs about it, with the variations that matter, and mutate those.  One program per line;
 pipe through `sort -u` to drop repeats."""
@@ -416,7 +416,8 @@ print a print b \a \b "top" "second"
 \f [1] ; drop f ; \g [f] ; ; \x g ; \main [argv argc -> call kept.at 0 ; x] ; \kept #[[x]]
 ''',
     # programs whose statements outside all brackets do some work, which the compiler runs:
-    # values of every kind made there and used by main, and everything that can stop it
+    # values of every kind made there and used by main, and everything that can stop it; and
+    # (the last two dozen) what main cannot reach, or can reach but no code that is left refers to
     'init': r'''
 \sq [n -> * n n] ; \table #[sq 1 sq 2 sq 3] ; \main [argv argc -> table.at 2]
 #type (list 'a) {nil | cons 'a (list 'a)} ; \upto [n -> if < n 1 [nil] [cons n upto - n 1]] ; \xs upto 5 ; \sum [acc -> #match {nil [acc] | cons [h t -> sum + acc h t]}] ; \main [argv argc -> sum 0 xs]
@@ -482,11 +483,115 @@ print a print b \a \b "top" "second"
 \v #[1 2 3] ; \c iter v ; \r \x \k next c ; \r2 \x2 \k2 next iter #[1 2 3] ; \same = r r2 ; \mc #{r "one"} ; \s mc.get r2 ; \main [argv argc -> if same [length s] [9]]
 #type (list 'a) {nil | cons 'a (list 'a)} ; \rep [n acc -> if < n 1 [acc] [rep - n 1 cons 0 acc]] ; \a rep 30 nil ; \b rep 30 nil ; \e = a b ; \d = a cons 0 b ; \main [argv argc -> if and e not d [0] [1]]
 \t #(1 #[2 3] #{4 "five"}) ; \u #(1 #[2 3] #{4 "five"}) ; \e = t u ; \ne = t #(1 #[2 3] #{4 "six"}) ; \main [argv argc -> if e [if ne [2] [0]] [1]]
+\tmp #[1 2 3] ; \helper [* 2] ; \n helper size tmp ; \unused [x -> helper x] ; \main [argv argc -> n]
+\k 5 ; \mk [[+ k]] ; \dead [mk] ; \main [argv argc -> call mk 1]
+\k 5 ; \j 7 ; \mk [n -> [m -> + k + n m]] ; \other [n -> [m -> + j + n m]] ; \main [argv argc -> call (mk 1) 2]
+\helper [* 3] ; \outer [n -> \inner [m -> + n m] ; \dead [m -> * n helper m] ; [inner 1]] ; \f outer 10 ; \main [argv argc -> call f]
+\a 1 ; \b 2 ; \fs #[[a] [b]] ; \gs #[[+ a b]] ; \pick [i -> call fs.at i] ; \main [argv argc -> pick 1]
+\a 1 ; \b 2 ; \fa [a] ; \fb [b] ; \m #{1 [fa] 2 [fb]} ; \dead #{3 [+ fa fb]} ; \main [argv argc -> call m.get 2]
+#type even : (A num -> A bool) ; \odd [n -> if = n 0 [#f] [even - n 1]] ; \spare [n -> odd n] ; \even [n -> if = n 0 [#t] [odd - n 1]] ; \main [argv argc -> if even 10 [0] [1]]
+\x 1 ; \y 2 ; \z 3 ; \f [g : (A -> A num) -> g] ; \main [argv argc -> f [+ x f [z]]]
+\mk [a -> \b * a 2 ; \c * a 3 ; \use-b [b] ; \use-c [c] ; [use-b]] ; \f mk 5 ; \g mk 7 ; \main [argv argc -> + call f call g]
+\mk [a -> [b -> [c -> [d -> + a d]]]] ; \f call (call (mk 1) 2) 3 ; \g call (mk 5) 6 ; \main [argv argc -> call f 10]
+\v #[1 2 3] ; \w #[4 5 6] ; \sum [c acc -> if done c [acc] [next c | {k x rest -> sum rest + acc x}]] ; \tv sum iter v 0 ; \both [+ sum iter v 0 sum iter w 0] ; \main [argv argc -> tv]
+\lim 3 ; \go [n acc -> if < n 1 [acc] [go - n 1 (call [+ n] acc)]] ; \t go lim 0 ; \again [go lim 0] ; \main [argv argc -> t]
+\twice [f : (A -> A) -> f f] ; \x twice [+ 1] 0 ; \inc [+ x] ; \dec [- x] ; \main [argv argc -> inc argc]
+\a 10 ; \p [a] ; \q [p] ; \r [q] ; \s [r] ; \t [* 2 a] ; \main [argv argc -> s]
+\a 10 ; \late [early] ; \early [a] ; \main [argv argc -> 0]
+\self [n -> if < n 1 [0] [self - n 1]] ; \x self 3 ; \main [argv argc -> if > argc 5 [x] [main argv + argc 1]]
+\k 2 ; \j 3 ; \fs #[[+ k] [* k]] ; \gs #[[- j]] ; \app [x i -> if < i size fs [app (call fs.at i x) + i 1] [x]] ; \main [argv argc -> app 5 0]
+\o [n -> \i [m -> \j [l -> + n + m l] ; \dead [l -> * n * m l] ; j] ; i] ; \v o 1 2 3 ; \w [o 4 5 6] ; \main [argv argc -> + v w]
+#mod m { \hidden 5 ; #export \get [hidden] ; #export \other [* hidden 2] ; \unused [+ hidden 1] } ; \main [argv argc -> m::get]
+\area [r -> * r r] ; \area [w : str -> length w] ; \x + area 3 area "ab" ; \main [argv argc -> area "abc"]
+\n 100 ; \keep [x -> [y -> + x y]] ; \go [i acc -> if < i 1 [acc] [go - i 1 call (keep i) acc]] ; \t go n 0 ; \main [argv argc -> % t 256]
+\mk [n -> \a + n 1 ; \b + n 2 ; #[[a] [b]]] ; \v mk 1 ; \first v.at 0 ; \main [argv argc -> call first]
+\a 1 ; \b 2 ; \t #([a] 1) ; \u #([b] 2) ; \main [argv argc -> call t.#0]
+''',
+    # programs with modules: what #mod, #export and #import do to names, the names written
+    # module::name, and the one main of a program (programs, like `structure`; none of them
+    # imports a file)
+    'modules': r'''
+#mod m { #export nope }; \main [argv argc -> 0]
+#mod m { \main [argv argc -> 9] }; \main [argv argc -> 2]
+#mod m { #export \main [argv argc -> 9] }; #import m;
+#mod m { #type even : (A num -> A bool); #export \odd [n -> if = n 0 [#f] [even - n 1]]; \k 3; #export \even [n -> if = n 0 [#t] [odd - n 1]] }; \main [argv argc -> print "%d" if m::even 10 [1] [0]; 0]
+#mod m { #export \x 1 }; \f [m::x -> 2]; \main [argv argc -> 0]
+#export \x 1; #export x; \main [argv argc -> print "%d" x; 0]
+#mod m { #export \a \b /% 17 5; \c \d /% 9 2 }; \main [argv argc -> print "%d %d" m::b m::a; print "%d" m::c; 0]
+#mod m { #export \v 1; #export \v [+ 1] }; #import m; \main [argv argc -> print "%d" v 1; print "%d" m::v 5; 0]
+#mod m { #export \v [+ 1]; #export \v 7 }; #import m; \main [argv argc -> print "%d" v; 0]
+#mod m { #export \f [n : num -> 1]; \f [s : str -> 2]; #export \g [f "s"] }; \main [argv argc -> print "%d" m::g; print "%d" m::f "s"; 0]
+#import; \main [argv argc -> 0]
+#mod { \x 1 }; \main [argv argc -> 0]
+#mod m { #type t {a num} }; #mod n { #type t {a str}; #export \f [a "s"] }; #type t {a bool}; \main [argv argc -> \x n::f; \y a #t; 0]
+#type f : (A num -> A num); #mod m { #export \g [f] }; \f [+ 1]; \main [argv argc -> print "%d" m::g 1; 0]
+#mod m { #export #type t {a num} }; \f [x : m::t -> 1]; \g [x : t -> 1]; \main [argv argc -> 0]
+#mod m { #type f : (A num -> A num); \f [+ 1] }; #type f : (A str -> A str); \f [s -> s]; \main [argv argc -> print f "ok"; 0]
+#mod m { #type f : (A num -> A num); #export \f [+ 1]; \f 3 }; \main [argv argc -> 0]
+#mod m { \x 1 } \y 2; \main [argv argc -> 0]
+\q [ #mod m { \x 1 }; 1]; \main [argv argc -> 0]
+#mod m { \x 1 \main [argv argc -> 0]
+#mod m { \x 1 }; #mod m { \y 2 }; \main [argv argc -> 0]
+#mod m { #export \x 1 }; \m::y 2; \main [argv argc -> 0]
+#mod m { #export \v [n : num -> 1]; \v 7; #export \v [s : str -> 2] }; \main [argv argc -> print "%d" m::v "s"; print "%d" m::v 5; 0]
+#mod m { #export \v [n : num -> 1]; #export \v [s : str -> 2] }; \main [argv argc -> print "%d" m::v "s"; print "%d" m::v 5; 0]
+#mod geom { #export #type shape {circle r : num | rect w : num h : num}; #type area : (A shape -> A num); \pi100 314; #export #mod fmt { #export \show [s -> "area %d" area s]; }; #export \area [s -> #match { circle [r -> / (* pi100 * r r) 100] | rect [h w -> * w h] } s]; }; \main [argv argc -> \c geom::circle 2; print geom::fmt::show c; print "%d" c.geom::area; print "%d" geom::area geom::rect 3 4; 0]
+#mod m { \a 1; #export \b [+ a] }; \main [argv argc -> print "%d" m::b 2; 0]
+#mod a { #export \show [n : num -> "a%d" n] }; #mod b { #export \show [n : num -> "b%d" n] }; #import a; #import b; \main [argv argc -> print show 5; 0]
+#mod a { #export \show [n : num -> "a%d" n] }; #mod b { #export \show [n : num -> "b%d" n] }; #import a; #import b; \main [argv argc -> print a::show 5; print b::show 6; 0]
+#mod a { #export \show [n : num -> "a%d" n] }; #import a; \show [n : num -> "mine%d" n]; \main [argv argc -> print show 5; 0]
+#mod a { #export #type t {leaf num} }; #mod b { #export #type u {leaf str} }; #import a; #import b; \main [argv argc -> 0]
+#mod a { #export #type t {leaf num} }; #mod b { #export #type t {node str} }; #import a; #import b; \main [argv argc -> 0]
+#mod a { #export #type t {leaf n : num} }; #mod b { #export #type u {node n : str} }; #import a; #import b; \main [argv argc -> print "%d" (leaf 3).n; print (node "s").n; 0]
+#mod a { #type t {leaf num}; #export \mk [leaf]; #export \un [x -> #match {leaf [n -> n]} x] }; \main [argv argc -> print "%d" a::un a::mk 7; 0]
+#mod a { #type t {leaf num}; #export \mk [leaf] }; \main [argv argc -> \x a::leaf 1; 0]
+#mod a { #type t {leaf num}; #export \mk [leaf] }; \main [argv argc -> \x : a::t a::mk 1; 0]
+#mod a { #export #type t {leaf num} }; \main [argv argc -> \x : a::t a::leaf 1; #match { a::leaf [n -> print "%d" n] } x; 0]
+#mod m { \a 1; #export \b [+ a] }; \main [argv argc -> print "%d" m::a; 0]
+#mod a { #export #type pt {x : num y : num} }; \main [argv argc -> \p #struct a::pt {y : 2 x : 1}; print "%d" p.a::x; 0]
+#mod a { #export #type t {leaf num} }; \main [argv argc -> \x : a::t a::leaf "s"; 0]
+#mod m { \a 1; #export \b [+ a] }; \main [argv argc -> print "%d" b 2; 0]
+#mod m { \a 1; #export \b [+ a] }; #import m; \main [argv argc -> print "%d" b 2; 0]
+#mod m { \a 1; #export \b [+ a] }; #import m as q; \main [argv argc -> print "%d" q::b 2; print "%d" m::b 3; 0]
+\k 10; #mod m { #export \b [+ k] }; \main [argv argc -> print "%d" m::b 2; 0]
+#mod o { #export #mod i { #export \w [n -> * n 2] }; #mod h { #export \z 1 } }; \main [argv argc -> print "%d" o::i::w 4; 0]
+#mod o { #export #mod i { #export \w [n -> * n 2] }; #mod h { #export \z 1 } }; \main [argv argc -> print "%d" o::h::z; 0]
+#mod a { #export \show [n : num -> "%d" n] }; #mod b { #export \show [s : str -> "<%s>" s] }; #import a; #import b; \main [argv argc -> print show 5; print show "x"; 0]
+#mod a { #export \f [n : num -> + n 1] ; #export \g [f] } ; #mod b { #import a { g } ; #export g ; #export \h [g g] } ; \main [argv argc -> print "%d" b::h 1 ; b::g 0]
+#mod a { #export #type t { leaf n : num | node l : t r : t } ; #export \size [#match { leaf [n -> 1] | node [l r -> + size l size r] }] } ; #import a { t leaf node size } ; \main [argv argc -> size node leaf 1 leaf 2]
+#mod a { #export #type ( box 'a ) { box v : 'a } ; #export \unbox [b -> b.v] } ; #import a as q ; \main [argv argc -> q::unbox q::box 3]
+#mod a { #export #mod b { #export #mod c { #export \x 7 } } } ; #import a::b ; #import a::b::c as d ; \main [argv argc -> + c::x d::x]
+#mod a { #export \x 1 } ; #mod b { #export #import a } ; #mod c { #export #import b as bb } ; \main [argv argc -> + b::x c::bb::x]
+#mod a { #export \show [n : num -> "a"] } ; #mod b { #export \show [n : num -> "b"] } ; #mod c { #export #import a ; #export #import b } ; #import c ; \main [argv argc -> print show 1 ; 0]
+#mod a { #export \show [n : num -> "a"] } ; #mod b { #export \show [s : str -> s] } ; #mod c { #import a ; #import b ; #export show } ; \main [argv argc -> print c::show 1 ; print c::show "x" ; 0]
+#mod a { #export \v 5 } ; #import a ; \v [+ 1] ; #import a as z ; \main [argv argc -> v z::v]
+#mod a { #export \v 5 } ; \v [+ 1] ; #import a ; \main [argv argc -> v]
+#mod m { #export #type pt { x : num y : num } ; #export \origin pt 0 0 } ; \main [argv argc -> \p #struct m::pt { x : 3 y : 4 } ; + p.m::x m::origin.m::y]
+#mod m { #type secret { mk num } ; #export \make [mk] ; #export \open [#match { mk [n -> n] }] } ; \main [argv argc -> m::open m::make 9]
+#mod m { #export #type t { a | b } } ; #import m ; #type t2 { a2 | b2 } ; \f [#match { a [1] | b [2] }] ; \main [argv argc -> f a]
+#mod m { #export #type t { a | b } } ; #type t { c | d } ; \f [x : t -> 1] ; \g [x : m::t -> 2] ; \main [argv argc -> + f c g m::a]
+#mod m { #type f : ( A num -> A num ) ; #export \g [f] ; #export \f [+ 1] } ; #type f : ( A str -> A str ) ; \f [s -> s] ; \main [argv argc -> print f "s" ; m::g m::f 1]
+#mod o { \k 2 ; #export #mod i { #export \dbl [* k] } ; #export \quad [n -> i::dbl i::dbl n] } ; \main [argv argc -> o::quad o::i::dbl 1]
+\k 3 ; #mod m { #export \f [+ k] ; \k 10 ; #export \g [+ k] } ; \main [argv argc -> + m::f 0 m::g 0]
+#mod m { #export \a 1 ; \b 2 ; #export a b } ; #import m { a b } ; \main [argv argc -> + a b]
+#mod m { #export \a 1 } ; #import m { a } as n ; #import n ; #export n ; \main [argv argc -> + a n::a]
+#mod m { #export \size [s : str -> length s] } ; #import m ; \main [argv argc -> + size "abc" size #[ 1 2 ]]
+#mod m { #export #type w { w n : num } } ; #import m ; \main [argv argc -> ( w 5 ) . n]
+#export \main [argv argc -> 0] ; #export main
+#mod m { } ; #mod n { #import m ; #export m } ; \main [argv argc -> 0]
+#mod m { #export \f [1] } ; #export #mod n { #export #import m as mm } ; \x n::mm::f ; \main [argv argc -> x]
+#mod m { #export \f [n : num -> n] ; #export \f [s : str -> 0] } ; #import m as a ; #import m as b ; #import a ; #import b ; \main [argv argc -> + f 1 f "s"]
+#mod a { #export \v 3 } ; #mod b { #export #import a ; #import a } ; \main [argv argc -> b::v]
+#mod b { \v 0 ; #export v ; #mod a { #export v } ; #import a } ; \main [argv argc -> b::v]
+#mod a { #export \v [n : num -> 1] } ; #mod b { #export #import a ; \v 0 ; #import a } ; \main [argv argc -> b::v 5]
+#mod a { #export \v [n : num -> 1] } ; #mod b { #import a ; #export v ; \v 0 ; #import a ; #export \w v } ; \main [argv argc -> b::w]
+#mod a { #export \f [n : num -> 1] ; #export \v 3 } ; #import a ; \f [n : num -> 2] ; \v 0 ; #import a ; \main [argv argc -> + v f 0]
+#mod a { #export \f [n : num -> 1] ; #export #type t { c num } } ; #mod b { #import a ; \f [n : num -> 2] ; #export #import a ; #export \g [f 0] } ; \main [argv argc -> + b::g #match { b::c [n -> n] } b::c 5]
 ''',
 }
 
 # the groups whose seeds are programs and not fragments
-PROGRAMS = ('structure', 'init')
+PROGRAMS = ('structure', 'init', 'modules')
 
 def main(argv):
     if len(argv) < 2: sys.exit(__doc__)
@@ -498,7 +603,9 @@ def main(argv):
             if group not in SEEDS: sys.exit('no group %s; the groups are %s' % (group, ', '.join(SEEDS)))
         groups = rest or [group for group in SEEDS if group not in PROGRAMS]
         seeds = [line for group in groups for line in SEEDS[group].strip().split('\n')]
-    token = re.compile(r'"[^"]*"|#;|#[\[({]|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
+    # (a word may have `::` in it, between two of its parts)
+    word = r'[^\s\[\]{}()\\!|:;."]+'
+    token = re.compile(r'"[^"]*"|#;|#[\[({]|[\[\]{}()\\!|:;.]|' + word + '(?:::' + word + ')*')
     corpus = [token.findall(s) for s in seeds]
     vocab = sorted({t for c in corpus for t in c}) + ['[', ']', ';', '\\', '->', 'call', 'if', 'dup', 'drop', 'swap', '1', '#t']
     for _ in range(count):

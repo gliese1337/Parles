@@ -173,6 +173,55 @@ fn closures_and_their_environments() {
     );
 }
 
+/// A variable that none of the code which is left refers to is written
+/// without its value, and what only it held is not in the program.
+#[test]
+fn variables_that_nothing_refers_to() {
+    // helper is in the environment because unused refers to it; but unused
+    // cannot be called any more, so neither can helper
+    let src = r"\tmp #[1 2 3]; \helper [* 2]; \n helper size tmp; \unused [x -> helper x];
+                \main [argv argc -> n]";
+    assert_eq!(values(src), ["e 1 0 - #6", "o c 0 1"]);
+    assert_eq!(text(src).lines().filter(|line| line.starts_with('q')).count(), 2);
+    // a variable that is referred to only by code which a closure that is
+    // left can make
+    assert_eq!(
+        values(r"\k 5; \j 7; \mk [n -> [m -> + k + n m]]; \other [n -> [m -> + j + n m]];
+                 \main [argv argc -> call (mk 1) 2]"),
+        ["e 1 0 #5 - @0", "o c 1 1", "o c 2 1"]
+    );
+    // the environment of a call stays where it is among the links, with
+    // the variables that are still referred to: dead, and helper with it,
+    // are not
+    assert_eq!(
+        values(r"\helper [* 3]; \outer [n -> \inner [m -> + n m]; \dead [m -> * n helper m]; [inner 1]];
+                 \f outer 10; \main [argv argc -> call f]"),
+        ["e 1 0 - @1", "e 2 1 #10 @0", "o c 0 2", "o c 1 2", "o c 2 1"]
+    );
+    // values in a vector that is referred to are all kept, the closures
+    // among them too, whether or not they are called
+    assert_eq!(
+        values(r"\a 1; \b 2; \fs #[[a] [b]]; \main [argv argc -> call fs.at 0]"),
+        ["e 1 0 #1 #2 @2", "o c 1 1", "o c 0 1", "o v @0 @1", "o c 2 1"]
+    );
+    // what was only worked with before main leaves nothing: neither the
+    // loop nor the closures it made
+    let src = r"\lim 3; \go [n acc -> if < n 1 [acc] [go - n 1 (call [+ n] acc)]]; \t go lim 0;
+                \again [go lim 0]; \main [argv argc -> t]";
+    assert_eq!(values(src), ["e 1 0 - - #6", "o c 0 1"]);
+    // and the program does what it did
+    for (src, status) in [
+        (r"\a 10; \p [a]; \q [p]; \r [q]; \s [r]; \t [* 2 a]; \main [argv argc -> s]", 10),
+        (r"\mk [a -> [b -> [c -> [d -> + a d]]]]; \f call (call (mk 1) 2) 3; \g call (mk 5) 6;
+           \main [argv argc -> call f 10]", 11),
+    ] {
+        let program = load_program(&text(src)).expect("what the compiler writes loads");
+        let args = vec!["prog".to_string()];
+        let ended = run_main(&program, &args, &mut "".as_bytes(), &mut Vec::new());
+        assert_eq!(ended, Ok(status), "{}", src);
+    }
+}
+
 /// Whatever would stop a program before main stops the compiler.
 #[test]
 fn what_stops_the_compiler() {

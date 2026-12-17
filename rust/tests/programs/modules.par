@@ -1,0 +1,30 @@
+#; "Modules: #mod, #export, #import, and the names written module::name."
+
+#mod counter {
+    \start 10;                              #; "not exported"
+    #export \next [n -> + n 1];
+    #export \first next start;
+    #export #mod deep {
+        #export \twice [n -> counter-step counter-step n];
+        \counter-step [+ start];
+    };
+};
+
+#import "lib/text.par";                     #; "show, describe, area, g::..."
+#import "lib/geom.par" {circle rect};       #; "only these two"
+#import counter as c;
+
+#; "a word of the program's own with the name of an imported one: which is
+    meant depends on what it is given"
+\show [s : str -> "the string %s" s];
+
+\main [argv argc ->
+    print "%d" counter::first;
+    print "%d" c::next 1;
+    print "%d" counter::deep::twice 1;
+    print show 5;
+    print show "five";
+    print describe circle 2;
+    print "%d" area rect 3 4;
+    print g::fmt::show g::rect 1 1;
+    0]

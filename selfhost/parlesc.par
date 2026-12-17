@@ -42,7 +42,7 @@
     another word of that name, not the only one"
 \builtin-names #{
     "+" #t  "-" #t  "*" #t  "/" #t  "%%" #t  "/%%" #t  "<" #t  ">" #t  "=" #t  "not" #t  "and" #t  "or" #t
-    "#t" #t  "#f" #t  "if" #t  "swap" #t  "dup" #t  "call" #t  "drop" #t  "print" #t  "read" #t
+    "#t" #t  "#f" #t  "if" #t  "swap" #t  "dup" #t  "call" #t  "drop" #t  "print" #t  "read" #t  "read-file" #t
     "length" #t  "char-at" #t  "fail" #t  "slice" #t  "at" #t  "get" #t  "has" #t  "put" #t
     "done" #t  "next" #t  "size" #t  "iter" #t};
 #; "the character that a letter after a backslash stands for in a string"
@@ -178,7 +178,12 @@
 \scan [src n i ws acc ->
     if < i n [scan-char src n i ws acc src.char-at i] [rev flush src ws i acc]];
 \scan-char [src n i ws acc c ->
-    if breaks.has c [
+    #; "two colons with a word on each side are part of one word,
+        module::name; any other colon declares a type"
+    if (if and (= c 58) > ws -1
+            [if < (+ i 2) n [and (= 58 src.char-at + i 1) not breaks.has src.char-at + i 2] [#f]] [#f])
+        [scan src n + i 2 ws acc]
+    [if breaks.has c [
         if = c 34 [scan-str src n + i 1 + i 1 "" none flush src ws i acc] [
             #match {
                 none [scan src n + i 1 -1 flush src ws i acc]
@@ -190,7 +195,7 @@
     ] [
         #; "λ where a word would begin is the operator"
         if and = c 955 < ws 0 [scan src n + i 1 -1 cons t-lam acc]
-                              [scan src n + i 1 (if < ws 0 [i] [ws]) acc]]];
+                              [scan src n + i 1 (if < ws 0 [i] [ws]) acc]]]];
 #; "in a string: seg is where the text not yet taken starts, text what was
     taken, bad the first thing found wrong"
 \scan-str [src n i seg text bad acc ->
@@ -262,12 +267,35 @@
 \skip-braces [toks otherwise ->
     if head-is t-ob toks [then-typed skip-open toks] [skip-typed otherwise]];
 
+\is-str [#match {t-str [s -> #t] | #else [o -> #f]}];
+#; "what follows an import, after the #import"
+\skip-import [toks ->
+    if (#match {cons [t more -> or (is-word t) is-str t] | nil [#f]} toks) [
+        \more tail toks;
+        #match {
+            ok [m2 ->
+                ok if and (head-is (t-word "as") m2)
+                        (#match {cons [t3 m3 -> is-word t3] | nil [#f]} tail m2) [tail tail m2] [m2]]
+          | err [m -> err m]
+        } if head-is t-ob more [skip-open more] [ok more]
+    ] [ok toks]];
 #; "what follows the node or the operator that toks begins with"
 \skip-node [#match {
     nil [err "Nothing to comment out: '#;' before 'EOF'"]
   | cons [t rest -> #match {
         t-word [w ->
-            if or = w "#type" = w "#struct" [
+            #; "a module goes as a whole, and so does an import; #export goes
+                with the module, the import or the declaration it is written
+                before, and before anything else alone"
+            if = w "#mod" [
+                if (#match {cons [t2 rest2 -> and (is-word t2) head-is t-ob rest2] | nil [#f]} rest)
+                    [skip-open tail rest] [ok rest]]
+            [if = w "#import" [skip-import rest]
+            [if = w "#export" [
+                if (#match {
+                        cons [t2 rest2 -> or (= t2 t-word "#mod") or (= t2 t-word "#import") = t2 t-word "#type"]
+                      | nil [#f]} rest) [skip-node rest] [ok rest]]
+            [if or = w "#type" = w "#struct" [
                 #match {
                     cons [t2 rest2 ->
                         if is-word t2 [
@@ -279,7 +307,7 @@
                         ] [skip-typed rest]]]
                   | nil [skip-typed rest]
                 } rest
-            ] [if and = w "#match" head-is t-ob rest [then-typed skip-open rest] [skip-typed rest]]]
+            ] [if and = w "#match" head-is t-ob rest [then-typed skip-open rest] [skip-typed rest]]]]]]
       | t-num [v -> skip-typed rest]
       | t-str [s -> skip-typed rest]
       | t-bad [m -> skip-typed rest]
@@ -308,6 +336,502 @@
     nil [rev out]
   | cons [t rest -> if = t t-comment [skip-nodes 1 out rest] [strip (cons t out) rest]]}];
 \strip-comments [toks -> if among t-comment toks [strip nil toks] [toks]];
+
+#; "---------------------------------------------------------------- modules
+    (modules.rs)
+
+    A module is a matter of names.  The statements of #mod m { ... } are
+    statements of the program, where they are written; inside the braces a
+    binding has its plain name, after them an exported one is m::name and
+    the others have none.  A file that is imported is a module whose braces
+    are the file.
+
+    Here, on tokens and before the parser, the braces are taken away, the
+    files that are imported are read and put in front of the program, each
+    once and before the files that import it, and the module statements
+    become marks: statements of one word that begins with a colon.
+
+        :mod k canon            module number k begins; what it declares
+                                has names that begin with canon
+        :decl t+name c-name ..  the types, constructors and fields that it
+                                declares, exported (+) or not (-)
+        :end k name bits ..     it ends; for each name its statements bind
+                                and export, a bit for each binding
+        :use n dst x origin * | = name ..
+                                what module n exports comes into scope with
+                                dst before each name: all of it, or what is
+                                listed; x: exported from here (+) or not;
+                                origin: the number of the import, or 0
+        :export key ..          the names listed are exported under their
+                                last part
+
+    A name that a mark lists has a ! after it once something of that name
+    has been found.  The marks are acted on where names are looked up: by
+    the parser for the names of types, and where variables are renamed for
+    words and for what declarations make."
+
+#; "strings: is p what s begins with; the parts between spaces are
+    split-words; where the last :: is, or -1"
+\has-prefix [p s -> if < s.length p.length [#f] [= p s.slice 0 p.length]];
+\last-sep [s i at ->
+    if < (+ i 1) s.length
+        [last-sep s (+ i 1) if and (= 58 s.char-at i) = 58 s.char-at + i 1 [i] [at]] [at]];
+\last-part [s -> \i last-sep s 0 -1; if < i 0 [s] [s.slice (+ i 2) s.length]];
+\split-sep [s i from ->
+    if < (+ i 1) s.length [
+        if and (= 58 s.char-at i) = 58 s.char-at + i 1
+            [cons (s.slice from i) split-sep s (+ i 2) + i 2] [split-sep s (+ i 1) from]
+    ] [cons (s.slice from s.length) nil]];
+\has-sep [s i ->
+    if < (+ i 1) s.length [if and (= 58 s.char-at i) = 58 s.char-at + i 1 [#t] [has-sep s + i 1]] [#f]];
+\first-part [s -> nth 0 split-sep s 0 0];
+\to-num [s i v -> if < i s.length [to-num s (+ i 1) + (* v 10) - (s.char-at i) 48] [v]];
+\is-mark [w ->
+    or (has-prefix ":mod " w) or (has-prefix ":decl" w) or (has-prefix ":end " w)
+    or (has-prefix ":use " w) has-prefix ":export " w];
+\unprefix [s -> if = s "." [""] [s]];
+
+#; "paths: the directory part of a path, with its separator; target as it
+    is from the file at from, with . and .. worked out, which is what a
+    file is known by; and the name of a file without directory and .par"
+\last-slash [s i at ->
+    if < i s.length [last-slash s (+ i 1) if or (= 47 s.char-at i) = 92 s.char-at i [i] [at]] [at]];
+\directory [p -> p.slice 0 + 1 last-slash p 0 -1];
+\split-path [s i from ->
+    if < i s.length [
+        if or (= 47 s.char-at i) = 92 s.char-at i
+            [cons (s.slice from i) split-path s (+ i 1) + i 1] [split-path s (+ i 1) from]
+    ] [cons (s.slice from i) nil]];
+\norm-parts [acc -> #match {
+    nil [rev acc]
+  | cons [p t ->
+        if = p "." [norm-parts acc t]
+        [if and (= p "..") (#match {nil [#f] | cons [l more -> and (not = l "") not = l ".."]} acc)
+            [norm-parts (tail acc) t]
+        [if and (= p "") not empty acc [norm-parts acc t]
+        [norm-parts (cons p acc) t]]]]}];
+\file-path [from goal ->
+    \joined if starts-with 47 goal [goal] [cat (directory from) goal];
+    join "/" norm-parts nil split-path joined 0 0];
+\stem [p ->
+    \fname p.slice (+ 1 last-slash p 0 -1) p.length;
+    \n fname.length;
+    if (if > n 3 [= ".par" fname.slice (- n 4) n] [#f]) [fname.slice 0 - n 4] [fname]];
+
+#; "A module that can be named: its number, and the names that can be had
+    from it if it was imported in part.  A module that a module exports,
+    by name; and a module that can be named where a file is being read:
+    what it is, whether the module that was open exports it, and the
+    number of that module."
+#type mtarget {mt-node : num  mt-only : (opt (list str))};
+#type xmod {xmod str mtarget};
+#type mvis {mvis mtarget bool num};
+#; "A module that is being read: its number, name, whether it is exported
+    and what the names of its declarations begin with; the modules that
+    could be named when it began; the modules it exports, the tokens it has
+    come to, the items of its :decl, all with the last first; for each name
+    its statements bind whether each binding is exported, the last first,
+    and those names in order, the last first; the words it declares types
+    for, the last first."
+#type mopen {
+    mo-node : num  mo-name : str  mo-x : bool  mo-canon : str
+    mo-saved : (map str (list mvis))
+    mo-xmods : (list xmod)
+    mo-out : (list tok)
+    mo-decls : (list str)
+    mo-binds : (map str (list bool))
+    mo-order : (list str)
+    mo-declared : (list str)};
+#; "a file whose reading waits for a file it imports: its tokens from the
+    import on, its path, its open modules, the innermost first, and the
+    modules that can be named there"
+#type sframe {sframe (list tok) str (list mopen) (map str (list mvis))};
+#; "what is known of the whole: the files that wait, the modules that each
+    module exports, how many modules there are, the files by path with
+    the numbers of their modules (-1 while one is read), the tokens of the
+    files that are done, the last first, the imports as they were written,
+    the last first, and the prefixes given to modules"
+#type fst {
+    fs-outer : (list sframe)
+    fs-nodes : (map num (list xmod))
+    fs-count : num
+    fs-files : (map str num)
+    fs-hoisted : (list tok)
+    fs-imports : (list str)
+    fs-canons : (map str num)};
+
+\mo-new [k name x canon mods -> mopen k name x canon mods nil nil nil #{} nil nil];
+\mo-emit [t m -> mopen m.mo-node m.mo-name m.mo-x m.mo-canon m.mo-saved m.mo-xmods (cons t m.mo-out)
+    m.mo-decls m.mo-binds m.mo-order m.mo-declared];
+\mo-xmod [xm m -> mopen m.mo-node m.mo-name m.mo-x m.mo-canon m.mo-saved (cons xm m.mo-xmods) m.mo-out
+    m.mo-decls m.mo-binds m.mo-order m.mo-declared];
+\mo-decls-add [items m -> mopen m.mo-node m.mo-name m.mo-x m.mo-canon m.mo-saved m.mo-xmods m.mo-out
+    (append items m.mo-decls) m.mo-binds m.mo-order m.mo-declared];
+\mo-bind [bname x m -> mopen m.mo-node m.mo-name m.mo-x m.mo-canon m.mo-saved m.mo-xmods m.mo-out
+    m.mo-decls (m.mo-binds.put bname cons x get-or bname nil m.mo-binds)
+    (if m.mo-binds.has bname [m.mo-order] [cons bname m.mo-order]) m.mo-declared];
+\mo-declare [dname m -> mopen m.mo-node m.mo-name m.mo-x m.mo-canon m.mo-saved m.mo-xmods m.mo-out
+    m.mo-decls m.mo-binds m.mo-order cons dname m.mo-declared];
+\mo-out-set [toks m -> mopen m.mo-node m.mo-name m.mo-x m.mo-canon m.mo-saved m.mo-xmods toks
+    m.mo-decls m.mo-binds m.mo-order m.mo-declared];
+\on-top [f -> #match {
+    nil [internal "no module is open"]
+  | cons [m t -> cons (call f m) t]}];
+\fl-emit [t opn -> on-top [m -> mo-emit t m] opn];
+\fl-mark [text opn -> fl-emit t-seq fl-emit (t-word text) opn];
+
+\fs-new-node [fs ->
+    fs.fs-count
+    fst fs.fs-outer (fs.fs-nodes.put fs.fs-count nil) (+ fs.fs-count 1) fs.fs-files fs.fs-hoisted
+        fs.fs-imports fs.fs-canons];
+\fs-node-set [k xs fs ->
+    fst fs.fs-outer (fs.fs-nodes.put k xs) fs.fs-count fs.fs-files fs.fs-hoisted fs.fs-imports fs.fs-canons];
+\fs-file-set [p k fs ->
+    fst fs.fs-outer fs.fs-nodes fs.fs-count (fs.fs-files.put p k) fs.fs-hoisted fs.fs-imports fs.fs-canons];
+\fs-outer-set [outer fs ->
+    fst outer fs.fs-nodes fs.fs-count fs.fs-files fs.fs-hoisted fs.fs-imports fs.fs-canons];
+\fs-hoist [toks fs ->
+    fst fs.fs-outer fs.fs-nodes fs.fs-count fs.fs-files (append toks fs.fs-hoisted) fs.fs-imports fs.fs-canons];
+\fs-import [what fs ->
+    fst fs.fs-outer fs.fs-nodes fs.fs-count fs.fs-files fs.fs-hoisted (cons what fs.fs-imports) fs.fs-canons];
+#; "a prefix for what a module declares that no other module has"
+\fs-canon [wanted fs ->
+    \n + 1 get-or wanted 0 fs.fs-canons;
+    \fs2 fst fs.fs-outer fs.fs-nodes fs.fs-count fs.fs-files fs.fs-hoisted fs.fs-imports
+        (fs.fs-canons.put wanted n);
+    if = n 1 [wanted fs2] [fs-canon ("%s~%d::" (wanted.slice 0 - wanted.length 2) n) fs2]];
+
+\is-module-word [w -> or = w "#mod" or = w "#export" = w "#import"];
+\tok-module-word [#match {t-word [w -> is-module-word w] | #else [o -> #f]}];
+\has-modules [#match {
+    nil [#f]
+  | cons [t more -> if tok-module-word t [#t] [has-modules more]]}];
+\word-of [#match {t-word [w -> w] | #else [o -> ""]}];
+\ends-stmt [#match {nil [#t] | cons [t more -> or (= t t-seq) = t t-cb]}];
+\shown-head [#match {nil ["EOF"] | cons [t more -> tok-show t]}];
+\depth-after [t depth ->
+    if is-some closer t [+ depth 1] [if is-closer t [if > depth 0 [- depth 1] [0]] [depth]]];
+
+#; "the module that name is in a module that can be named"
+\find-xmod [mname -> #match {
+    nil [none]
+  | cons [xm more -> #match {xmod [n tg -> if = n mname [some tg] [find-xmod mname more]]} xm]}];
+\fl-inside [mname tg fs ->
+    if (#match {none [#f] | some [names -> not among mname names]} tg.mt-only) [none]
+       [find-xmod mname get-or tg.mt-node nil fs.fs-nodes]];
+#; "The module that a path of names means, if its first name is a module
+    here; or the name that is not a module of the one before it, and that
+    one."
+#type pres {pr-none | pr-ok mtarget | pr-err str str};
+\fl-walk [parts before tg fs -> #match {
+    nil [pr-ok tg]
+  | cons [part more -> #match {
+        some [inner -> fl-walk more part inner fs]
+      | none [pr-err part before]} fl-inside part tg fs]} parts];
+\fl-path [text mods fs ->
+    \parts split-sep text 0 0;
+    #match {
+        nil [pr-none]
+      | cons [v more -> #match {mvis [tg x at -> fl-walk (tail parts) (nth 0 parts) tg fs]} v]
+    } get-or (nth 0 parts) nil mods];
+
+#; "a module can be named from here on"
+\fl-bind-mod [mname tg x opn mods ->
+    \scope (nth 0 opn).mo-node;
+    (#match {
+        nil []
+      | cons [v more -> #match {mvis [old ox at ->
+            if and (= at scope) not = old tg [syntax "Two modules are called %s in one scope" mname] []]} v]
+    } get-or mname nil mods);
+    (if x [on-top [m -> mo-xmod (xmod mname tg) m] opn] [opn])
+    mods.put mname cons (mvis tg x scope) get-or mname nil mods];
+
+#; "What a #type declares, as items of a :decl mark.  A declaration that
+    is not well formed is left to the parser: nothing is told of it, or
+    not all.  Brackets are counted, whatever their kinds."
+\decl-item [kind x iname -> "%c%c%s" kind (if x [43] [45]) iname];
+\fl-group [toks depth opn -> #match {
+    nil [nil opn]
+  | cons [t more ->
+        \d2 depth-after t depth;
+        if = d2 0 [more fl-emit t opn] [fl-group more d2 fl-emit t opn]]} toks];
+\fl-type [toks opn -> #match {
+    nil [nil opn]
+  | cons [t more ->
+        if = t t-op [fl-group toks 0 opn] [if is-word t [more fl-emit t opn] [toks opn]]]} toks];
+\fl-variants [toks x tname items first named variants depth opn -> #match {
+    nil [nil opn]
+  | cons [t more ->
+        if > depth 0 [
+            fl-variants more x tname items first named variants
+                (if is-some closer t [+ depth 1] [if is-closer t [- depth 1] [depth]]) fl-emit t opn
+        ] [if and (is-word t) head-is t-colon more [
+            \item decl-item 102 x word-of t;
+            fl-type (tail more) fl-emit t-colon fl-emit t opn; \more2; \opn2;
+            fl-variants more2 x tname (if among item items [items] [cons item items]) #f named variants 0 opn2
+        ] [if and (is-word t) first [
+            fl-variants more x tname (cons (decl-item 99 x word-of t) items) #f #t variants 0 fl-emit t opn
+        ] [if = t t-pipe [
+            fl-variants more x tname items #t named (+ variants 1) 0 fl-emit t opn
+        ] [if = t t-cb [
+            \all if and (not named) = variants 0 [cons (decl-item 99 x tname) items] [items];
+            more on-top [m -> mo-decls-add all m] fl-emit t opn
+        ] [if = t t-op [
+            fl-group toks 0 opn; \more2; \opn2;
+            fl-variants more2 x tname items #f named variants 0 opn2
+        ] [fl-variants more x tname items #f named variants (if is-some closer t [1] [0]) fl-emit t opn
+        ]]]]]]]} toks];
+\fl-decl-body [tname toks x opn -> #match {
+    nil [nil opn]
+  | cons [t more ->
+        if = t t-colon [fl-type more on-top [m -> mo-declare tname m] fl-emit t opn]
+        [if = t t-ob [fl-variants more x tname (cons (decl-item 116 x tname) nil) #t #f 0 0 fl-emit t opn]
+        [toks opn]]]} toks];
+#; "(after the #type)"
+\fl-decl [toks x opn -> #match {
+    nil [nil opn]
+  | cons [t more -> #match {
+        t-word [tname -> fl-decl-body tname more x fl-emit t opn]
+      | t-op [
+            if (#match {nil [#f] | cons [t2 more2 -> is-word t2]} more) [
+                fl-group toks 0 opn; \more3; \opn2;
+                fl-decl-body (word-of nth 0 more) more3 x opn2
+            ] [toks opn]]
+      | #else [o -> toks opn]} t]} toks];
+
+#; "A statement of code: copied, with what it binds and declares noted.
+    fresh: a declaration could stand here.  inner: a closing brace ends the
+    module."
+\fl-binder [toks x opn -> #match {
+    nil [opn]
+  | cons [t more -> if is-word t [on-top [m -> mo-bind (word-of t) x m] opn] [opn]]} toks];
+\fl-stmt [toks depth fresh x inner opn -> #match {
+    nil [nil opn]
+  | cons [t more ->
+        if tok-module-word t
+            [syntax "%s must begin a statement of its own, outside all brackets" tok-show t]
+        [if and (= t t-word "#type") and (= depth 0) fresh [
+            fl-decl more x fl-emit t opn; \more2; \opn2;
+            fl-stmt more2 depth #t x inner opn2
+        ] [if and (= t t-seq) = depth 0 [more fl-emit t opn]
+        [if and (= t t-cb) and (= depth 0) inner [toks opn]
+        [fl-stmt more (depth-after t depth) #f x inner
+            fl-emit t if and (= depth 0) or (= t t-lam) = t t-bind [fl-binder more x opn] [opn]]]]]]} toks];
+
+#; "The marks of a module that ends, and its tokens between them, the
+    last first: before whatever was there."
+\all-same [b -> #match {nil [#t] | cons [h t -> if = h b [all-same b t] [#f]]}];
+\check-declared [m -> #match {
+    nil []
+  | cons [dname t ->
+        \flags get-or dname nil m.mo-binds;
+        if (#match {nil [#t] | cons [f more -> all-same f more]} flags) [check-declared m t]
+           [syntax "The word %s has a declared type: either all that is called %s in its module is exported, or none of it"
+                dname dname]]}];
+\bits-text [#match {nil [""] | cons [f t -> cat (if f ["1"] ["0"]) bits-text t]}];
+\end-text [m -> #match {
+    nil [""]
+  | cons [bname t ->
+        \flags get-or bname nil m.mo-binds;
+        cat (if among #t flags [" %s %s" bname bits-text rev flags] [""]) end-text m t]}];
+\decl-text [m -> join " " cons ":decl" rev m.mo-decls];
+\mod-text [m -> ":mod %d %s" m.mo-node if = m.mo-canon "" ["."] [m.mo-canon]];
+\body-ended [#match {nil [nil] | cons [t more -> if = t t-seq [cons t more] [cons t-seq cons t more]]}];
+\fl-begun [m before -> cons t-seq cons (t-word decl-text m) cons t-seq cons (t-word mod-text m) before];
+\fl-finish [m before ->
+    check-declared m rev m.mo-declared;
+    cons t-seq cons (t-word ":end %d%s" m.mo-node end-text m rev m.mo-order)
+        append (body-ended m.mo-out) fl-begun m before];
+\dedup-xmods [seen -> #match {
+    nil [nil]
+  | cons [xm t -> #match {xmod [n tg ->
+        if among n seen [dedup-xmods seen t] [cons xm dedup-xmods (cons n seen) t]]} xm]}];
+
+#type ihead {ihead str bool str};
+#; "#import target [{name ...}] [as name], after the #import.  The answer
+    is the text of the target, whether it is a file, how it is shown, the
+    names, the name after as, and what follows."
+\import-names [what acc toks -> #match {
+    nil [syntax "%s: expected a name to import or '}', saw 'EOF'" what]
+  | cons [t more ->
+        if = t t-cb [(rev acc) more]
+        [if (if is-word t [not has-sep (word-of t) 0] [#f]) [import-names what (cons (word-of t) acc) more]
+        [syntax "%s: expected a name to import or '}', saw '%s'" what tok-show t]]]} toks];
+\import-head [toks ->
+    (#match {
+        cons [t more -> #match {
+            t-word [w -> if starts-with 35 w [none] [some ihead w #f w]]
+          | t-str [s -> some ihead s #t "\"%s\"" s]
+          | #else [o -> none]} t]
+      | nil [none]} toks); \head;
+    #match {
+        none [syntax "#import: expected the name of a module, or of a file as a string, saw '%s'"
+                shown-head toks]
+      | some [h -> #match {ihead [text isfile shown ->
+            \what "#import %s" shown;
+            \more tail toks;
+            (if head-is t-ob more [import-names what nil tail more; \names; \more2; (some names) more2]
+                                  [none more]); \only; \more3;
+            (if head-is (t-word "as") more3 [
+                \more4 tail more3;
+                if (#match {
+                        cons [t more5 -> if is-word t [and (not has-sep (word-of t) 0) not starts-with 35 word-of t] [#f]]
+                      | nil [#f]} more4)
+                    [(some word-of nth 0 more4) tail more4]
+                    [syntax "%s: expected a name for the module after 'as', saw '%s'" what shown-head more4]
+            ] [none more3]); \asname; \more6;
+            if ends-stmt more6 [text isfile what only asname more6]
+               [syntax "%s: expected ';', saw '%s'" what shown-head more6]]} h]
+    } head];
+
+#; "the files from the one at path on, each importing the next, and that
+    one again"
+\paths-of [#match {nil [nil] | cons [f t -> #match {sframe [toks p opn mods -> cons p paths-of t]} f]}];
+\from-path [p -> #match {nil [nil] | cons [h t -> if = h p [cons h t] [from-path p t]]}];
+\names-text [found -> #match {
+    nil [""]
+  | cons [n t -> cat (" %s%s" n if (#match {nil [#f] | cons [f more -> f]} found) ["!"] [""]) names-text (tail found) t]}];
+\use-text [k dst x origin only found ->
+    ":use %d %s %c %d %c%s" k (if = dst "" ["."] [dst]) (if x [43] [45]) origin
+        (if is-some only [61] [42]) names-text found or-nil only];
+\found-inside [what tg fs -> #match {
+    nil [nil]
+  | cons [n t ->
+        if (#match {none [#f] | some [had -> not among n had]} tg.mt-only)
+            [syntax "%s: %s was not imported there" what n]
+            [cons (is-some fl-inside n tg fs) found-inside what tg fs t]]}];
+\bind-xmods [x wanted opn mods -> #match {
+    nil [opn mods]
+  | cons [xm t -> #match {xmod [n tg ->
+        if (#match {none [#t] | some [w -> among n w]} wanted) [
+            fl-bind-mod n tg x opn mods; \opn2; \mods2;
+            bind-xmods x wanted opn2 mods2 t
+        ] [bind-xmods x wanted opn mods t]]} xm]}];
+\walk-file [what parts before tg fs -> #match {
+    pr-ok [found -> found]
+  | pr-err [part b4 -> syntax "%s: the module %s exports no module %s" what b4 part]
+  | pr-none [internal "a file is a module"]} fl-walk parts before tg fs];
+
+#; "The statements of a file, one after the other.  toks are the tokens
+    from the statement on, pth the path of the file, opn the modules that
+    are open, the innermost first and the file itself last, mods the
+    modules that can be named.  The answer is the tokens of the whole
+    program and its imports as they were written."
+\fl-go [toks pth opn mods fs ->
+    \x head-is (t-word "#export") toks;
+    \t2 if x [tail toks] [toks];
+    if (if x [#match {
+            cons [t more -> #match {
+                t-word [w -> not or (= w "#mod") or (= w "#import") = w "#type"]
+              | t-lam [#f] | t-bind [#f] | #else [o -> #t]} t]
+          | nil [#t]} t2] [#f])
+        [fl-export-list t2 nil #f ":export" pth opn mods fs]
+    [#match {
+        nil [
+            if > (len opn) 1 [syntax "Expected '}' to end the module %s, saw 'EOF'" (nth 0 opn).mo-name]
+                             [fl-file-done pth opn mods fs]]
+      | cons [t more ->
+            if and (= t t-cb) > (len opn) 1 [fl-close more pth opn mods fs]
+            [if = t t-seq [fl-go more pth (fl-emit t opn) mods fs]
+            [if = t t-word "#mod" [fl-open more x pth opn mods fs]
+            [if = t t-word "#import" [fl-import toks more x pth opn mods fs]
+            [fl-stmt t2 0 #t x (> (len opn) 1) opn; \more2; \opn2;
+             fl-go more2 pth opn2 mods fs]]]]]
+    } t2]];
+\fl-open [toks x pth opn mods fs ->
+    \mname #match {
+        cons [t more ->
+            if (if is-word t [and (not has-sep (word-of t) 0) not starts-with 35 word-of t] [#f]) [word-of t]
+               [syntax "Expected the name of a module after #mod, saw '%s'" tok-show t]]
+      | nil [syntax "Expected the name of a module after #mod, saw 'EOF'"]} toks;
+    \more2 tail toks;
+    if head-is t-ob more2 [
+        fs-new-node fs; \k; \fs2;
+        fs-canon ("%s%s::" (nth 0 opn).mo-canon mname) fs2; \canon; \fs3;
+        fl-go (tail more2) pth (cons (mo-new k mname x canon mods) opn) mods fs3
+    ] [syntax "Expected '{' after #mod %s, saw '%s'" mname shown-head more2]];
+\fl-close [toks pth opn mods fs ->
+    \m nth 0 opn;
+    \outer tail opn;
+    \outer2 on-top [p -> mo-out-set (fl-finish m p.mo-out) p] outer;
+    if ends-stmt toks [
+        \outer3 fl-mark (":use %d %s:: %c 0 *" m.mo-node m.mo-name if m.mo-x [43] [45]) outer2;
+        fl-bind-mod m.mo-name (mtarget m.mo-node none) m.mo-x outer3 m.mo-saved; \outer4; \mods2;
+        fl-go toks pth outer4 mods2 fs-node-set m.mo-node (dedup-xmods nil m.mo-xmods) fs
+    ] [syntax "Expected ';' after the module %s, saw '%s'" m.mo-name shown-head toks]];
+\fl-file-done [pth opn mods fs ->
+    \m nth 0 opn;
+    #match {
+        nil [
+            #; "the file that is compiled: it stays open to the end"
+            (rev-onto (rev append m.mo-out fl-begun m nil) fs.fs-hoisted) rev fs.fs-imports]
+      | cons [f waiting -> #match {sframe [toks2 pth2 opn2 mods2 ->
+            fl-go toks2 pth2 opn2 mods2
+                fs-hoist (fl-finish m nil) fs-file-set pth m.mo-node
+                fs-node-set m.mo-node (dedup-xmods nil m.mo-xmods) fs-outer-set waiting fs]} f]
+    } fs.fs-outer];
+\fl-import [stmt toks x pth opn mods fs ->
+    import-head toks; \text; \isfile; \what; \only; \asname; \more;
+    \resolved if isfile [pr-none] [fl-path text mods fs];
+    #match {
+        pr-ok [tg -> fl-imported tg what only asname more x pth opn mods fs]
+      | pr-err [part before -> syntax "%s: the module %s exports no module %s" what before part]
+      | pr-none [
+            \parts split-sep text 0 0;
+            \file if isfile [text] [cat (nth 0 parts) ".par"];
+            \fpath file-path pth file;
+            \k get-or fpath -2 fs.fs-files;
+            if = k -1 [
+                syntax "%s: the files import each other: %s" what
+                    join " -> " append (from-path fpath append (rev paths-of fs.fs-outer) cons pth nil) cons fpath nil
+            ] [if = k -2 [
+                #; "the file is read first, and then this statement again"
+                \src read-file fpath;
+                fs-new-node fs-file-set fpath -1 fs; \node; \fs2;
+                fs-canon (cat (stem fpath) "::") fs2; \canon; \fs3;
+                fl-go (strip-comments tokenize src) fpath (cons (mo-new node "" #f canon #{}) nil) #{}
+                    fs-outer-set (cons (sframe stmt pth opn mods) fs3.fs-outer) fs3
+            ] [
+                fl-imported
+                    (if isfile [mtarget k none] [walk-file what (tail parts) (stem fpath) (mtarget k none) fs])
+                    what only asname more x pth opn mods fs]]]
+    } resolved];
+\fl-imported [tg what only asname toks x pth opn mods fs ->
+    \found #match {none [nil] | some [names -> found-inside what tg fs names]} only;
+    \wanted #match {none [tg.mt-only] | some [names -> only]} only;
+    \fs2 fs-import what fs;
+    \origin len fs2.fs-imports;
+    \text use-text tg.mt-node (#match {none [""] | some [a -> cat a "::"]} asname) x origin wanted found;
+    (#match {
+        some [a -> fl-bind-mod a (mtarget tg.mt-node wanted) x opn mods]
+      | none [bind-xmods x wanted opn mods get-or tg.mt-node nil fs2.fs-nodes]} asname); \opn2; \mods2;
+    fl-go toks pth (fl-mark text opn2) mods2 fs2];
+#; "#export name ..., from the first name on: names are the modules among
+    them, each with what it is, the last first"
+\export-uses [opn mods -> #match {
+    nil [opn mods]
+  | cons [nt t -> #match {xmod [ename tg ->
+        \last last-part ename;
+        \only tg.mt-only;
+        \opn2 fl-mark (":use %d %s:: + 0 %c%s" tg.mt-node last (if is-some only [61] [42])
+                        names-text (map [n -> #t] or-nil only) or-nil only) opn;
+        fl-bind-mod last tg #t opn2 mods; \opn3; \mods2;
+        export-uses opn3 mods2 t]} nt]}];
+\fl-export-list [toks names found text pth opn mods fs ->
+    if (#match {cons [t more -> if is-word t [not starts-with 35 word-of t] [#f]] | nil [#f]} toks) [
+        \name word-of nth 0 toks;
+        #match {
+            pr-ok [tg -> fl-export-list (tail toks) (cons (xmod name tg) names) #t ("%s %s!" text name) pth opn mods fs]
+          | #else [o -> fl-export-list (tail toks) names #t ("%s %s" text name) pth opn mods fs]
+        } fl-path name mods fs
+    ] [if and (ends-stmt toks) found [
+        export-uses (fl-mark text opn) mods rev names; \opn2; \mods2;
+        fl-go toks pth opn2 mods2 fs
+    ] [syntax "#export is followed by a statement, or by the names to export: saw '%s'" shown-head toks]]];
+\fl-flatten [toks pth ->
+    \root file-path "" pth;
+    fl-go toks root (cons (mo-new 0 "" #f "" #{}) nil) #{}
+        fst nil (put #{} 0 nil) 1 (if = root "" [#{}] [put #{} root -1]) nil nil #{}];
 
 #; "---------------------------------------------------------------- syntax tree
     (ast.rs, types.rs)
@@ -345,8 +869,10 @@
 #type fdecl {fdecl (opt str) ty};
 #type variant {variant str (list fdecl)};
 #type decl {decl str (list str) (list variant)};
-#; "#type name : type: the type of a word that is defined elsewhere"
-#type wdecl {wdecl str ty};
+#; "#type name : type: the type of a word that is defined elsewhere, and
+    the number of the module that the declaration is a statement of (0
+    without modules)"
+#type wdecl {wdecl str ty num};
 
 \nothing [n-scope 2 nil none];
 \is-literal [kind -> > kind 3];
@@ -410,12 +936,13 @@
     the parts of one statement (see stmt-end).
 
     What is known besides the code (ps): the declarations of types and of
-    the types of words, and whether a program is being read or a fragment."
+    the types of words, whether a program is being read or a fragment, and
+    what is known of modules (pmods)."
 
 #type pending {
     p-seq (opt node) | p-lam (opt node) bnd (opt node) | p-pipe (opt node) (list pending)
   | p-stop | p-def};
-#type pst {ps-decls : (list decl)  ps-words : (list wdecl)  ps-prog : bool};
+#type pst {ps-decls : (list decl)  ps-words : (list wdecl)  ps-prog : bool  ps-m : pmods};
 #type line {l-pend : (list pending)  l-stops : num  l-items : (list node)  l-fld : bool};
 #type wait {
     w-scope num (opt (list node))
@@ -489,6 +1016,229 @@
       | t-op [parse-func rest]
       | #else [x -> syntax "Invalid type declaration: %s" tok-show x]} t];
 
+#; "The names in scope of what declarations make, in a program that has
+    modules: types here, constructors and fields where variables are
+    renamed.  An entry is what a name means: the name that the thing has
+    for the rest of the compiler, its kind (116 a type, 99 a constructor,
+    102 a field), whether the module that is open exports it, the number
+    of the import that first brought it from one module into another (0 if
+    none did), the number of the import that brought it here, and the
+    number of the module it was bound in.
+
+    A table has, for each name, its entries, the innermost first; what it
+    had when each open module began; the bindings made in each open module,
+    the last first; the numbers of the open modules; and what each closed
+    module exports; and what imports have brought into each module, as
+    the number of the module that is open, the number of the one imported
+    and the name."
+#type ent {en-val : str  en-kind : num  en-x : bool  en-origin : num  en-via : num  en-scope : num};
+#type kent {kent str ent};
+#type tab {
+    tb-map : (map str (list ent))
+    tb-saved : (list (map str (list ent)))
+    tb-trail : (list (list kent))
+    tb-scope : (list num)
+    tb-kept : (map num (list kent))
+    tb-seen : (map str bool)};
+\tb-new [tab #{} nil (cons nil nil) (cons -1 nil) #{} #{}];
+\tb-bind [key e t ->
+    tab (t.tb-map.put key cons e get-or key nil t.tb-map) t.tb-saved
+        (cons (cons (kent key e) nth 0 t.tb-trail) tail t.tb-trail) t.tb-scope t.tb-kept t.tb-seen];
+\tb-get [key t -> #match {nil [none] | cons [e more -> some e]} get-or key nil t.tb-map];
+\tb-open [k t ->
+    tab t.tb-map (cons t.tb-map t.tb-saved) (cons nil t.tb-trail) (cons k t.tb-scope) t.tb-kept t.tb-seen];
+\keep-exported [acc -> #match {
+    nil [acc]
+  | cons [ke more -> #match {kent [key e -> keep-exported (if e.en-x [cons ke acc] [acc]) more]} ke]}];
+\tb-close [k t ->
+    tab (nth 0 t.tb-saved) (tail t.tb-saved) (tail t.tb-trail) (tail t.tb-scope)
+        (t.tb-kept.put k keep-exported nil nth 0 t.tb-trail) t.tb-seen];
+#; "the entries of a name that were bound in the module that is open, the
+    first first"
+\here-onto [key acc -> #match {
+    nil [acc]
+  | cons [ke more -> #match {kent [k2 e -> here-onto key (if = k2 key [cons e acc] [acc]) more]} ke]}];
+\tb-here [key t -> here-onto key nil nth 0 t.tb-trail];
+\only-has [key -> #match {none [#t] | some [names -> among (first-part key) names]}];
+\bind-kents [t -> #match {
+    nil [t]
+  | cons [ke more -> #match {kent [key e -> bind-kents (tb-bind key e t) more]} ke]}];
+\bring-each [dst x origin only scope acc -> #match {
+    nil [rev acc]
+  | cons [ke more -> #match {kent [key e ->
+        bring-each dst x origin only scope
+            (if only-has key only
+                [cons (kent (cat dst key)
+                    ent e.en-val e.en-kind x (if = e.en-origin 0 [origin] [e.en-origin]) origin scope) acc]
+                [acc]) more]} ke]}];
+#; "what module n exports comes into scope with dst before each name: what
+    was bound, and the table"
+\tb-bring [n dst x origin only t ->
+    \scope nth 0 t.tb-scope;
+    bind-new (" %d %d " scope n) t.tb-seen x t nil bring-each dst x origin only scope nil get-or n nil t.tb-kept];
+#; "An import that is repeated has no effect.  What an import of the same
+    module has brought into this module before, under the same name (seen,
+    as it was before this import), is not bound again; only, if this import
+    is exported, the thing is from now on, where it was bound last."
+\set-x-in [key val -> #match {
+    nil [nil]
+  | cons [ke more -> #match {kent [k2 e ->
+        if and = k2 key = e.en-val val
+            [cons (kent k2 ent e.en-val e.en-kind #t e.en-origin e.en-via e.en-scope) more]
+            [cons ke set-x-in key val more]]} ke]}];
+\tb-set-x [key val t ->
+    tab t.tb-map t.tb-saved (cons (set-x-in key val nth 0 t.tb-trail) tail t.tb-trail) t.tb-scope t.tb-kept
+        t.tb-seen];
+\tb-saw [mark t -> tab t.tb-map t.tb-saved t.tb-trail t.tb-scope t.tb-kept t.tb-seen.put mark #t];
+\bind-new [sc seen x t acc -> #match {
+    nil [(rev acc) t]
+  | cons [ke more -> #match {kent [key e ->
+        \mark cat sc key;
+        if seen.has mark
+            [bind-new sc seen x (if x [tb-set-x key e.en-val t] [t]) (cons ke acc) more]
+            [bind-new sc seen x (tb-saw mark tb-bind key e t) (cons ke acc) more]]} ke]}];
+\export-ents [key scope t -> #match {
+    nil [t]
+  | cons [e more ->
+        export-ents key scope (tb-bind key (ent e.en-val e.en-kind #t e.en-origin e.en-via scope) t) more]}];
+#; "what a name means here is exported under its last part: was there
+    anything, and the table"
+\tb-export [key t ->
+    \ents get-or key nil t.tb-map;
+    (not empty ents) export-ents (last-part key) (nth 0 t.tb-scope) t rev ents];
+
+#; "why a name cannot be brought into a module by an import: it would mean
+    two things there"
+\import-text [n imports -> if and (> n 0) not > n len imports [nth (- n 1) imports] ["an import"]];
+\clash-text [what key via other imports ->
+    if = other 0
+        ["%s brings in a %s called %s, and the module declares one itself: import it with 'as'"
+            (import-text via imports) what key]
+        ["%s and %s both bring in a %s called %s: import one of them with 'as'"
+            (import-text other imports) (import-text via imports) what key]];
+#; "the first entry of kind among those bound here under the name of a
+    brought one that means something else"
+\other-here [val kind -> #match {
+    nil [none]
+  | cons [e more -> if and (= e.en-kind kind) not = e.en-val val [some e] [other-here val kind more]]}];
+\check-clash [what kind imports t -> #match {
+    nil []
+  | cons [ke more -> #match {kent [key e ->
+        if = e.en-kind kind [
+            #match {
+                some [other -> type-error clash-text what key e.en-via other.en-via imports]
+              | none [check-clash what kind imports t more]
+            } other-here e.en-val kind tb-here key t
+        ] [check-clash what kind imports t more]]} ke]}];
+
+#; "the names listed in a mark, each with whether it has a ! after it, and
+    the mark with a ! after each of its last names that was found"
+\item-name [s -> if (if > s.length 0 [= 33 s.char-at - s.length 1] [#f]) [s.slice 0 - s.length 1] [s]];
+\item-found [s -> if > s.length 0 [= 33 s.char-at - s.length 1] [#f]];
+\note-items [found -> #match {
+    nil [nil]
+  | cons [s t ->
+        cons (if and (#match {nil [#f] | cons [f more -> f]} found) not item-found s [cat s "!"] [s])
+            note-items (tail found) t]}];
+\note-mark [fixed parts found -> join " " append (take fixed parts) note-items found drop-n fixed parts];
+\drop-n [n -> #match {nil [nil] | cons [h t -> if > n 0 [drop-n (- n 1) t] [cons h t]]}];
+#; "is something of the name item among what was brought, with dst before
+    each name?"
+\brought-has [item dst -> #match {
+    nil [#f]
+  | cons [key more ->
+        \k key.slice dst.length key.length;
+        if or (= k item) has-prefix (cat item "::") k [#t] [brought-has item dst more]]}];
+\kent-keys [#match {nil [nil] | cons [ke more -> #match {kent [key e -> cons key kent-keys more]} ke]}];
+\found-each [dst keys -> #match {
+    nil [nil]
+  | cons [s t -> cons (brought-has (item-name s) dst keys) found-each dst keys t]}];
+\decl-ents [canon scope t -> #match {
+    nil [t]
+  | cons [s more ->
+        \kind s.char-at 0;
+        \iname s.slice 2 s.length;
+        decl-ents canon scope
+            (tb-bind iname (ent (cat canon iname) kind (= 43 s.char-at 1) 0 0 scope) t) more]}];
+\only-kind [kind -> #match {
+    nil [nil]
+  | cons [s more -> if = kind s.char-at 0 [cons s only-kind kind more] [only-kind kind more]]}];
+\not-kind [kind -> #match {
+    nil [nil]
+  | cons [s more -> if = kind s.char-at 0 [not-kind kind more] [cons s not-kind kind more]]}];
+\export-each [t -> #match {
+    nil [nil t]
+  | cons [s more ->
+        tb-export (item-name s) t; \was; \t2;
+        export-each t2 more; \others; \t3;
+        (cons was others) t3]}];
+
+#; "What the parser knows of modules: whether the program has any, the
+    names of types in scope, the open modules, the innermost first, each
+    its number and what the names of its declarations begin with, and the
+    imports as they were written."
+#type pmods {pm-on : bool  pm-tab : tab  pm-open : (list num)  pm-canon : (list str)  pm-imports : (list str)};
+\pm-prefix [pm -> #match {nil [""] | cons [c t -> c]} pm.pm-canon];
+\pm-module [pm -> #match {nil [0] | cons [k t -> k]} pm.pm-open];
+#; "the name that a type has for the rest of the compiler, given its name
+    as written: without modules they are the same; a name that is not in
+    scope becomes one that no type has"
+\type-name [tname pm ->
+    if or (is-value-var tname) or (= tname "any") or (= tname "num") or (= tname "str") or (= tname "bool")
+       or (= tname "tuple") or (= tname "vec") or (= tname "map") = tname "cursor" [tname]
+    [#match {some [e -> e.en-val] | none [cat tname "::"]} tb-get tname pm.pm-tab]];
+\canon-ty [pm -> #match {
+    ty-atom [tname -> ty-atom type-name tname pm]
+  | ty-func [a b -> ty-func (canon-stk pm a) canon-stk pm b]
+  | ty-forall [vars a b -> ty-forall vars (canon-stk pm a) canon-stk pm b]
+  | ty-app [tname args -> ty-app (type-name tname pm) canon-tys pm args]}];
+\canon-stk [pm -> #match {stk [row items -> stk row canon-tys pm items]}];
+\canon-tys [pm -> #match {nil [nil] | cons [h t -> cons (canon-ty pm h) canon-tys pm t]}];
+\in-scope [pm ty -> if pm.pm-on [canon-ty pm ty] [ty]];
+#; "a declaration as the module being read has it: the names of what it
+    declares begin with the module's prefix"
+\canon-fields [pm -> #match {
+    nil [nil]
+  | cons [f t -> #match {fdecl [fname ty ->
+        cons (fdecl (#match {none [none] | some [n -> some cat (pm-prefix pm) n]} fname) in-scope pm ty)
+            canon-fields pm t]} f]}];
+\canon-variants [pm -> #match {
+    nil [nil]
+  | cons [v t -> #match {variant [cname fields ->
+        cons (variant (cat (pm-prefix pm) cname) canon-fields pm fields) canon-variants pm t]} v]}];
+\canon-decl [pm -> #match {decl [dname params variants ->
+    decl (cat (pm-prefix pm) dname) params canon-variants pm variants]}];
+\own-name [t what ->
+    \n plain-name t what;
+    if has-sep n 0 [syntax "%s is a name in a module and cannot be %s" n what] [n]];
+#; "acts on a mark as far as the names of types go: the mark, with what
+    was found of its names noted, and what is known of modules after it"
+\pm-with [pm t opn canon -> pmods pm.pm-on t opn canon pm.pm-imports];
+\pm-mark [w pm ->
+    \parts split-words w 0 0;
+    \kind nth 0 parts;
+    \t pm.pm-tab;
+    if = kind ":mod" [
+        \k to-num (nth 1 parts) 0 0;
+        w pm-with pm (tb-open k t) (cons k pm.pm-open) cons (unprefix nth 2 parts) pm.pm-canon]
+    [if = kind ":decl" [
+        w pm-with pm (decl-ents (pm-prefix pm) (pm-module pm) t only-kind 116 tail parts) pm.pm-open pm.pm-canon]
+    [if = kind ":end" [
+        w pm-with pm (tb-close (to-num (nth 1 parts) 0 0) t) (tail pm.pm-open) tail pm.pm-canon]
+    [if = kind ":use" [
+        \dst unprefix nth 2 parts;
+        \listed = "=" nth 5 parts;
+        \items drop-n 6 parts;
+        tb-bring (to-num (nth 1 parts) 0 0) dst (= "+" nth 3 parts) (to-num (nth 4 parts) 0 0)
+            (if listed [some map [s -> item-name s] items] [none]) t;
+        \brought; \t2;
+        check-clash "type" 116 pm.pm-imports t2 brought;
+        (note-mark 6 parts found-each dst (kent-keys brought) items) pm-with pm t2 pm.pm-open pm.pm-canon]
+    [if = kind ":export" [
+        export-each t tail parts; \found; \t2;
+        (note-mark 1 parts found) pm-with pm t2 pm.pm-open pm.pm-canon]
+    [w pm]]]]]];
+
 #; "#type declarations"
 \decl-params [params toks ->
     shift toks; \t; \rest;
@@ -504,10 +1254,10 @@
     #match {
         t-word [w ->
             if head-is t-colon rest [
-                \fname plain-name t "the name of a field";
+                \fname own-name t "the name of a field";
                 parse-type tail rest; \type; \rest2;
                 decl-fields ctor (cons (fdecl (some fname) type) fields) #f rest2
-            ] [if isempty [decl-fields (some plain-name t "the name of a constructor") fields #f rest]
+            ] [if isempty [decl-fields (some own-name t "the name of a constructor") fields #f rest]
                           [decl-fields ctor (cons (fdecl none ty-atom w) fields) #f rest]]]
       | t-op [parse-func rest; \type; \rest2; decl-fields ctor (cons (fdecl none type) fields) #f rest2]
       | t-pipe [ctor (rev fields) isempty #f rest]
@@ -535,20 +1285,22 @@
     shift toks; \t; \rest;
     if = t t-op [
         shift rest; \t2; \rest2;
-        \name plain-name t2 "the name of a type";
+        \name own-name t2 "the name of a type";
         decl-params nil rest2; \params; \rest3;
         decl-body name params rest3; \d; \rest4;
-        (pst (cons d ps.ps-decls) ps.ps-words ps.ps-prog) rest4
+        (pst (cons (if ps.ps-m.pm-on [canon-decl ps.ps-m d] [d]) ps.ps-decls) ps.ps-words ps.ps-prog ps.ps-m) rest4
     ] [
-        \name plain-name t "the name of a type";
+        \name own-name t "the name of a type";
         if head-is t-colon rest [
             parse-type tail rest; \type; \rest2;
             if is-func-type some type
-                [(pst ps.ps-decls (cons (wdecl name type) ps.ps-words) ps.ps-prog) rest2]
+                [(pst ps.ps-decls (cons (wdecl name (in-scope ps.ps-m type) pm-module ps.ps-m) ps.ps-words)
+                    ps.ps-prog ps.ps-m) rest2]
                 [syntax "Invalid #type declaration: the type declared for the word %s must be a function type" name]
         ] [
             decl-body name nil rest; \d; \rest2;
-            (pst (cons d ps.ps-decls) ps.ps-words ps.ps-prog) rest2]]];
+            (pst (cons (if ps.ps-m.pm-on [canon-decl ps.ps-m d] [d]) ps.ps-decls) ps.ps-words ps.ps-prog ps.ps-m)
+                rest2]]];
 
 #; "the node for the items of a line: they apply right to left, so the last
     one written runs first"
@@ -578,9 +1330,16 @@
   | cons [item t -> #match {
         n-word [w type -> to-bnds (cons (bnd w type) acc) t]
       | #else [x -> syntax "Invalid argument list: arguments must be names"]} item]}];
+#; "(the first argument written that is not a plain name is the one told)"
+\check-args [#match {
+    nil []
+  | cons [item t -> #match {
+        n-word [w type ->
+            if has-sep w 0 [syntax "%s is a name in a module and cannot be bound" w] [check-args t]]
+      | #else [x -> syntax "Invalid argument list: arguments must be names"]} item]}];
 \close-of [kind -> if or = kind 0 = kind 5 [t-cq] [if or = kind 1 = kind 4 [t-cp] [t-cb]]];
 \make-scope [kind args ln tok ->
-    if = tok close-of kind [n-scope kind (to-bnds nil args) line-code ln tok]
+    if = tok close-of kind [n-scope kind (check-args rev args; to-bnds nil args) line-code ln tok]
        [syntax "Expected '%s', saw '%s'" (tok-show close-of kind) tok-show tok]];
 \or-nil [#match {none [nil] | some [a -> a]}];
 \join-pipe [left right -> #match {
@@ -625,9 +1384,12 @@
                     [or is-none bnd-type arg is-func-type bnd-type arg] [#f]
             ] [#f]]
       | #else [x -> #f]} p] [#f]]}];
-\all-empty [#match {
+#; "(a mark of fl-flatten is taken out again where variables are renamed)"
+\all-empty [on -> #match {
     nil [#t]
-  | cons [p t -> #match {p-seq [s -> if is-none s [all-empty t] [#f]] | #else [x -> #f]} p]}];
+  | cons [p t -> #match {
+        p-seq [s -> if (#match {none [#t] | some [n -> if on [is-mark-node n] [#f]]} s) [all-empty on t] [#f]]
+      | #else [x -> #f]} p]}];
 \mark-names [#match {
     nil [""]
   | cons [p t -> cat (#match {
@@ -639,7 +1401,7 @@
     if ps.ps-prog [
         stmt-parts nil ln.l-pend; \parts; \before;
         \pend if is-definition parts [cons p-def ln.l-pend]
-            [if all-empty parts [cons (if after-def before [p-def] [p-stop]) ln.l-pend] [
+            [if all-empty ps.ps-m.pm-on parts [cons (if after-def before [p-def] [p-stop]) ln.l-pend] [
                 cons p-stop cons (p-seq some n-word (cat ":;" mark-names parts) none)
                     if after-def before
                         [rev-onto (cons (p-seq some n-word ":^" none) before) parts]
@@ -691,7 +1453,7 @@
                         } nodeify ln.l-items;
                         line ln1.l-pend ln1.l-stops (cons (n-word ":main" none) nil) ln1.l-fld
                     ] [ln];
-                    (line-code ln2 tok) (rev ps.ps-words) rev ps.ps-decls
+                    (line-code ln2 tok) (rev ps.ps-words) (rev ps.ps-decls) ps.ps-m
                 ] [line-code ln tok; \program; syntax "Unmatched '%s'" tok-show tok]]
           | cons [s rest-outer -> #match {susp [waiting wait ->
                 p-resume rest-outer waiting wait ln tok toks ps]} s]
@@ -761,14 +1523,16 @@
 \p-bind [outer ln toks ps ->
     shift toks; \t; \rest;
     \name #match {
-        t-word [w -> if reserved w [syntax "%s is a reserved word and cannot be bound" w] [w]]
+        t-word [w ->
+            if reserved w [syntax "%s is a reserved word and cannot be bound" w]
+            [if has-sep w 0 [syntax "%s is a name in a module and cannot be bound" w] [w]]]
       | #else [x -> syntax "Missing lambda argument: %s" tok-show x]} t;
     shift rest; \t2; \rest2;
     \value line nil 1 nil ln.l-fld;
     if = t2 t-colon [
         parse-type rest2; \type; \rest3;
         shift rest3; \t3; \rest4;
-        p-loop (cons (susp ln w-lambda bnd name some type) outer) value t3 rest4 ps
+        p-loop (cons (susp ln w-lambda bnd name some in-scope ps.ps-m type) outer) value t3 rest4 ps
     ] [p-loop (cons (susp ln w-lambda bnd name none) outer) value t2 rest2 ps]];
 \p-open [kind outer ln toks ps -> p-next (cons (susp ln w-scope kind none) outer) new-line toks ps];
 \p-item [outer ln tok toks ps -> #match {
@@ -795,7 +1559,10 @@
                     p-next (cons (susp ln w-field ctor nil nil field) outer) (line nil 0 nil #t) rest4 ps]
             ] [syntax "Expected '{' after #struct %s, saw '%s'" ctor tok-show t2]
         ] [if = w "#else" [syntax "#else can only begin the last arm of a #match"]
-            [p-next outer (push-item (n-word w none) ln) toks ps]]]]]
+        [if (if ps.ps-m.pm-on [is-mark w] [#f]) [
+            pm-mark w ps.ps-m; \noted; \pm;
+            p-next outer (push-item (n-word noted none) ln) toks pst ps.ps-decls ps.ps-words ps.ps-prog pm
+        ] [p-next outer (push-item (n-word w none) ln) toks ps]]]]]]
   | t-num [v -> p-next outer (push-item (n-num v none) ln) toks ps]
   | t-str [s -> p-next outer (push-item (string-node s) ln) toks ps]
   | t-oq [p-open 0 outer ln toks ps]
@@ -808,7 +1575,8 @@
         nil [syntax "Nothing to type"]
       | cons [item items ->
             parse-type toks; \type; \rest;
-            p-next outer (line ln.l-pend ln.l-stops (cons (typed-item item type) items) ln.l-fld) rest ps]
+            p-next outer (line ln.l-pend ln.l-stops (cons (typed-item item in-scope ps.ps-m type) items) ln.l-fld)
+                rest ps]
     } ln.l-items]
   | t-lam [p-bind outer ln toks ps]
   | t-bind [p-bind outer ln toks ps]
@@ -830,10 +1598,18 @@
     and the declarations of types.  A program (prog) starts with a word at
     which the stack is the empty one; a fragment is the code as it is
     written."
-\parse [src prog ->
+\parse-toks [toks prog pm ->
     p-next nil
         (if prog [line (cons p-stop cons (p-seq some n-word ":^" none) nil) 0 nil #f] [new-line])
-        (strip-comments tokenize src) pst nil nil prog];
+        toks pst nil nil prog pm];
+#; "pth is the file that src is, or nothing: the files that a program with
+    modules imports are looked for from there"
+\parse [src prog pth ->
+    \toks strip-comments tokenize src;
+    if has-modules toks [
+        fl-flatten toks pth; \flat; \imports;
+        parse-toks flat prog pmods #t tb-new nil nil imports
+    ] [parse-toks toks prog pmods #f tb-new nil nil nil]];
 
 #; "---------------------------------------------------------------- declared types
     (data.rs)
@@ -952,14 +1728,15 @@
     and is there with a ! before its new name.  A reference stands for all
     of them, and for the constructor, the fields and the built-in word of
     that name if no variable hides those.  Where that is more than one
-    word, the reference is given a name of its own, name::N, and counts
+    word, the reference is given a name of its own, name!N, and counts
     has the candidates under it (vs-over) for the type checker, which
     finds the one that is meant."
 
-#type vst {vs-counts : (map str num)  vs-over : (map str (list str))  vs-uses : num};
+#type vst {vs-counts : (map str num)  vs-over : (map str (list str))  vs-uses : num  vs-m : amods};
+\vs-with-m [am counts -> vst counts.vs-counts counts.vs-over counts.vs-uses am];
 \genvar [name counts ->
     \k get-or name 0 counts.vs-counts;
-    ("%s:%d" name k) vst (counts.vs-counts.put name (+ k 1)) counts.vs-over counts.vs-uses];
+    ("%s:%d" name k) vst (counts.vs-counts.put name (+ k 1)) counts.vs-over counts.vs-uses counts.vs-m];
 \gen-all [counts -> #match {
     nil [nil counts]
   | cons [s t ->
@@ -1048,15 +1825,19 @@
 \build-body [acc given args -> #match {
     nil [acc]
   | cons [n t -> build-body (n-seq 0 (n-word (nth (index-of n given) args) none) acc) given args t]}];
-\vary-build [ctor given d counts -> #match {
+\vary-build [ctor given d counts ->
+    \canon ctor-name ctor d counts.vs-m;
+    #; "(the fields have the names that the constructor's module gives)"
+    \skip - canon.length (last-part canon).length;
+    #match {
     none [type-error "#struct: %s is not a constructor" ctor]
   | some [info ->
-        \declared declared-names ctor ci-fields info;
+        \declared map [n -> n.slice skip n.length] declared-names ctor ci-fields info;
         check-given ctor declared nil given;
         check-missing ctor given declared;
         gen-all counts given; \args; \c2;
-        (n-scope 2 (map [n -> bnd n none] args) some build-body (n-word ctor none) given args declared) c2]
-  } find ctor d.d-ctors];
+        (n-scope 2 (map [n -> bnd n none] args) some build-body (n-word canon none) given args declared) c2]
+  } find canon d.d-ctors];
 
 #; "(the parser's call of main is given the name that main has there)"
 #; "Words with a declared type (#type name : type).  Such a word is in
@@ -1075,8 +1856,9 @@
     a block that holds the statements after it, so the program's own line
     is the code that runs last at each level.  found is, for each declared
     name, whether each of its definitions there declares a type."
-\wd-name [#match {wdecl [name type -> name]}];
-\wd-type [#match {wdecl [name type -> type]}];
+\wd-name [#match {wdecl [name type k -> name]}];
+\wd-type [#match {wdecl [name type k -> type]}];
+\wd-mod [#match {wdecl [name type k -> k]}];
 \declared-name ["%s:d"];
 \new-declared ["%s:d:0"];
 \src-of [s -> \n s.length; if > n 2 [if = 58 s.char-at (- n 2) [s.slice 0 - n 2] [s]] [s]];
@@ -1088,12 +1870,28 @@
 \bind-group [bound names -> #match {
     nil [bound]
   | cons [s t -> bind-group (bind-word bound s nth 0 names) (tail names) t]}];
+#; "With modules a word is declared for its module: tw has the modules
+    that are open where the statements are gone through, the innermost
+    first; for each module and name, whether each definition there declares
+    a type, and the new name of the word; and how many words of each name
+    have been given new names."
+#type tw {tw-ms : (list num)  tw-found : (map str (list bool))  tw-news : (map str str)  tw-cnt : (map str num)};
+\wd-key [k name -> "%d %s" k name];
+\tw-module [found -> #match {nil [0] | cons [k t -> k]} found.tw-ms];
+\tw-marked [w found ->
+    if has-prefix ":mod " w
+        [tw (cons (to-num (nth 1 split-words w 0 0) 0 0) found.tw-ms) found.tw-found found.tw-news found.tw-cnt]
+    [if has-prefix ":end " w [tw (tail found.tw-ms) found.tw-found found.tw-news found.tw-cnt] [found]]];
 \top-binder [binder wd found -> #match {
     n-scope [bk bargs bbody ->
         \name bnd-name nth 0 bargs;
-        if wd.has name [
-            (n-scope bk (cons (bnd (declared-name name) some wd.get name) tail bargs) bbody)
-            found.put name cons (is-some bnd-type nth 0 bargs) get-or name nil found
+        \key wd-key (tw-module found) name;
+        if wd.has key [
+            \n get-or name 0 found.tw-cnt;
+            (n-scope bk (cons (bnd (declared-name name) some wd.get key) tail bargs) bbody)
+            tw found.tw-ms
+                (found.tw-found.put key cons (is-some bnd-type nth 0 bargs) get-or key nil found.tw-found)
+                (found.tw-news.put key "%s:d:%d" name n) found.tw-cnt.put name + n 1
         ] [binder found]]
   | #else [x -> internal "a binder is a scope"]} binder];
 \top-items [wd found -> #match {
@@ -1103,7 +1901,7 @@
             top-binder binder wd found; \b2; \found2;
             top-items wd found2 tail rest; \more; \found3;
             (cons item cons b2 more) found3]
-      | none [top-items wd found rest; \more; \found2; (cons item more) found2]
+      | none [top-items wd (tw-marked (node-word item) found) rest; \more; \found2; (cons item more) found2]
     } let-binder item rest]}];
 \top-last [wd found -> #match {
     nil [nil found]
@@ -1126,33 +1924,45 @@
 \wd-dup [seen -> #match {
     nil []
   | cons [w t ->
-        if seen.has wd-name w [type-error "The type of the word %s is declared twice" wd-name w]
-                              [wd-dup (seen.put (wd-name w) #t) t]]}];
-\wd-table [m -> #match {nil [m] | cons [w t -> wd-table (m.put (wd-name w) wd-type w) t]}];
+        \key wd-key (wd-mod w) wd-name w;
+        if seen.has key [type-error "The type of the word %s is declared twice" wd-name w]
+                        [wd-dup (seen.put key #t) t]]}];
+\wd-table [m -> #match {
+    nil [m]
+  | cons [w t -> wd-table (m.put (wd-key (wd-mod w) wd-name w) wd-type w) t]}];
 \wd-check [found -> #match {
     nil []
   | cons [w t ->
         \name wd-name w;
-        \defs get-or name nil found;
+        \defs get-or (wd-key (wd-mod w) name) nil found;
         if empty defs [type-error "The word %s has a declared type but no definition outside all brackets" name]
         [if > len defs 1 [type-error "The word %s has a declared type and is defined more than once" name]
         [if nth 0 defs [type-error "The word %s has a type declared with #type; its definition cannot declare another" name]
         [wd-check found t]]]]}];
-\wd-forward [#match {
+\wd-new [news w -> news.get wd-key (wd-mod w) wd-name w];
+\wd-forward [news -> #match {
     nil [nil]
-  | cons [w t -> cons (wdecl (new-declared wd-name w) wd-type w) wd-forward t]}];
-\wd-bound [bound -> #match {
+  | cons [w t -> cons (wdecl (wd-new news w) (wd-type w) 0) wd-forward news t]}];
+\wd-bound [news bound -> #match {
     nil [bound]
-  | cons [w t -> wd-bound (bound.put (wd-name w) cons (new-declared wd-name w) nil) t]}];
+  | cons [w t -> wd-bound news (bound.put (wd-name w) cons (wd-new news w) nil) t]}];
+\wd-modules [news m -> #match {
+    nil [m]
+  | cons [w t ->
+        wd-modules news
+            (m.put (wd-mod w) append (get-or (wd-mod w) nil m) cons (fwd (wd-name w) wd-new news w) nil) t]}];
 #; "the program with the definitions of the declared words marked, the
-    new names of those words, each with its declared type, and the names
-    that the program starts with"
-\declare-words [node words ->
-    if empty words [node nil #{}] [
+    new names of those words, each with its declared type, the names that
+    the program starts with and, with modules (on), the declared words of
+    each module, which come into scope when the module begins"
+\declare-words [node words on ->
+    if empty words [node nil #{} #{}] [
         wd-dup #{} words;
-        top-words node (wd-table #{} words) #{}; \node2; \found;
-        wd-check found words;
-        node2 (wd-forward words) wd-bound #{} words]];
+        top-words node (wd-table #{} words) tw nil #{} #{} #{}; \node2; \found;
+        wd-check found.tw-found words;
+        \news found.tw-news;
+        node2 (wd-forward news words)
+            (if on [#{}] [wd-bound news #{} words]) if on [wd-modules news #{} words] [#{}]]];
 
 #; "the definitions among the names in scope under one name, as far as
     the first variable that is not one; and whether there is such a one"
@@ -1164,29 +1974,36 @@
     where the program ends, the innermost first, among which the type
     checker chooses; or of the one thing that the name means there, if that
     is not a word."
-\main-word [d bound ->
+\main-word [d bound am ->
     \names get-or "main" nil bound;
     word-cands names; \cands; \hidden;
-    \all if and (not empty cands) and (not hidden) is-global "main" d [append cands cons "main" nil] [cands];
+    \all if am.am-on [
+            if hidden [cands] [append cands made-of "main" d am]
+        ] [if and (not empty cands) and (not hidden) is-global "main" d [append cands cons "main" nil] [cands]];
     if not empty all [":main %s" join " " all]
     [#match {nil [":main"] | cons [h t -> ":main %s" h.slice 1 h.length]} names]];
 \vary-word [w type d bound counts ->
-    if = w ":main" [(n-word (main-word d bound) type) counts] [#match {
+    if = w ":main" [(n-word (main-word d bound counts.vs-m) type) counts]
+    [if counts.vs-m.am-on [vary-word-m w type d bound counts] [#match {
     nil [(n-word w type) counts]
   | cons [h t ->
         if starts-with 33 h [(n-word (h.slice 1 h.length) type) counts] [
             word-cands cons h t; \cands; \hidden;
             \all if and (not hidden) is-global w d [append cands cons w nil] [cands];
             if > (len all) 1 [
-                \name "%s::%d" w counts.vs-uses;
-                (n-word name type) vst counts.vs-counts (counts.vs-over.put name all) (+ counts.vs-uses 1)
-            ] [(n-word h type) counts]]]} get-or w nil bound]];
+                \name "%s!%d" w counts.vs-uses;
+                (n-word name type) vst counts.vs-counts (counts.vs-over.put name all) (+ counts.vs-uses 1) counts.vs-m
+            ] [(n-word h type) counts]]]} get-or w nil bound]]];
 \vary [node d bound pre counts -> #match {
-    n-word [w type -> vary-word w type d bound counts]
+    n-word [w type ->
+        #; "(a mark is acted on and taken out: what is left of code that was
+            marks and nothing else is gone)"
+        if (if counts.vs-m.am-on [is-mark w] [#f]) [do-mark w d bound counts; \b2; \c2; gone c2]
+                                                    [vary-word w type d bound counts]]
   | n-seq [kind l r ->
         if = kind 0 [
             vary-items (flat node) d bound pre nil counts; \out; \c2;
-            (chain rev out) c2
+            (if empty out [gone] [chain rev out]) c2
         ] [
             vary l d bound nil counts; \l2; \c2;
             vary r d bound nil c2; \r2; \c3;
@@ -1199,7 +2016,7 @@
   } node];
 \vary-body [body d bound pre counts -> #match {
     none [none counts]
-  | some [b -> vary b d bound pre counts; \x; \c2; (some x) c2]} body];
+  | some [b -> vary b d bound pre counts; \x; \c2; (if is-gone x [none] [some x]) c2]} body];
 \vary-scope [kind args body d bound counts ->
     name-args args #{} none counts; \args2; \c2;
     vary-body body d (bind-args args args2 bound) nil c2; \body2; \c3;
@@ -1209,15 +2026,21 @@
   | cons [a t -> #match {arm [ctor args body ->
         name-args args #{} none counts; \args2; \c2;
         vary-body body d (bind-args args args2 bound) nil c2; \body2; \c3;
-        vary-arms t d bound (cons (arm ctor args2 body2) out) c3]} a]} arms];
+        vary-arms t d bound
+            (cons (arm (#match {none [none] | some [c -> some ctor-name c d c3.vs-m]} ctor) args2 body2) out)
+            c3]} a]} arms];
 #; "out is the renamed items, the last first"
 \vary-items [items d bound pre out counts -> #match {
     nil [out counts]
   | cons [item rest -> #match {
         some [binder -> vary-let item binder (tail rest) d bound pre out counts]
       | none [
-            vary item d bound nil counts; \x; \c2;
-            vary-items rest d bound nil (cons x out) c2]
+            if (if counts.vs-m.am-on [is-mark-node item] [#f]) [
+                do-mark (node-word item) d bound counts; \bound2; \c2;
+                vary-items rest d bound2 nil out c2
+            ] [
+                vary item d bound nil counts; \x; \c2;
+                vary-items rest d bound nil (cons x out) c2]]
     } let-binder item rest]} items];
 \enter-group [srcs bound counts ->
     gen-all counts srcs; \names; \c2;
@@ -1236,6 +2059,310 @@
       | #else [x -> internal "a definition is a quote"]} quote]
       | #else [x -> internal "a binder is a scope"]} binder];
 
+#; "Modules (see the marks of fl-flatten).  A mark changes what the names
+    written after it mean, and is taken out.
+
+    Of the names in scope (bound) nothing more is kept than without
+    modules; what else is known of them is kept beside them (am).  When a
+    module begins, the names in scope are put aside (a frame), and with
+    them, as they come, the names that marks bring into the module (its
+    aliases): for each name, the new names, the last first, each with
+    whether the module exports it and the number of the import that first
+    brought it out of a module.  When the module ends, what it exports
+    under a name is what the name means there, as far as that is exported:
+    of the words and the variable that its statements bound, which are the
+    ones that were not in scope before and are not aliases, the bits of
+    the mark say so, the last bit for the last one bound.  That is kept
+    (am-kept) for the marks that bring it into scope somewhere, and the
+    names in scope are again what was put aside.
+
+    am-origin has, for a name and a new name that an import brought into
+    scope under it, the number of the import; am-made the constructors and
+    fields in scope; am-canon what the names of the declarations of the
+    open modules begin with; am-fwd the words with declared types, by the
+    number of their module."
+#type alias {alias str bool num};
+#type afr {afr (map str (list str)) (map str (list alias))};
+#type vkept {vkept str (list alias)};
+#type fwd {fwd str str};
+#type amods {
+    am-on : bool
+    am-frames : (list afr)
+    am-kept : (map num (list vkept))
+    am-origin : (map str num)
+    am-made : tab
+    am-canon : (list str)
+    am-fwd : (map num (list fwd))
+    am-imports : (list str)};
+\am-none [amods #f nil #{} #{} tb-new nil #{} nil];
+\gone [n-word ":gone" none];
+\is-gone [#match {n-word [w type -> = w ":gone"] | #else [x -> #f]}];
+\is-mark-node [#match {n-word [w type -> is-mark w] | #else [x -> #f]}];
+\node-word [#match {n-word [w type -> w] | #else [x -> ""]}];
+\am-als [am -> #match {nil [#{}] | cons [f t -> #match {afr [b als -> als]} f]} am.am-frames];
+\am-set-als [als am ->
+    amods am.am-on
+        (#match {nil [nil] | cons [f t -> #match {afr [b old -> cons (afr b als) t]} f]} am.am-frames)
+        am.am-kept am.am-origin am.am-made am.am-canon am.am-fwd am.am-imports];
+\am-set-made [made am ->
+    amods am.am-on am.am-frames am.am-kept am.am-origin made am.am-canon am.am-fwd am.am-imports];
+\am-set-origin [orig am ->
+    amods am.am-on am.am-frames am.am-kept orig am.am-made am.am-canon am.am-fwd am.am-imports];
+
+#; "what a name written means as a constructor or as a field that is a
+    word, the innermost first; only the innermost constructor counts"
+\made-names [seen ctor d -> #match {
+    nil [nil]
+  | cons [e t ->
+        \c e.en-val;
+        if among c seen [made-names seen ctor d t]
+        [if d.d-ctors.has c [if ctor [made-names (cons c seen) #t d t] [cons c made-names (cons c seen) #t d t]]
+        [if d.d-access.has c [cons c made-names (cons c seen) ctor d t]
+        [made-names seen ctor d t]]]]}];
+\made-of [w d am -> made-names nil #f d get-or w nil am.am-made.tb-map];
+#; "the name that the constructor written as cname has in the
+    declarations; if there is none, a name that no constructor has"
+\first-ctor [d -> #match {
+    nil [none]
+  | cons [e t -> if d.d-ctors.has e.en-val [some e.en-val] [first-ctor d t]]}];
+\ctor-name [cname d am ->
+    if am.am-on [#match {
+        some [c -> c]
+      | none [if d.d-ctors.has cname [cat cname "::"] [cname]]
+    } first-ctor d get-or cname nil am.am-made.tb-map] [cname]];
+
+#; "the words of a module that have declared types come into scope"
+\bind-fwd [bound -> #match {
+    nil [bound]
+  | cons [f t -> #match {fwd [fname new -> bind-fwd (push-word fname new bound) t]} f]}];
+
+#; "what a module exports under one name: see above"
+\alias-of [val seen -> #match {
+    nil [seen]
+  | cons [a t -> #match {alias [v x o ->
+        if = v val [if x [some a] [alias-of val (if is-none seen [some a] [seen]) t]]
+                   [alias-of val seen t]]} a]}];
+\bit-from-end [bits j ->
+    \n bits.length;
+    if = n 0 [#f] [= 49 bits.char-at if < j n [- (- n 1) j] [0]]];
+#; "Was a new name bound by a statement of the module?  It was if it has
+    no alias, or was in scope under the name before its first one (which
+    als-behind noted).  Of those that were (owns), the one bound last has
+    the last bit, and they were bound in the order of the numbers that
+    their new names end in."
+\own-mark [e found -> #match {
+    nil [not found]
+  | cons [a t -> #match {alias [v x o ->
+        if = v e [if = o -1 [#t] [own-mark e #t t]] [own-mark e found t]]} a]}];
+\owns-of [outer al -> #match {
+    nil [nil]
+  | cons [e t ->
+        if (if among e outer [#f] [own-mark e #f al]) [cons e owns-of outer al t] [owns-of outer al t]]}];
+\last-colon [s i -> if < i 0 [-1] [if = 58 s.char-at i [i] [last-colon s - i 1]]];
+\serial-of [s -> to-num s (+ 1 last-colon s - s.length 1) 0];
+\bound-after [e -> #match {
+    nil [0]
+  | cons [h t -> + (if > (serial-of h) serial-of e [1] [0]) bound-after e t]}];
+\keep-walk [ents outer al bits owns acc -> #match {
+    nil [rev acc]
+  | cons [e t ->
+        \mine if among e owns [bit-from-end bits bound-after e owns] [#f];
+        #match {
+            some [a -> #match {alias [v x o ->
+                keep-walk t outer al bits owns
+                    (if x [cons (alias e #t o) acc] [if mine [cons (alias e #t 0) acc] [acc]])]} a]
+          | none [
+                if among e outer [rev acc]
+                [keep-walk t outer al bits owns (if mine [cons (alias e #t 0) acc] [acc])]]
+        } alias-of e none al]} ents];
+\keep-key [key bits bound b0 als acc ->
+    \all get-or key nil bound;
+    \outer get-or key nil b0;
+    \al get-or key nil als;
+    \ents keep-walk all outer al bits (owns-of outer al all) nil;
+    if empty ents [acc] [cons (vkept key ents) acc]];
+\kept-bits [bound b0 als acc -> #match {
+    nil [acc]
+  | cons [bname t -> kept-bits bound b0 als (keep-key bname (nth 0 t) bound b0 als acc) tail t]}];
+\bit-names [#match {nil [nil] | cons [bname t -> cons bname bit-names tail t]}];
+\kept-aliases [c names bound b0 als acc ->
+    if done c [acc] [
+        next c; \k; \v; \more;
+        kept-aliases more names bound b0 als if among k names [acc] [keep-key k "" bound b0 als acc]]];
+
+#; "The aliases of a name that still count when one more is brought
+    into scope under it (new).  If that is a variable which is not a word,
+    it hides whatever the name meant, and none do: unless it is what the
+    name means already, and all that it means, which is then exported if
+    it was or is now.  Otherwise those of the words that the name still
+    means (ents).  The others were hidden by such a variable, and a word
+    among them that comes into scope again is exported, or not, as it is
+    then."
+\als-among [ents -> #match {
+    nil [nil]
+  | cons [a t -> #match {alias [v x o -> if among v ents [cons a als-among ents t] [als-among ents t]]} a]}];
+\als-has [val -> #match {
+    nil [#f]
+  | cons [a t -> #match {alias [v x o -> if = v val [#t] [als-has val t]]} a]}];
+#; "(what the name meant already, without an alias, is noted as
+    such behind its aliases, with -1 for the number of an import: a
+    statement of the module may have bound it, and then the module
+    exports it if that statement does)"
+\als-behind [new ents als ->
+    if (if starts-with 33 new [not = ents cons new nil] [#f]) [nil] [
+        \rest als-among ents als;
+        if and (among new ents) not als-has new rest [append rest cons (alias new #f -1) nil] [rest]]];
+
+#; "what a module exports comes into scope: the names in scope, the
+    aliases of the module that is open, the origins, and the names that
+    were bound, the last first"
+\bring-ents [nk x origin bound als orig -> #match {
+    nil [bound als orig]
+  | cons [a t -> #match {alias [v ax o ->
+        \o2 if = o 0 [origin] [o];
+        bring-ents nk x origin
+            (if starts-with 33 v [bound.put nk cons v nil] [push-word nk v bound])
+            (als.put nk cons (alias v x o2) als-behind v (get-or nk nil bound) get-or nk nil als)
+            (if = o2 0 [orig] [orig.put ("%s %s" nk v) o2]) t]} a]}];
+#; "An import that is repeated has no effect.  A name that an import of
+    the same module has brought into this module before (sc: the numbers
+    of the two modules; it is noted with the origins, under the name with
+    those before it) is not bound again, whatever was bound since.  Only,
+    if this import is exported, the aliases that the name has for those
+    things are."
+\als-exported [names -> #match {
+    nil [nil]
+  | cons [a t -> #match {alias [v x o ->
+        cons (if and (among v names) not = o -1 [alias v #t o] [a]) als-exported names t]} a]}];
+\alias-names [#match {nil [nil] | cons [a t -> #match {alias [v x o -> cons v alias-names t]} a]}];
+\bring-vars [sc dst x origin only bound als orig keys -> #match {
+    nil [bound als orig keys]
+  | cons [vk more -> #match {vkept [key ents ->
+        if only-has key only [
+            \nk cat dst key;
+            \mark cat sc nk;
+            if orig.has mark [
+                bring-vars sc dst x origin only bound
+                    (if and x als.has nk [als.put nk als-exported (alias-names ents) als.get nk] [als])
+                    orig (cons nk keys) more
+            ] [
+                bring-ents nk x origin bound als orig rev ents; \b2; \a2; \o2;
+                bring-vars sc dst x origin only b2 a2 (o2.put mark 1) (cons nk keys) more]
+        ] [bring-vars sc dst x origin only bound als orig keys more]]} vk]}];
+\check-found [what dst vkeys mkeys -> #match {
+    nil []
+  | cons [s t ->
+        if or (item-found s) or (brought-has (item-name s) dst vkeys) brought-has (item-name s) dst mkeys
+            [check-found what dst vkeys mkeys t]
+            [type-error "%s: the module exports nothing called %s" what item-name s]]}];
+
+#; "the number of the import that first brought the new name e into a
+    module under a name, by the aliases of the open modules, the innermost
+    first: where it was brought in more than once, the last time counts"
+\alias-last [val -> #match {
+    nil [none]
+  | cons [a t -> #match {alias [v x o -> if = v val [some a] [alias-last val t]]} a]}];
+\origin-in [key e -> #match {
+    nil [0]
+  | cons [als t -> #match {
+        some [a -> #match {alias [v x o -> o]} a]
+      | none [origin-in key e t]} alias-last e get-or key nil als]}];
+\frame-aliases [#match {nil [nil] | cons [f t -> #match {afr [b als -> cons als frame-aliases t]} f]}];
+\export-var [last key outer bound als -> #match {
+    nil [bound als]
+  | cons [e t ->
+        export-var last key outer
+            (if starts-with 33 e [bound.put last cons e nil] [push-word last e bound])
+            (als.put last cons (alias e #t origin-in key e outer)
+                als-behind e (get-or last nil bound) get-or last nil als) t]}];
+\am-export [d bound am -> #match {
+    nil [bound am]
+  | cons [s t ->
+        \key item-name s;
+        \ents get-or key nil bound;
+        #; "(the imports that brought them are looked up in the aliases as they were)"
+        export-var (last-part key) key (frame-aliases am.am-frames) bound (am-als am) rev ents; \b2; \als2;
+        tb-export key am.am-made; \made; \made2;
+        if or (not empty ents) or made item-found s
+            [am-export d b2 (am-set-made made2 am-set-als als2 am) t]
+            [type-error "#export: nothing called %s is in scope" key]]}];
+
+#; "acts on a mark: the names in scope after it, and what else is known"
+\do-mark [w d bound counts ->
+    \am counts.vs-m;
+    \parts split-words w 0 0;
+    \kind nth 0 parts;
+    if = kind ":mod" [
+        \k to-num (nth 1 parts) 0 0;
+        (bind-fwd bound get-or k nil am.am-fwd)
+        vs-with-m (amods #t (cons (afr bound #{}) am.am-frames) am.am-kept am.am-origin (tb-open k am.am-made)
+            (cons (unprefix nth 2 parts) am.am-canon) am.am-fwd am.am-imports) counts]
+    [if = kind ":decl" [
+        bound vs-with-m (am-set-made
+            (decl-ents (#match {nil [""] | cons [c t -> c]} am.am-canon) (nth 0 am.am-made.tb-scope) am.am-made
+                not-kind 116 tail parts) am) counts]
+    [if = kind ":end" [
+        \k to-num (nth 1 parts) 0 0;
+        #match {
+            nil [internal "no module is open"]
+          | cons [f frames -> #match {afr [b0 als ->
+                \pairs drop-n 2 parts;
+                \kept kept-aliases (iter als) (bit-names pairs) bound b0 als kept-bits bound b0 als nil pairs;
+                b0 vs-with-m (amods #t frames (am.am-kept.put k kept) am.am-origin (tb-close k am.am-made)
+                    (tail am.am-canon) am.am-fwd am.am-imports) counts]} f]
+        } am.am-frames]
+    [if = kind ":use" [
+        \n to-num (nth 1 parts) 0 0;
+        \dst unprefix nth 2 parts;
+        \x = "+" nth 3 parts;
+        \origin to-num (nth 4 parts) 0 0;
+        \items drop-n 6 parts;
+        \only if = "=" nth 5 parts [some map [s -> item-name s] items] [none];
+        bring-vars (" %d %d " (nth 0 am.am-made.tb-scope) n) dst x origin only bound (am-als am) am.am-origin nil
+            get-or n nil am.am-kept;
+        \b2; \als2; \orig2; \vkeys;
+        tb-bring n dst x origin only am.am-made; \brought; \made2;
+        check-clash "constructor" 99 am.am-imports made2 brought;
+        check-found (if and (> origin 0) not > origin len am.am-imports [nth (- origin 1) am.am-imports] ["#import"])
+            dst vkeys (kent-keys brought) items;
+        b2 vs-with-m (am-set-made made2 am-set-origin orig2 am-set-als als2 am) counts]
+    [if = kind ":export" [
+        am-export d bound am tail parts; \b2; \am2;
+        b2 vs-with-m am2 counts]
+    [bound counts]]]]]];
+
+#; "a reference in a program that has modules"
+\origins-of [w am -> #match {
+    nil [nil]
+  | cons [c t -> cons ("%d" get-or ("%s %s" w c) 0 am.am-origin) origins-of w am t]}];
+\any-origin [#match {nil [#f] | cons [o t -> if = o "0" [any-origin t] [#t]]}];
+\several [w all type counts ->
+    \name "%s!%d" w counts.vs-uses;
+    \from origins-of w counts.vs-m all;
+    \over counts.vs-over.put name all;
+    (n-word name type)
+    #; "(the origins go to inference under the name with a ! after it, and
+        the imports as they were written under :imports)"
+    vst counts.vs-counts
+        (if any-origin from [put (over.put (cat name "!") from) ":imports" counts.vs-m.am-imports] [over])
+        (+ counts.vs-uses 1) counts.vs-m];
+\vary-word-m [w type d bound counts ->
+    \names get-or w nil bound;
+    word-cands names; \cands; \hidden;
+    \all if hidden [cands]
+        [append cands append (made-of w d counts.vs-m) if builtin-names.has w [cons w nil] [nil]];
+    if > (len all) 1 [several w all type counts]
+    [#match {
+        cons [only more -> (n-word only type) counts]
+      | nil [#match {
+            cons [h t -> (n-word (h.slice 1 h.length) type) counts]
+          | nil [
+                (n-word (#match {
+                    some [e -> e.en-val]
+                  | none [if or (d.d-ctors.has w) d.d-fields.has w [cat w "::"] [w]]
+                } tb-get w counts.vs-m.am-made) type) counts]
+        } names]
+    } all]];
 #; "---------------------------------------------------------------- merging scopes
     (simplify.rs)
 
@@ -1319,10 +2446,10 @@
 #type taken {tk-field str | tk-size | tk-item num | tk-iter | tk-over over | tk-done};
 #; "One of the words that an overloaded reference could mean: a
     definition, a constructor, a field that one type has or a built-in
-    word; the field, of the name referred to, of a declared type; size or
+    word; the field of a declared type that has a name; size or
     iter of a tuple (0), a vector (1) or a map (2).  With it goes the name
     the reference is given if it is that one."
-#type cand {cd-bound binding | cd-field dtype | cd-size num | cd-iter num};
+#type cand {cd-bound binding | cd-field dtype str | cd-size num | cd-iter num};
 #type centry {centry cand str};
 #; "A use of a name that several words have, which is not settled yet:
     its number, the name the reference was given, the word whose definition
@@ -1337,8 +2464,9 @@
     o-eff : eff  o-closed : bool  o-shaped : bool};
 #; "what is known about which word an overloaded reference means: it is
     this candidate; it waits, and these could still fit; none fits; these
-    fit and none of them will do"
-#type verdict {v-pick num | v-wait (list num) | v-nofit | v-ambig (list num)};
+    fit and none of them will do; it would be the first of these but for
+    the second, which another import brought in and which takes the same"
+#type verdict {v-pick num | v-wait (list num) | v-nofit | v-ambig (list num) | v-clash num num};
 #; "the values that laying one stack on another tries, of variables and of
     row variables; the candidate's own variables are those above lo-from;
     and whether a variable of the context was given a value"
@@ -1890,7 +3018,7 @@
     #; "(a tuple is of any number of types)"
     \params if builtin [0] [if = name "tuple" [nargs] [if = name "vec" [1] [if or = name "map" = name "cursor" [2] [#match {
         some [number -> len dt-params type-of number di]
-      | none [type-error "Unknown type: %s" name]} find name di.di-numbers]]]];
+      | none [type-error "Unknown type: %s" written name]} find name di.di-numbers]]]];
     if = nargs params [not builtin] [
         type-error "The type %s takes %s, and is given %d" name
             (if = params 0 ["no arguments"] [if = params 1 ["1 argument"] ["%d arguments" params]])
@@ -1978,6 +3106,7 @@
         "drop" (b-word 1 (one a) 1 nil cons 1 one 2)
         "print" (b-word 1 (one string) 1 nil one 1)
         "read" (b-word 1 nil 1 (one string) one 1)
+        "read-file" (b-word 1 (one string) 1 (one string) one 1)
         "length" (b-word 1 (one string) 1 (one num) one 1)
         "char-at" (b-word 1 (cons string one num) 1 (one num) one 1)
         "slice" (b-word 1 (cons string two num) 1 (one string) one 1)
@@ -2117,10 +3246,10 @@
                   | some [r -> if mr.has (stack-row a) [cmap mv mr.put (stack-row a) r] [m]]} row]} m;
                 (eff (copy-stack a m2 st2) copy-stack b2 m2 st2) st2]
           | #else [x -> internal "a word has a function type"]} type]} b]
-  | cd-field [dt ->
+  | cd-field [dt fname ->
         fresh-vars (len dt-params dt) st; \args; \st2;
         cand-one (c-app (dt-name dt) args)
-            (copy ((dt-fields dt).get field) (zip-map #{} (dt-params dt) args) st2) row st2]
+            (copy ((dt-fields dt).get fname) (zip-map #{} (dt-params dt) args) st2) row st2]
   | cd-size [coll ->
         tc-fresh st; \k; \st1;
         tc-fresh st1; \v; \st2;
@@ -2308,15 +3437,28 @@
         cand-effect c field none none st; \ci; \st2;
         le-cols ci i 0 n all field le st2; \le2; \st3;
         le-rows (+ i 1) n t all field le2 st3]} e]} rest];
-\hides [i j n le hid ->
+#; "from has, for each candidate, the number of the import that brought
+    it from another module, or 0, as it is written; it is empty if none
+    was.  Two candidates that take the same and were brought in by two
+    imports clash: neither hides the other, and a use that would mean one
+    of them is an error."
+\origin-at [i -> #match {nil ["0"] | cons [h t -> if = i 0 [h] [origin-at (- i 1) t]]}];
+\clash-at [i j n le from ->
+    \a origin-at i from;
+    \b origin-at j from;
+    and (not = a "0") and (not = b "0") and (not = a b) and (le-at i j n le) le-at j i n le];
+\hides [i j n le hid from ->
     if < i j [
-        if and (not get-or i #f hid) and (le-at i j n le) le-at j i n le [#t] [hides (+ i 1) j n le hid]
+        if and (not get-or i #f hid) and (le-at i j n le) and (le-at j i n le) not clash-at i j n le from
+            [#t] [hides (+ i 1) j n le hid from]
     ] [#f]];
-\hidden-from [j n le hid -> if < j n [hidden-from (+ j 1) n le (hid.put j hides 0 j n le hid)] [hid]];
-\over-order [cands field st ->
+\hidden-from [j n le hid from ->
+    if < j n [hidden-from (+ j 1) n le (hid.put j hides 0 j n le hid from) from] [hid]];
+\over-order [cands field from st ->
     \n len cands;
     le-rows 0 n cands cands field #{} st; \le; \st2;
-    le (hidden-from 0 n le #{}) st2];
+    le (hidden-from 0 n le #{} from) st2];
+\from-of [name st -> get-or (cat name "!") nil st.tc-ov.ov-table];
 
 #; "the candidates that could fit a use that takes ctx and leaves leaves,
     and those of them that fit, by their places.  rigid: nothing will be
@@ -2340,12 +3482,19 @@
 \any-below [cs fitting n le -> #match {
     nil [#f]
   | cons [c t -> if all-le c fitting n le [#t] [any-below t fitting n le]]} cs];
-\all-strict [c ds n le -> #match {
+\all-strict [c ds n le from -> #match {
     nil [#t]
-  | cons [d t -> if or (= d c) and (le-at c d n le) not le-at d c n le [all-strict c t n le] [#f]]} ds];
-\first-strict [cs could n le -> #match {
+  | cons [d t ->
+        if or (= d c) and (le-at c d n le) or (not le-at d c n le) clash-at c d n le from
+            [all-strict c t n le from] [#f]]} ds];
+\first-strict [cs could n le from -> #match {
     nil [none]
-  | cons [c t -> if all-strict c could n le [some c] [first-strict t could n le]]} cs];
+  | cons [c t -> if all-strict c could n le from [some c] [first-strict t could n le from]]} cs];
+#; "(the other that two imports brought in, if there is one)"
+\rival [c ds n le from -> #match {
+    nil [none]
+  | cons [d t -> if and (not = d c) clash-at c d n le from [some d] [rival c t n le from]]} ds];
+\picked [c could n le from -> #match {some [d -> v-clash c d] | none [v-pick c]} rival c could n le from];
 \first-least [cs could n le -> #match {
     nil [none]
   | cons [c t -> if all-le c could n le [some c] [first-least t could n le]]} cs];
@@ -2355,23 +3504,25 @@
     one, because several fit and none that could fit is as specific as all
     of them, that is an error.  default: nothing more will be known, and
     the most specific of those that could fit will do."
-\verdict-of [could fitting n le default ->
+\verdict-of [could fitting n le default from ->
     if empty could [v-nofit]
     [if = 1 len could [v-pick nth 0 could]
     [if not any-below could fitting n le [v-ambig fitting]
     [#match {
-        some [c -> v-pick c]
+        some [c -> picked c could n le from]
       | none [
-            if default [#match {some [c -> v-pick c] | none [v-wait could]} first-least could could n le]
+            if default [#match {some [c -> picked c could n le from] | none [v-wait could]}
+                            first-least could could n le]
                        [v-wait could]]
-    } first-strict fitting could n le]]]];
+    } first-strict fitting could n le from]]]];
 \decide-use [o default st ->
-    \field before-colon o.o-name 0;
-    over-order o.o-cands field st; \le; \hid; \st2;
+    \field src-name o.o-name;
+    \from from-of o.o-name st;
+    over-order o.o-cands field from st; \le; \hid; \st2;
     could-fit o.o-cands 0 hid field (eff-in o.o-eff) (some eff-out o.o-eff) o.o-closed #f
         (top-item (eff-in o.o-eff) st2) nil nil st2;
     \could; \fitting; \st3;
-    (verdict-of could fitting (len o.o-cands) le default) st3];
+    (verdict-of could fitting (len o.o-cands) le default from) st3];
 
 \ov-with [st o -> tc st.tc-count st.tc-vsub st.tc-rsub st.tc-used st.tc-pending st.tc-solved st.tc-guess st.tc-age st.tc-top o];
 \ov-res-put [k v st -> \o st.tc-ov;
@@ -2393,7 +3544,7 @@
 
 #; "the use o means its candidate k"
 \commit [o k st -> #match {centry [c name ->
-    \field before-colon o.o-name 0;
+    \field src-name o.o-name;
     \mine eff-in o.o-eff;
     #; "(a candidate of the shape they all have is given the use's own
         row, so that settling it gives no row a value: the row may have
@@ -2448,7 +3599,7 @@
     is whether that told anything."
 \improve [o could st ->
     \mine eff-in o.o-eff;
-    cand-effects o.o-cands (before-colon o.o-name 0) (top-item mine st) could st; \effects; \st2;
+    cand-effects o.o-cands (src-name o.o-name) (top-item mine st) could st; \effects; \st2;
     \ins sprune-ins st2 effects;
     \outs sprune-outs st2 effects;
     imp-side (stack-items mine) ins 0 (least-len (len stack-items mine) ins) #f st2; \told; \st3;
@@ -2461,21 +3612,31 @@
 \cand-list [o ks st -> #match {
     nil [nil]
   | cons [k t -> #match {centry [c name ->
-        cand-effect c (before-colon o.o-name 0) none none st; \e; \st2;
+        cand-effect c (src-name o.o-name) none none st; \e; \st2;
         cons (show (c-func (eff-in e) eff-out e) st2) cand-list o t st2]} nth k o.o-cands]} ks];
 \up-to [i n -> if < i n [cons i up-to (+ i 1) n] [nil]];
 \where-of [o -> #match {some [w -> " in %s" before-colon w 0] | none [""]} o.o-within];
 \no-fit [o st ->
-    type-error "No %s fits %s%s: there are %s" (before-colon o.o-name 0)
+    type-error "No %s fits %s%s: there are %s" (src-name o.o-name)
         (show (c-func (eff-in o.o-eff) eff-out o.o-eff) st) (where-of o)
         join ", " cand-list o (up-to 0 len o.o-cands) st];
 \ambiguous [o which st ->
     type-error "Cannot tell which %s is meant%s for %s: %s fit and none of them is more specific than the others"
-        (before-colon o.o-name 0) (where-of o) (show-stack (eff-in o.o-eff) st)
+        (src-name o.o-name) (where-of o) (show-stack (eff-in o.o-eff) st)
         join ", " cand-list o which st];
+#; "a use that would mean the candidate c if another import had not
+    brought in d, which takes the same (the one brought in first is named
+    first)"
+\clash-error [o c d st ->
+    \from from-of o.o-name st;
+    \imports get-or ":imports" nil st.tc-ov.ov-table;
+    type-error "Cannot tell which %s is meant%s: %s and %s both bring in one of type %s; import one of them with 'as'"
+        (src-name o.o-name) (where-of o)
+        (import-text (to-num (origin-at d from) 0 0) imports) (import-text (to-num (origin-at c from) 0 0) imports)
+        join ", " cand-list o (cons c nil) st];
 \undecided [o st ->
     type-error "Cannot tell which %s is meant%s (%s); declare the type of the value"
-        (before-colon o.o-name 0) (where-of o) join ", " cand-list o (up-to 0 len o.o-cands) st];
+        (src-name o.o-name) (where-of o) join ", " cand-list o (up-to 0 len o.o-cands) st];
 
 #; "Settles the overloaded uses that can be now, among those met since
     the innermost set of words being inferred was begun, and again for as
@@ -2491,6 +3652,7 @@
                     v-pick [k -> sweep (+ i 1) floor #t t commit-at i o k st2]
                   | v-wait [could -> improve o could st2; \told; \st3; sweep (+ i 1) floor (or any told) t st3]
                   | v-nofit [no-fit o st2]
+                  | v-clash [c d -> clash-error o c d st2]
                   | v-ambig [which -> sweep (+ i 1) floor any t st2]} v]]
       | #else [x -> sweep (+ i 1) floor any t st]} what]} p]} rest];
 \settle-overloads [st ->
@@ -2509,9 +3671,22 @@
 \close-since [fields st -> set-pending (close-from 0 fields st.tc-pending) st];
 
 \has-colon [s i -> if < i s.length [if = 58 s.char-at i [#t] [has-colon s + i 1]] [#f]];
+#; "Is it the name that a variable was given (name:N)?  What declarations
+    make and the built-in words keep their names, in which there is no
+    colon, or two together (module::name)."
+\is-variable [name -> and (has-colon name 0) not has-colons name 0];
+#; "The name of an overloaded reference is the name that was written, a !,
+    which no word can be written with, and a number."
+\before-bang [s i -> if < i s.length [if = 33 s.char-at i [s.slice 0 i] [before-bang s + i 1]] [s]];
+\src-name [s -> before-bang s 0];
+\is-over [s -> < (src-name s).length s.length];
+#; "a name that was looked for and not found has :: after it (see
+    missing): the name as it was written"
+\written [s -> \n s.length;
+    if > n 2 [if and (= 58 s.char-at - n 1) = 58 s.char-at - n 2 [s.slice 0 - n 2] [s]] [s]];
 \field-cands [name -> #match {
     nil [nil]
-  | cons [dt t -> cons (centry (cd-field dt) name) field-cands name t]}];
+  | cons [dt t -> cons (centry (cd-field dt name) name) field-cands name t]}];
 \types-of [di -> #match {nil [nil] | cons [n t -> cons (type-of n di) types-of di t]}];
 #; "the candidates of a reference, from their names: the words in scope,
     and what the name means everywhere, a field that several types have
@@ -2519,7 +3694,7 @@
 \gather [names en cands blind st -> #match {
     nil [(rev cands) blind st]
   | cons [name t ->
-        \bare not has-colon name 0;
+        \bare not is-variable name;
         if and bare en.e-di.di-shared.has name [
             gather t en (rev-onto cands field-cands name types-of en.e-di en.e-di.di-shared.get name) blind st
         ] [if and bare not en.e-table.has name [
@@ -2546,7 +3721,7 @@
 \least-in [n st -> #match {nil [n] | cons [e t -> least-in (min n shape-in e st) st t]}];
 #; "The effect of a reference to a name that several words have."
 \overloaded [w type names en st ->
-    \source before-colon w 0;
+    \source src-name w;
     gather names en nil nil st; \cands; \blind; \st1;
     if not empty blind [
         #; "nothing is known yet of what one of them takes: this pass is
@@ -2557,7 +3732,8 @@
     ] [#match {
         some [written ->
             #; "a type written for the use is what it is chosen by"
-            over-order cands source st1; \le; \hid; \st2;
+            \from from-of w st1;
+            over-order cands source from st1; \le; \hid; \st2;
             annot written nil #{} en.e-di st2; \ct; \names2; \st3;
             (#match {
                 c-func [a b -> a st3]
@@ -2568,8 +3744,11 @@
                 v-pick [k -> #match {centry [c name ->
                     cand-effect c source none (top-item ctx st5) ov-res-put w name st5]} nth k cands]
               | v-nofit [type-error "No %s takes %s, as the type written for it says" source show-stack ctx st5]
+              | v-clash [c d ->
+                    clash-error (over 0 w (#match {nil [none] | cons [dw t -> some dw]} st5.tc-ov.ov-defining)
+                        cands (eff ctx ctx) #t #f) c d st5]
               | #else [x -> type-error "Cannot tell which %s is meant by the type written for it" source]
-            } verdict-of could fitting (len cands) le #f]
+            } verdict-of could fitting (len cands) le #f from]
       | none [
             #; "what all the candidates have in common is known at once"
             cand-effects cands source none (up-to 0 len cands) st1; \effects; \st2;
@@ -2587,35 +3766,27 @@
                 (append st5.tc-pending cons (pend (tk-over o) (c-func (cstk row ins) out) c-atom "num") nil) st5]
     } type]];
 
-#; "The program's main, where several words are called main: the call
-    chooses among them as any call of an overloaded word on a known stack
-    does, the one that fits it, the most specific if several do.  The
-    answer is its name, or nothing if none can be called so."
+#; "The program's main, where several words are called main.  A program
+    has one main: of the words called so, at most one can be called with
+    the number of arguments and the arguments.  The answer is its name, or
+    nothing if none can be called so."
 \split-words [s i from ->
     if < i s.length [
         if = 32 s.char-at i [cons (s.slice from i) split-words s (+ i 1) + i 1] [split-words s (+ i 1) from]
     ] [cons (s.slice from i) nil]];
-\main-cands [en -> #match {
+\fitting-mains [en st -> #match {
     nil [nil]
-  | cons [name t -> #match {
-        some [b -> #match {binding [type word qs varies id ->
-            if word [cons (centry (cd-bound b) name) main-cands en t] [main-cands en t]]} b]
-      | none [main-cands en t]} find name en.e-table]}];
+  | cons [name t ->
+        if is-some (find-main name en st).tc-top.tp-entry [cons name fitting-mains en st t]
+                                                           [fitting-mains en st t]]}];
 \choose-main [names en st ->
     if = 1 len names [(some nth 0 names) st] [
-        \cands main-cands en names;
-        \ground st.tc-top.tp-ground;
-        \ctx cstk ground cons (c-app "vec" cons (c-atom "str") nil) cons (c-atom "num") nil;
-        over-order cands "main" st; \le; \hid; \st2;
-        could-fit cands 0 hid "main" ctx (some cstk ground cons (c-atom "num") nil) #t #f
-            (top-item ctx st2) nil nil st2;
-        \could; \fitting; \st3;
-        #match {
-            v-pick [k -> #match {centry [c name -> (some name) st3]} nth k cands]
-          | v-nofit [none st3]
-          | #else [x -> type-error
-                "Cannot tell which main is the program's: more than one can be called with the number of arguments and the arguments"]
-        } verdict-of could fitting (len cands) le #t]];
+        \fitting fitting-mains en st names;
+        if empty fitting [none st]
+        [if = 1 len fitting [(some nth 0 fitting) st]
+        [type-error
+            "A program has one main: %d words called main can be called with the number of arguments and the arguments"
+            len fitting]]]];
 
 #; "---------------------------------------------------------------- inference"
 
@@ -2819,7 +3990,7 @@
                     some [p -> #match {partial [ctor number ->
                         type-error "Unbound word: %s (a field of %s, but not of every constructor of %s with the same type; use #match)"
                             w ctor dt-name type-of number en.e-di]} p]
-                  | none [type-error "Unbound word: %s" w]} find w en.e-di.di-partial]} item-word w]]]]
+                  | none [type-error "Unbound word: %s" written w]} find w en.e-di.di-partial]} item-word w]]]]
       | some [b -> #match {binding [type word qs varies id ->
             \st1 if > id 0 [set-used id st] [st];
             instantiate qs st1; \m; \st2;
@@ -3053,6 +4224,7 @@
                         improve o could st2; \told; \st3;
                         settle-pass + i 1 mark last outer (cons (pend (tk-over o) from to) kept) (or settled told) di st3 rest]
                   | v-nofit [no-fit o st2]
+                  | v-clash [c d -> clash-error o c d st2]
                   | v-ambig [which -> ambiguous o which st2]} v]
           | #else [x ->
                 if is-var vprune from st [settle-pass + i 1 mark last outer (cons p kept) settled di st rest]
@@ -3068,6 +4240,7 @@
                 decide-use o #t st; \v; \st2;
                 #match {
                     v-pick [k -> (some rev-onto rest before) commit o k st2]
+                  | v-clash [c d -> clash-error o c d st2]
                   | #else [x -> default-one + i 1 mark (cons p before) st2 rest]} v]]
       | #else [x -> default-one + i 1 mark (cons p before) st rest]} what]} p]}];
 \first-over [i mark -> #match {
@@ -3117,7 +4290,7 @@
       | some [name ->
             \of #match {
                 some [c -> #match {cfields [n fields -> n]} c]
-              | none [type-error "#match: %s is not a constructor" name]} find name di.di-ctors;
+              | none [type-error "#match: %s is not a constructor" written name]} find name di.di-ctors;
             if among name named [type-error "#match: there are two arms for %s" name]
             [#match {
                 none [match-arms t (cons name named) (some of) di]
@@ -3424,7 +4597,7 @@
 #; "each overloaded reference becomes the word it means"
 \settled-node [res node -> #match {
     n-word [w type ->
-        if has-colons w 0 [
+        if is-over w [
             if res.has w [n-word (res.get w) type]
                [type-error "Internal compiler error: the overloaded word %s was not settled" w]
         ] [node]]
@@ -3621,6 +4794,7 @@
         "call" un d-none "call"
         "print" un d-none "print"
         "read" (cons (ins d-stack "read" a-none a-none) nil)
+        "read-file" un d-stack "file"
         "length" un d-stack "len"
         "fail" un d-none "fail"
         #; "the call of main: the instruction pushes the number of
@@ -3879,7 +5053,9 @@
 
     The last thing in a value that is made of others is its mark: a number
     that no other value has, by which it is known again when the values
-    are written down, however often it is reached.  The mark is 0 in a
+    are written down, however often it is reached.  It is below 0 if there
+    is no closure anywhere in the value, which is then not looked through
+    for the environments that are still in use.  The mark is 0 in a
     bare value, which has no marks anywhere in it.  Two bare values are
     equal exactly if the machine's values are, and they are in the order
     that the machine has its values in, which is the order of the keys of
@@ -3904,7 +5080,7 @@
     o-mov | o-add | o-sub | o-mul | o-div | o-mod | o-lt | o-gt | o-eq | o-not | o-dmod | o-jz | o-jmp
   | o-clos | o-print | o-call | o-pop | o-and | o-or | o-fmt | o-new | o-get | o-fld | o-jtag | o-read
   | o-len | o-char | o-fail | o-slice | o-mark | o-tup | o-vec | o-map | o-at | o-key | o-has | o-put
-  | o-size | o-iter | o-done | o-next | o-args | o-exit};
+  | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file};
 #type xins {xins dst xop arg arg};
 #type xquot {xquot num num num (list xins)};
 #; "a call that is under way: the code still to run, the registers and
@@ -3912,10 +5088,23 @@
 #type xframe {xframe (list xins) (map num val) num};
 #; "the environments by number, and the number of the one made last; the
     calls under way; for each literal under way the stack that was there
-    when it began; and the mark given last"
+    when it began; the mark given last; and how many environments there
+    may be before those that nothing can reach any more are let go"
 #type mach {
     x-envs : (map num xenv)  x-made : num  x-frames : (list xframe)  x-marks : (list (list val))
-    x-mark : num};
+    x-mark : num  x-limit : num};
+#; "the closures found in values, and the marks of the values that have
+    been gone through"
+#type xfind {f-found : (list val)  f-seen : (map num bool)};
+#; "code that can still run when the initialisation is over: a
+    quotation, how many environments that are not made yet it runs below
+    one that is, and that one"
+#type xrun {xrun num num num};
+#; "the variables that such code refers to, by environment and place,
+    with their values; the code that has been looked through; and the
+    marks of the values that have been"
+#type xreach {
+    r-kept : (map num (map num val))  r-run : (map (tuple num num num) bool)  r-seen : (map num bool)};
 #; "the program: its quotations and constructors by number, and the
     numbers of the names of fields"
 #type xprog {x-quots : (map num xquot)  x-ctors : (map num cinfo)  x-names : (map str num)};
@@ -3951,6 +5140,35 @@
   | #else [x -> v]} v]];
 \x-bare-all [#match {nil [nil] | cons [h t -> cons (x-bare h) x-bare-all t]}];
 \x-bare-items [c acc -> if done c [acc] [next c; \k; \v; \rest; x-bare-items rest acc.put k x-bare v]];
+
+#; "is there a closure anywhere in the value?  (Its mark says so; a bare
+    value is looked through.)"
+\x-holds [#match {
+    v-clos [q e -> #t]
+  | v-data [tag id fields mark -> if = mark 0 [x-any-holds fields] [> mark 0]]
+  | v-group [shape items mark -> if = mark 0 [x-any-holds x-values iter items] [> mark 0]]
+  | v-map [pairs mark -> if = mark 0 [x-any-holds x-keyvals iter pairs] [> mark 0]]
+  | v-cursor [gone over where -> x-holds over]
+  | #else [v -> #f]}];
+\x-any-holds [#match {nil [#f] | cons [h t -> if x-holds h [#t] [x-any-holds t]]}];
+#; "the mark of a value with a closure in it, or of one with none"
+\x-signed [mark holds -> if holds [mark] [- 0 mark]];
+
+#; "The closures in a value, in front of those found before.  A value
+    that is made of others is gone through once, and one whose mark says
+    that there is no closure in it not at all."
+\x-gone [mark f -> if < mark 0 [#t] [if = mark 0 [#f] [f.f-seen.has mark]]];
+\x-going [mark f -> if = mark 0 [f] [xfind f.f-found f.f-seen.put mark #t]];
+\x-find [v f -> #match {
+    v-clos [q e -> xfind (cons v f.f-found) f.f-seen]
+  | v-data [tag id fields mark -> if x-gone mark f [f] [x-find-all fields x-going mark f]]
+  | v-group [shape items mark -> if x-gone mark f [f] [x-find-items (iter items) x-going mark f]]
+  | v-map [pairs mark -> if x-gone mark f [f] [x-find-pairs (iter pairs) x-going mark f]]
+  | v-cursor [gone over where -> x-find over f]
+  | #else [x -> f]} v];
+\x-find-all [vals f -> #match {nil [f] | cons [v t -> x-find-all t x-find v f]} vals];
+\x-find-items [c f -> if done c [f] [next c; \k; \v; \rest; x-find-items rest x-find v f]];
+\x-find-pairs [c f -> if done c [f] [next c; \k; \v; \rest; x-find-pairs rest x-find v x-find k f]];
 
 #; "arithmetic that stops where the machine's does"
 \x-add [a b ->
@@ -4106,7 +5324,7 @@
     "fld" o-fld  "jtag" o-jtag  "read" o-read  "len" o-len  "char" o-char  "fail" o-fail
     "slice" o-slice  "mark" o-mark  "tup" o-tup  "vec" o-vec  "map" o-map  "at" o-at  "key" o-key
     "has" o-has  "put" o-put  "size" o-size  "iter" o-iter  "done" o-done  "next" o-next
-    "args" o-args  "exit" o-exit}];
+    "args" o-args  "exit" o-exit  "file" o-file}];
 \x-decode [ops -> #match {
     nil [nil]
   | cons [i t -> #match {ins [d op a1 a2 ->
@@ -4128,7 +5346,8 @@
         if = e 0 [v-quot n] [#match {xenv [parent depth count vars -> get-or n v-none vars]} m.x-envs.get e]]
   | a-obj [n -> x-bad]} a];
 \x-set [eid n v m -> #match {xenv [parent depth count vars ->
-    mach (m.x-envs.put eid (xenv parent depth count vars.put n v)) m.x-made m.x-frames m.x-marks m.x-mark]}
+    mach (m.x-envs.put eid (xenv parent depth count vars.put n v)) m.x-made m.x-frames m.x-marks m.x-mark
+        m.x-limit]}
     m.x-envs.get eid];
 
 \x-skip [n code ->
@@ -4154,7 +5373,7 @@
         cons [v t2 -> \key x-bare k; x-paired (if acc.has key [acc] [acc.put key v]) t2]
       | nil [x-stop "map: a key has no value"]} t]}];
 #; "the machine with one more mark given"
-\x-marked [m -> mach m.x-envs m.x-made m.x-frames m.x-marks + m.x-mark 1];
+\x-marked [m -> mach m.x-envs m.x-made m.x-frames m.x-marks (+ m.x-mark 1) m.x-limit];
 #; "the field of a value whose name has a number"
 \x-field [want names decls values -> #match {
     nil [internal "a value has no such field"]
@@ -4170,7 +5389,7 @@
     nil [#match {
         nil [none m]
       | cons [f above -> #match {xframe [c r e ->
-            x-run c r e stack (mach m.x-envs m.x-made above m.x-marks m.x-mark) p]} f]} m.x-frames]
+            x-run c r e stack (mach m.x-envs m.x-made above m.x-marks m.x-mark m.x-limit) p]} f]} m.x-frames]
   | cons [i rest -> #match {xins [d op a1 a2 ->
         \v1 x-arg a1 regs eid m;
         \v2 x-arg a2 regs eid m;
@@ -4180,15 +5399,58 @@
   | d-reg [n -> x-run code (regs.put n v) eid stack m p]
   | d-var [n -> x-run code regs eid stack (x-set eid n v m) p]
   | d-none [x-run code regs eid stack m p]} d];
+#; "The environments that are still in use: those that can be reached
+    from the closures at hand (work), which are the ones the closures are
+    linked to, the ones those are linked to in turn, and the ones that
+    the closures in the variables of all these are linked to.  With them,
+    the marks of the values gone through."
+\g-mark [work live seen envs -> #match {
+    nil [live seen]
+  | cons [v t -> #match {
+        v-clos [q e -> g-env e t live seen envs]
+      | #else [x -> x-bad]} v]} work];
+\g-env [e work live seen envs ->
+    if (if = e 0 [#t] [live.has e]) [g-mark work live seen envs] [#match {xenv [parent depth count vars ->
+        \f x-find-items (iter vars) xfind work seen;
+        g-env parent f.f-found (live.put e #t) f.f-seen envs]} envs.get e]];
+#; "what the calls under way hold: the closures in their registers, and
+    their environments, each as a closure that is linked to it"
+\g-frames [frames f -> #match {
+    nil [f]
+  | cons [fr above -> #match {xframe [c r e ->
+        \f2 x-find-items (iter r) f;
+        g-frames above xfind (cons (v-clos 0 e) f2.f-found) f2.f-seen]} fr]} frames];
+\g-stacks [stacks f -> #match {nil [f] | cons [s t -> g-stacks t x-find-all s f]} stacks];
+\g-kept [c envs acc -> if done c [acc] [next c; \e; \v; \rest; g-kept rest envs acc.put e envs.get e]];
+\x-most [a b -> if > a b [a] [b]];
+#; "how many environments are made, at the least, between two times that
+    the ones no longer in use are let go"
+\x-spare [1024];
+#; "The machine without the environments that nothing can reach any
+    more: not the stack, nor a call under way, nor the environment that
+    the call about to be made is linked to (penv), nor anything that these
+    lead to.  The next time is when as many more have been made as are
+    left, or as a quarter of what was gone through to find them, and never
+    fewer than x-spare: so the work comes to a few steps for each environment
+    that is made, and no more are held than a few times those in use."
+\x-collect [penv stack m ->
+    \f g-frames m.x-frames g-stacks m.x-marks x-find-all stack xfind (cons (v-clos 0 penv) nil) #{};
+    g-mark f.f-found #{} f.f-seen m.x-envs; \live; \seen;
+    \kept g-kept (iter live) m.x-envs #{};
+    \work + seen.size + kept.size + (len stack) len m.x-frames;
+    mach kept m.x-made m.x-frames m.x-marks m.x-mark
+        (+ kept.size x-most x-spare x-most kept.size / work 4)];
 #; "a call: the frame of a call that is the last thing its quotation does
     is not kept, and a quotation that has variables gets an environment"
 \x-enter [q penv code regs eid stack m p -> #match {xquot [rsize vsize dskip body ->
     \frames if x-ends code [m.x-frames] [cons (xframe code regs eid) m.x-frames];
-    if = vsize 0 [x-run body #{} penv stack (mach m.x-envs m.x-made frames m.x-marks m.x-mark) p] [
+    \m1 mach m.x-envs m.x-made frames m.x-marks m.x-mark m.x-limit;
+    if = vsize 0 [x-run body #{} penv stack m1 p] [
         \id + m.x-made 1;
+        \m2 if < m.x-envs.size m.x-limit [m1] [x-collect penv stack m1];
         x-run body #{} id stack
-            (mach (m.x-envs.put id (xenv penv (+ 1 x-depth penv m.x-envs) vsize #{})) id frames m.x-marks
-                m.x-mark)
+            (mach (m2.x-envs.put id (xenv penv (+ 1 x-depth penv m2.x-envs) vsize #{})) id frames m.x-marks
+                m.x-mark m2.x-limit)
             p]]} p.x-quots.get q];
 #; "one instruction: v1 and v2 are its arguments, and code what follows it"
 \x-do [op d v1 v2 code regs eid stack m p -> #match {
@@ -4224,7 +5486,8 @@
   | o-new [#match {cinfo [name id type tag fields ->
         x-take (len fields) stack; \items; \below;
         \m2 x-marked m;
-        x-out d (v-data tag id items m2.x-mark) code regs eid below m2 p]} p.x-ctors.get x-num v1]
+        x-out d (v-data tag id items x-signed m2.x-mark x-any-holds items) code regs eid below m2 p]}
+        p.x-ctors.get x-num v1]
   | o-get [#match {
         v-data [tag id fields mark ->
             x-out d (x-field (x-num v2) p.x-names (ci-fields p.x-ctors.get id) fields)
@@ -4236,7 +5499,9 @@
   | o-jtag [#match {
         v-data [tag id fields mark -> x-run (x-skip tag code) regs eid stack m p]
       | #else [v -> x-bad]} v1]
-  | o-mark [x-run code regs eid nil (mach m.x-envs m.x-made m.x-frames (cons stack m.x-marks) m.x-mark) p]
+  | o-mark [
+        x-run code regs eid nil
+            (mach m.x-envs m.x-made m.x-frames (cons stack m.x-marks) m.x-mark m.x-limit) p]
   | o-tup [x-literal 0 d code regs eid stack m p]
   | o-vec [x-literal 1 d code regs eid stack m p]
   | o-map [x-literal 2 d code regs eid stack m p]
@@ -4269,7 +5534,8 @@
         v-map [pairs mark -> #match {
             cons [v below ->
                 \m2 x-marked m;
-                x-out d (v-map (pairs.put (x-bare v2) v) m2.x-mark) code regs eid below m2 p]
+                \holds if x-holds v1 [#t] [if x-holds v2 [#t] [x-holds v]];
+                x-out d (v-map (pairs.put (x-bare v2) v) x-signed m2.x-mark holds) code regs eid below m2 p]
           | nil [x-empty]} stack]
       | #else [v -> x-bad]} v1]
   | o-size [x-out d (x-size v1) code regs eid stack m p]
@@ -4288,6 +5554,7 @@
       | #else [v -> x-bad]} v1]
   | o-print [x-stop "only main, and what it calls, can print"]
   | o-read [x-stop "only main, and what it calls, can read"]
+  | o-file [x-stop "only main, and what it calls, can read-file"]
   | o-fail [fail "Initialisation failed: %s" x-str v1]
   | o-args [#match {
         cons [i rest -> #match {xins [d2 op2 b1 b2 -> (some x-arg b1 regs eid m) m]} i]
@@ -4298,9 +5565,10 @@
 \x-literal [kind d code regs eid stack m p -> #match {
     cons [outer marks ->
         \mark + m.x-mark 1;
-        x-out d (if = kind 2 [v-map (x-paired #{} stack) mark]
-                             [v-group kind (x-indexed 0 #{} stack) mark])
-            code regs eid outer (mach m.x-envs m.x-made m.x-frames marks mark) p]
+        \signed x-signed mark x-any-holds stack;
+        x-out d (if = kind 2 [v-map (x-paired #{} stack) signed]
+                             [v-group kind (x-indexed 0 #{} stack) signed])
+            code regs eid outer (mach m.x-envs m.x-made m.x-frames marks mark m.x-limit) p]
   | nil [internal "the end of a literal that was not begun"]} m.x-marks];
 
 #; "---------------------------------------------------------------- initialised values
@@ -4400,6 +5668,69 @@
         shot st2.s-seen st2.s-lines st2.s-count st2.s-objs
             (st2.s-envs.put e ("e %d %d%s" e parent x-concat rs)) st2.s-begun st2.s-quots]} envs.get e]];
 
+#; "The variables that the code which can still run refers to, when the
+    initialisation is over (reached in vm.rs): the environments with those
+    variables and no others.
+
+    The code that can still run is that of the closures that main can
+    reach, main being one, and of the closures which that code makes.  A
+    closure is reached through the values of such variables and through
+    nothing else.  The code of a quotation names a variable by how many
+    links up from the environment it runs in the variable is; it runs in
+    the closure's environment, or in a new one linked to that, and the
+    closures it makes are linked to one of those in turn.
+
+    The environment so many links up from where code runs, and how many
+    new ones are still below it:"
+\r-up [below e links envs -> if < links below [(- below links) e] [0 x-up (- links below) e envs]];
+\r-own [q p -> #match {xquot [rsize vsize dskip body -> if = vsize 0 [0] [1]]} p.x-quots.get q];
+#; "the code of closures, in front of the code that is to be looked through"
+\r-add [found work p -> #match {
+    nil [work]
+  | cons [v t -> #match {
+        v-clos [q e -> r-add t (cons (xrun q (r-own q p) e) work) p]
+      | #else [x -> internal "main is not a function"]} v]} found];
+#; "an argument of an instruction: a variable of an environment that is
+    made is referred to, and the closures in its value can be called"
+\r-arg [a below e work r envs p -> #match {
+    a-disp [links n ->
+        r-up below e links envs; \b; \x;
+        if or > b 0 = x 0 [work r] [
+            \kept get-or x #{} r.r-kept;
+            if kept.has n [work r] [#match {xenv [parent depth count vars ->
+                \v get-or n v-none vars;
+                \f x-find v xfind nil r.r-seen;
+                (r-add f.f-found work p) xreach (r.r-kept.put x kept.put n v) r.r-run f.f-seen]} envs.get x]]]
+  | #else [x -> work r]} a];
+\r-code [code below e work r envs p -> #match {
+    nil [r-mark work r envs p]
+  | cons [i rest -> #match {xins [d op a1 a2 -> #match {
+        o-clos [#match {
+            a-disp [depth made -> #match {xquot [rsize vsize dskip body ->
+                r-up below e dskip envs; \b; \x;
+                r-code rest below e (cons (xrun made (if = vsize 0 [b] [+ b 1]) x) work) r envs p]}
+                p.x-quots.get made]
+          | #else [a -> x-bad]} a1]
+      | #else [o ->
+            r-arg a1 below e work r envs p; \work1; \r1;
+            r-arg a2 below e work1 r1 envs p; \work2; \r2;
+            r-code rest below e work2 r2 envs p]} op]} i]} code];
+\r-mark [work r envs p -> #match {
+    nil [r]
+  | cons [w t -> #match {xrun [q below e ->
+        \key #(q below e);
+        if r.r-run.has key [r-mark t r envs p] [#match {xquot [rsize vsize dskip body ->
+            r-code body below e t (xreach r.r-kept (r.r-run.put key #t) r.r-seen) envs p]} p.x-quots.get q]]} w]}
+    work];
+\r-pruned [c kept acc ->
+    if done c [acc] [
+        next c; \e; \env; \rest;
+        r-pruned rest kept
+            acc.put e #match {xenv [parent depth count vars -> xenv parent depth count get-or e #{} kept]} env]];
+\x-reached [main envs p ->
+    \r r-mark (r-add (cons main nil) nil p) (xreach #{} #{} #{}) envs p;
+    r-pruned (iter envs) r.r-kept #{}];
+
 #; "The quotations that can still be called: those that the closures are
     of, and those that these make closures of in turn."
 \x-clos-of [work -> #match {
@@ -4451,14 +5782,14 @@
 \x-initialise [quots entry d ->
     \all x-numbered 0 #{} quots;
     \p xprog (x-decoded x-opcodes (iter all) #{}) (x-ctor-table #{} d.d-clist) d.d-fields;
-    x-enter entry 0 nil #{} 0 nil (mach #{} 0 nil nil 0) p; \found; \m;
+    x-enter entry 0 nil #{} 0 nil (mach #{} 0 nil nil 0 x-spare) p; \found; \m;
     #match {
         none [
             print "0";
             print-ctors d d.d-clist;
             print-quots cons (quot 0 0 0 nil) nil]
       | some [mv ->
-            x-object mv (shot #{} #{} 0 nil #{} #{} #{}) m.x-envs; \n; \st;
+            x-object mv (shot #{} #{} 0 nil #{} #{} #{}) (x-reached mv m.x-envs p); \n; \st;
             \live x-live (members iter st.s-quots) #{} all;
             \places x-places (iter live) 0 #{};
             print "%d" live.size;
@@ -4517,8 +5848,8 @@
     that may leave things on the stack.  The statements of a program are
     run here, and it is printed as it is when they have run; a fragment
     is printed as it was compiled."
-\compile [src prog ->
-    parse src prog; \code; \words; \decls;
+\compile [src prog pth ->
+    parse src prog pth; \code; \words; \decls; \pm;
     \d make-data decls;
     (#match {
         none [
@@ -4529,9 +5860,12 @@
             } words;
             none nil #{}]
       | some [node ->
-            declare-words node words; \node2; \fwd; \bound;
-            vary node2 d bound nil (vst #{} #{} 0); \renamed; \counts;
-            (some merge renamed) fwd counts.vs-over]} code); \merged0; \fwd; \over;
+            declare-words node words pm.pm-on; \node2; \fwd; \bound; \byname;
+            vary node2 d bound nil
+                (vst #{} #{} 0 amods pm.pm-on nil #{} #{} tb-new nil byname pm.pm-imports);
+            \renamed; \counts;
+            #; "(a program of modules may be marks and nothing else)"
+            (if is-gone renamed [none] [some merge renamed]) fwd counts.vs-over]} code); \merged0; \fwd; \over;
     typecheck merged0 d fwd over; \entry; \res;
     \merged #match {none [none] | some [node -> some settled-node res node]} merged0;
     #match {
@@ -4554,7 +5888,11 @@
     input says that it is a fragment and not a program:
 
         parlesvm parlesc.code program.par
-        parlesvm parlesc.code fragment.par --fragment"
+        parlesvm parlesc.code fragment.par --fragment
+
+    The name of the input is where the files that the program imports are
+    looked for from (not if it is -, the standard input)."
 \main [argv argc ->
-    compile read (if > argc 2 [not = "--fragment" argv.at 2] [#t]);
+    compile read (if > argc 2 [not = "--fragment" argv.at 2] [#t])
+        (if > argc 1 [if = "-" argv.at 1 [""] [argv.at 1]] [""]);
     0]

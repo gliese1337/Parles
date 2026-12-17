@@ -6,8 +6,8 @@ recursive words, for speed). Each time the requirement was that programs compile
 text and are rejected with the same messages as before. These are the tools that checked it.
 They need Python 3 and nothing else.
 
-All of them but `gen_program.py`, `gen_init.py`, `run_programs.py`, `rundiff.py`, `selfdiff.py`
-and the groups `structure` and `init` of `gen_mutate.py` work on _fragments_: code that leaves what it works out on the stack, which is
+All of them but `gen_program.py`, `gen_init.py`, `gen_modules.py`, `gen_rebound.py`, `run_programs.py`, `rundiff.py`, `selfdiff.py`
+and the groups `structure`, `init` and `modules` of `gen_mutate.py` work on _fragments_: code that leaves what it works out on the stack, which is
 what there is to compare and to look at. Where a tool is given a compiler or a machine, the
 command may have arguments, and for fragments it has one: `"target/release/parlesc --fragment"`,
 `"target/release/parlesvm --fragment"`. A build from before there were programs takes no such
@@ -43,6 +43,8 @@ Each writes one program per line and is repeatable from its seed.
 | `gen_typed.py COUNT SEED [RECURSIVE]` | well-typed programs in which every expression is a number: closures capturing variables from several levels out, words with arguments, curried functions, blocks, polymorphic words used at two types, recursive words with further words defined inside | 60% |
 | `gen_loose.py COUNT SEED` | the same kinds of thing put together without regard to types, with type declarations | 9% |
 | `gen_mutate.py COUNT SEED [GROUP... \| --seeds FILE]` | token mutations and splices of hand-written seed programs about one part of the type checker (groups `recursion`, `nested`, `declared`, `apart`, `literals`, `collections`, `cursors`, `stacks`, `bindings`, `overload` and `growing` are built in; an old compiler needs a memory limit for `growing`: `ulimit -v`). The group `structure`, which has to be asked for, is of programs: statements outside all brackets, `main`, types declared for words. The group `init`, likewise, is of programs that do their work in those statements, which the compiler runs: every kind of value made there and used by `main`, and every way of being stopped there | 10% |
+| `gen_modules.py COUNT SEED` | programs with modules: `#mod`, `#export` and `#import` in all their forms, nested, with words of one name in several modules, values, declared types and words, and a `main` that uses what is in scope by plain names and by `module::name`; names from a small set, so that many are hidden, exported twice or brought in by two imports | about half |
+| `gen_rebound.py COUNT SEED` | programs in which a module binds one name more than once, in a random order: its own values and words, imports of the same module twice and of another, imports of what a module inside it exports of its own, and export lists. What such a module exports is where `parlesc` and the compiler in Parles have differed, and `gen_modules.py` makes few of these | a third |
 | `gen_program.py FILE SEED` | a program for each fragment of a file: the fragment with the value of its last statement bound and printed by a `main`, or as the body of a word, or as it is | a quarter of `gen_typed.py`'s |
 | `gen_init.py FILE SEED` | a program for each fragment of a file that does the fragment's work before `main`, where the compiler runs it: what the last statement leaves is bound, and `main` works it out again and ends with 0 if the two are equal, or prints both, or only refers to it | half of `gen_typed.py`'s, a third of `gen_data.py`'s |
 | `gen_init.py --edges COUNT SEED` | programs that work out, before `main` and again in it, something at an edge of what the machine does: arithmetic near the largest and the smallest number, formats with flags, widths and precisions, a key that a map does not have | all; a third are stopped |
@@ -106,6 +108,10 @@ python3 tools/fuzz/gen_mutate.py 9000 1 structure | sort -u > structure.txt
 python3 tools/fuzz/gen_program.py typed.txt 2 > programs.txt
 python3 tools/fuzz/run_programs.py target/debug/parlesc target/release/parlesvm structure.txt programs.txt
 python3 tools/fuzz/selfdiff.py target/release/parlesc target/release/parlesvm parlesc.code structure.txt programs.txt
+python3 tools/fuzz/gen_modules.py 9000 1 | sort -u > modules.txt
+python3 tools/fuzz/gen_mutate.py 6000 1 modules | sort -u >> modules.txt
+python3 tools/fuzz/run_programs.py target/debug/parlesc target/release/parlesvm modules.txt
+python3 tools/fuzz/selfdiff.py target/release/parlesc target/release/parlesvm parlesc.code modules.txt
 ```
 
 The compiler runs the statements of a program that are outside all brackets, and writes what
@@ -125,6 +131,17 @@ Half of what `gen_init.py` writes needs no other build to compare with: `main` w
 what was worked out before it and ends with status 0 if the two are equal. Mutation makes
 statements that never end, which the compiler then never finishes: these tools give it ten
 seconds (`PARLES_LIMIT` changes that for `rundiff.py`) and a limit on its memory.
+
+The machine in the compiler in Parles lets go of environments that are no longer in use, once
+1,024 more have been made (`x-spare` in `selfhost/parlesc.par`), which few of these programs
+make. To test that, compile a copy of `parlesc.par` in which `x-spare` is 1, so that it happens
+at every call that makes an environment, and give `selfdiff.py` that:
+
+```
+sed 's/^\\x-spare \[1024\];/\\x-spare [1];/' ../selfhost/parlesc.par > stress.par
+target/release/parlesc stress.par > stress.code
+python3 tools/fuzz/selfdiff.py target/release/parlesc target/release/parlesvm stress.code init.txt init-typed.txt edges.txt
+```
 
 For tuples, vectors and maps the programs are `gen_mutate.py COUNT SEED literals` and, for the
 words that take them apart, `gen_mutate.py COUNT SEED collections` (about one in eight and one

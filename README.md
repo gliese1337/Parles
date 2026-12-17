@@ -174,7 +174,7 @@ When the statements have all run, the program's `main` is called, if it has one.
         print "%d arguments, the first is %s" argc argv.at 0;
         0]
 
-Its type is `(U num (vec str) -> U num)`, or one that this is an instance of. As in C, the first of the arguments is the name the program was run by, and the number that `main` leaves is the exit status of the program. A word called `main` that cannot be called like that, because it takes something else or does not leave exactly one number, is a word like any other, and is not called; neither is a `main` that is a value and not a word, or one defined inside a bracket. A program without a `main` does nothing when it is run, and ends with status 0: its statements were run when it was compiled (see below). Where several words are called `main`, the one that can be called like that is the program's `main`, wherever the others are defined: a later one hides an earlier one that takes the same, of two that could both be called the more specific is, and if neither is the more specific the program is rejected. A value called `main` hides the words before it. (The compiler in `selfhost/` looks at the last `main` only.)
+Its type is `(U num (vec str) -> U num)`, or one that this is an instance of. As in C, the first of the arguments is the name the program was run by, and the number that `main` leaves is the exit status of the program. A word called `main` that cannot be called like that, because it takes something else or does not leave exactly one number, is a word like any other, and is not called; neither is a `main` that is a value and not a word, or one defined inside a bracket. A program without a `main` does nothing when it is run, and ends with status 0: its statements were run when it was compiled (see below). A program has one `main`. Other words can be called `main`: one that cannot be called like that is a word like any other, wherever it is defined. But if more than one of the words called `main` that are in scope where the program ends can be called like that, the program is rejected, whether or not one of them takes just what another takes or is the more specific. A value called `main` hides the words before it.
 
 The statements outside the brackets are the program's _initialisation_, and it is the compiler that runs them. What it writes is not their code but what they made: the values of the names that they bind, and the words that `main` can still call. A compiled program starts at `main`.
 
@@ -636,6 +636,120 @@ A word declared with a `forall` argument (see "Function Arguments") can be one o
 
 The program's `main` is found in the same way among the words called `main` (see "Programs"), and a word whose type is declared with `#type` is one of the words of its name like any other; it is the only one of them that is defined outside all brackets.
 
+Modules
+=====
+
+A module keeps the names that its statements bind to itself, except the ones it exports:
+
+    #mod geom {
+        #export #type shape {circle r : num | rect w : num h : num};
+        \pi100 314;
+        #export \area [s -> #match {
+            circle [r -> / (* pi100 * r r) 100]
+          | rect [h w -> * w h]} s];
+    };
+
+    \main [argv argc ->
+        print "%d" geom::area geom::circle 2;
+        print "%d" geom::pi100;         _error: Unbound word: geom::pi100_
+        0]
+
+`#mod name { ... }` is a statement of its own, outside all brackets, like the declaration of a type. Between its braces are statements, which are held to what the statements of a program are held to (see "Programs"), and they run where they are written, among the statements around the module: a module is a matter of names and of nothing else. Inside the braces a binding is known by its name. After the closing brace the bindings whose statements begin with `#export` are known as `name::binding`, and the others are not known at all.
+
+`module::name` is one word: two colons with something written straight before and after them are part of a word, and every other colon declares a type, as before (`x : num`, and `x:num`). Such a name can be written wherever something is referred to: as a word, after a dot (`c.geom::area`), as a type (`s : geom::shape`), as the constructor of a `#struct` or of an arm of a `#match`. It cannot be bound: no variable, argument, type, constructor or field is called `a::b`, and so no variable can hide a name of that kind.
+
+What `#export` can be written before is
+
+- a binding, of a word or of a value: `#export \area [...]`; and of several, `#export \rem \quot /% 17 5`, which are all exported;
+- the declaration of a type, `#export #type shape {...}`, which exports the type, its constructors and its fields, as `geom::shape`, `geom::circle`, `geom::r`;
+- a module, and an import: see below.
+
+A module sees the names of the code around it, as a block does, those bound before it and the words that the code around it declares types for (see "Declaring the type of a word"). What it declares itself, with `#type`, is known in the whole of it, before the declaration as well as after it, and inside the modules written in it: a type, with its constructors and fields, belongs to the module that declares it, two modules can each have a `shape`, and a word whose type a module declares is defined by a statement of that module. A type that is not exported can still be what an exported word takes or leaves; code outside the module can then hand such values around, and can neither name the type nor make or take apart a value of it:
+
+    #mod stack {
+        #type (stack 'a) {empty | push 'a (stack 'a)};
+        #export \new [empty];
+        #export \add [x s -> push x s];
+        #export \top [#match {push [x s -> x] | empty [fail "an empty stack"]}];
+    };
+    \two stack::add 2 stack::add 1 stack::new;      _fine_
+    \three push 3 two;                              _error: Unbound word: push_
+
+Where a module binds a name more than once, what it exports under the name is what the name means where the module ends, as far as that is exported. So several exported words of one name are all `module::name`, a use of which means one of them by what it is given (see "Overloaded Words"); and a value hides the words bound before it there as it does everywhere. Of two exported words that take the same, the one that the module bound last is the one meant outside it, as inside.
+
+A name that is bound again to the value it means already keeps what it was: the binding hides nothing, and the name is exported if it was before or is now. So a module that gets a value of its own back from a module inside it, `#export \v 4; #mod inner {#export v}; #import inner`, still exports it. (This is for a value that is all the name means. One that hides something else, a word or another value, is exported or not as it is bound then; and a word that was hidden and comes into scope again likewise.)
+
+Modules in modules
+-----
+
+A module can be written in a module, and exported from it; outside, what it exports is then reached through both names:
+
+    #mod outer {
+        #export #mod inner {#export \w [* 2]};
+        #mod hidden {#export \z 1};
+        #export \y + hidden::z 1;
+    };
+    outer::inner::w 4       _8_
+    outer::y                _2_
+    outer::hidden::z        _error_
+
+Importing
+-----
+
+`#import module` brings everything that a module exports into scope under its own names, from the next statement on: the words, the values, the types with what belongs to them, and the modules. `#import module as name` brings it into scope as `name::` and whatever it is called, and under no other name. Both are statements of their own, outside all brackets, and what they bring in is in scope to the end of the module that the statement is in, or of the file.
+
+    #import geom;                   area circle 2
+    #import geom as g;              g::area g::circle 2
+    #import outer::inner;           w 4
+    #import outer;                  inner::w 4
+
+An import does what binding the names where it stands would do. So an imported word is one more word of its name: with the program's own words of that name, and with a built-in one, a use means the one that takes what it is given, and a definition written after the import that takes the same hides the imported one. An imported value hides the words of its name before it. There is one thing an import does that a binding does not: two imports that both bring a word of one name which takes the same do not hide one another, and a use that would mean one of them is an error, which says which imports they are. Until the name is used, nothing is wrong, and `as` gives each a name of its own:
+
+    #mod a {#export \show [n : num -> "a%d" n]};
+    #mod b {#export \show [n : num -> "b%d" n]};
+    #import a;
+    #import b;
+    show 5          _error: #import a and #import b both bring in one of type (R num -> R str)_
+    a::show 5       _fine_
+
+An import that is repeated has no effect. What an import of a module has brought into a module (or into the program's own statements), another import of the same module there does not bring again under the same name, whatever was bound in between: after `#import geom; \area [...]; #import geom` the program's own `area` is still the one that hides `geom`'s, and after `#import geom; \pi 3; #import geom` `pi` is 3. The names are what counts: `#import geom {area}; #import geom` brings the rest with the second, and `#import geom as g; #import geom` brings each thing under two names. The one thing a repeated import can add is `#export`: after `#import geom; #export #import geom` the module exports what the first import brought, as far as the names still mean that. An import of the same module inside another module is another import.
+
+Types and constructors are not chosen among by what they are given, so there it is the import that is the error: a module has one type of a name and one constructor of a name, whether it declares them or imports them. (Fields are words: two types that are imported can each have an `x`.)
+
+A list in braces after the module says what to bring in, and nothing else is; each name is something that the module exports. A type that is listed is the type alone, without its constructors and fields, which are names of their own:
+
+    #import geom {area circle};         area circle 2       _but no_ rect
+    #import geom {shape} as g;          \f [s : g::shape -> ...]
+
+What an import brings in is not exported from where it stands. To pass it on, write `#export` before the import; or list names after `#export` in a statement of its own, which exports each of them, with what it means there, under the last part of its name. A module that is listed is exported with all that is in it.
+
+    #mod shapes {
+        #export #import geom {area};    _shapes::area_
+        #import text as t;
+        \scale 3;
+        #export t::show scale t;        _shapes::show, shapes::scale, shapes::t::..._
+    };
+
+Files
+-----
+
+A file is a module: its statements outside all brackets are the module's, and `#export` says what a file that imports it gets. `#import geom` means the module `geom`, if there is one in scope, and otherwise the file `geom.par` beside the file that the import is in; a string is always a file, by its path from there (`#import "lib/geom.par"`, `#import "../common.par" as c`). Everything said above of importing a module is so of a file, and `#import geom::fmt` is the module `fmt` that the file exports.
+
+A file sees nothing of the files that import it: only the built-in words and what it imports itself. However many imports name it, by whatever paths and under whatever names, it is read once, and its statements run once, before the statements of the first file that imports it. Files that import each other, directly or through others, are an error.
+
+`#export` in the file that is compiled says nothing, since nothing imports it; so a file can be a program and something to import. Its `main` is then its own business: a program has one `main` (see "Programs"), which is found by that name where the file that is compiled ends, so the `main` of an imported file counts only if the file exports it and the import brings it in under that name.
+
+    _geom.par_
+    #export #type shape {circle r : num | rect w : num h : num};
+    #export \area [...];
+    \main [argv argc -> print "%d" area circle 1; 0]       _when geom.par is the program_
+
+    _draw.par_
+    #import geom;
+    \main [argv argc -> print "%d" area rect 3 4; 0]
+
+The compiler reads the files that a program imports and writes one program: `parlesc draw.par` (see "Running"). `read-file`, of type `(A str -> A str)`, is what there is for a program to do the same: what is in the file of that name, as a string. Like `read` it is for `main` and what `main` calls, and a file that cannot be read stops the program.
+
 Comments
 =====
 
@@ -645,7 +759,7 @@ Comments
     #;(foo bar) baz     _comments out_ (foo bar)
     + 1 #; 100 2        _is_ + 1 2
 
-A type declared for the node goes with it (`#; x : num`), and `#;` works inside argument lists and type declarations as well as in code. Two in a row, `#; #; a b`, comment out the two things that follow.
+A type declared for the node goes with it (`#; x : num`), and `#;` works inside argument lists and type declarations as well as in code. A module goes as a whole (`#; #mod m {...}`), and so does an import; `#;` before `#export` comments out the `#export` together with the module, the import or the declaration of a type that it is written before, and before a binding or a list of names the `#export` alone, so that `#; #export \x 1` binds an `x` that is not exported. Two in a row, `#; #; a b`, comment out the two things that follow.
 
 Before an operator (`;`, `|`, `.`, `\` or `λ`, `!`, `:`, `->` or `→`), `#;` comments out the operator alone, and what the operator applied to stays:
 
@@ -667,7 +781,7 @@ There are two implementations. The one in `rust/` is the one being developed; se
     target/release/parlesc tests/programs/scan.par > scan.code
     target/release/parlesvm scan.code tests/programs/scan.input
 
-`parlesc` compiles a program, and `parlesvm program [input [argument ...]]` runs it: what the program reads with `read` is the file named after it (`-`, or nothing, is standard input), and its `main` is given everything on the command line from the name of the program on, so that the name of the program is argument 0 and that of the input argument 1. What the program prints is all that is printed, and the exit status is the number that `main` leaves.
+`parlesc` compiles a program, with the files that it imports, which are looked for from where the program is (see "Modules"), into one compiled program, and `parlesvm program [input [argument ...]]` runs it: what the program reads with `read` is the file named after it (`-`, or nothing, is standard input), and its `main` is given everything on the command line from the name of the program on, so that the name of the program is argument 0 and that of the input argument 1. What the program prints is all that is printed, and the exit status is the number that `main` leaves.
 
     target/release/parlesc tests/programs/args.par > args.code
     target/release/parlesvm args.code - alpha beta; echo $?
@@ -679,7 +793,7 @@ A fragment (see "Fragments" above) is compiled and run by giving both `--fragmen
     echo '\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 10' |
         target/release/parlesc --fragment | target/release/parlesvm --fragment
 
-The compiler is also written in Parles itself: `selfhost/parlesc.par` is a program whose `main` reads a program from its input and prints the compiled program, the same text that `parlesc` writes for it, or stops with the same message. An argument `--fragment` after the name of the input makes it compile a fragment. Compiled by `parlesc`, it compiles itself to the text it was run from:
+The compiler is also written in Parles itself: `selfhost/parlesc.par` is a program whose `main` reads a program from its input and prints the compiled program, the same text that `parlesc` writes for it, or stops with the same message. An argument `--fragment` after the name of the input makes it compile a fragment. The files that the program imports are looked for from the name of the input, and read with `read-file`. Compiled by `parlesc`, it compiles itself to the text it was run from:
 
     target/release/parlesc ../selfhost/parlesc.par > parlesc.code
     target/release/parlesvm parlesc.code tests/programs/scan.par > scan.code
@@ -688,6 +802,6 @@ The compiler is also written in Parles itself: `selfhost/parlesc.par` is a progr
 
 (`again.code` is `parlesc.code`.) See "The compiler in Parles" in `rust/README.md`.
 
-The original implementation needs Python 3 and nothing else. It compiles fragments only: it has no `main`, and does not have the sections "Programs", "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps", "Overloaded Words" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements. The files in `tests/` are its fragments.
+The original implementation needs Python 3 and nothing else. It compiles fragments only: it has no `main`, and does not have the sections "Programs", "Booleans", "Strings and Formatting", "Input, Parts of Strings, and Stopping", "Declared Types", "Tuples, Vectors and Maps", "Overloaded Words", "Modules" and "Comments" above (its strings are plain text with no escapes or directives, and it takes any name for a type), and it cannot compile a program of more than a few hundred statements. The files in `tests/` are its fragments.
 
     python3 ParlesCompiler.py < tests/test8.par | python3 ParlesVM.py

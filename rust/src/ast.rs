@@ -164,6 +164,9 @@ pub struct TypeDecl {
 pub struct WordDecl {
     pub name: String,
     pub ty: Type,
+    /// the number of the module that the declaration is a statement of
+    /// (see modules.rs); 0 in a program without modules
+    pub module: usize,
 }
 
 /// A parsed program: its declarations and its code.
@@ -172,6 +175,11 @@ pub struct Program {
     pub types: Vec<TypeDecl>,
     pub words: Vec<WordDecl>,
     pub code: Option<Node>,
+    /// Does the program have modules?  Then its code has the marks of
+    /// `modules::flatten` in it.
+    pub modular: bool,
+    /// The imports as they were written, by their numbers (the first is 1).
+    pub imports: Vec<String>,
 }
 
 // The parser puts three kinds of word of its own into a program (see

@@ -1,0 +1,19 @@
+#; "A file is a module: what it exports is what a program that imports it
+    can use.  (Imported by ../modules.par and by text.par.)"
+
+#export #type shape {circle r : num | rect w : num h : num};
+#type area : (A shape -> A num);
+
+\pi100 314;
+
+#export #mod fmt {
+    #; "(a module sees the names around it: area, though it is defined below)"
+    #export \show [s -> "area %d" area s];
+};
+
+#export \area [s -> #match {
+    circle [r -> / (* pi100 * r r) 100]
+  | rect [h w -> * w h]} s];
+
+#; "not exported: a program that imports this file has its own main"
+\main [argv argc -> print fmt::show circle 1; 0]

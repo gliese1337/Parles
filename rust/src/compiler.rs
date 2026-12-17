@@ -3,7 +3,7 @@
 use crate::builtins::typetable;
 use crate::codegen::codegen;
 use crate::data::Data;
-use crate::parser::{parse_as, Mode};
+use crate::parser::{parse_file, Mode};
 use crate::program::{Arg, CtorDef, Dest, Image, Instr, Object, Op, Quotation};
 use crate::alphavary::alphavary;
 use crate::simplify::{flatten, merge};
@@ -91,22 +91,38 @@ pub fn compile_fragment(source: &str) -> Result<Compiled, Error> {
 }
 
 pub fn compile_as(source: &str, mode: Mode) -> Result<Compiled, Error> {
+    compile_file(source, mode, "", &mut crate::modules::no_files)
+}
+
+/// Compiles the program or fragment that is the file at `path` (empty if
+/// it is not a file).  The files it imports are looked for from there, and
+/// read by `loader`, which is given the path of each.
+pub fn compile_file(
+    source: &str,
+    mode: Mode,
+    path: &str,
+    loader: &mut crate::modules::Loader,
+) -> Result<Compiled, Error> {
     let mut timer = Timer::new();
-    let parsed = parse_as(source, mode)?;
+    let parsed = parse_file(source, mode, path, loader)?;
     let data = Data::new(&parsed.types)?;
     timer.pass("parse");
     let mut forward = Vec::new();
     let mut overloads = HashMap::new();
+    let mut origins = HashMap::new();
     let mut ast = match parsed.code {
         Some(node) => {
-            let (renamed, declared, found) = alphavary(&node, &data, &parsed.words)?;
-            forward = declared;
-            overloads = found;
+            let (renamed, found) =
+                alphavary(&node, &data, &parsed.words, parsed.modular, &parsed.imports)?;
+            forward = found.forward;
+            overloads = found.overloads;
+            origins = found.origins;
             drop(node);
             timer.pass("alphavary");
-            let merged = merge(renamed);
+            // (a program of modules may be marks and nothing else)
+            let merged = renamed.map(merge);
             timer.pass("merge");
-            Some(merged)
+            merged
         }
         None => {
             // (a fragment with no code: nothing defines a declared word)
@@ -119,7 +135,15 @@ pub fn compile_as(source: &str, mode: Mode) -> Result<Compiled, Error> {
             None
         }
     };
-    let (ty, main) = typecheck(&mut ast, &builtin_env(typetable()), &data, &forward, overloads)?;
+    let (ty, main) = typecheck(
+        &mut ast,
+        &builtin_env(typetable()),
+        &data,
+        &forward,
+        overloads,
+        origins,
+        &parsed.imports,
+    )?;
     timer.pass("typecheck");
     let func = flatten(ast.as_ref());
     timer.pass("flatten");

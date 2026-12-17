@@ -71,6 +71,7 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         ],
         "print" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Print, 0)],
         "read" => vec![Instr::new(Dest::Stack, Op::Read, Arg::Unused, Arg::Unused)],
+        "read-file" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::File, 0)],
         "length" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Len, 0)],
         "char-at" => binary(Dest::Stack, Op::Char),
         "fail" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Fail, 0)],
@@ -163,6 +164,8 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("drop", func("a", vec![Type::var("b")], "a", vec![])),
         ("print", func("a", vec![Type::atom("str")], "a", vec![])),
         ("read", func("a", vec![], "a", vec![Type::atom("str")])),
+        // the name of a file, and what is in it
+        ("read-file", func("a", vec![Type::atom("str")], "a", vec![Type::atom("str")])),
         ("length", func("a", vec![Type::atom("str")], "a", vec![num()])),
         // the position is under the string: `char-at s i`, `s.char-at i`
         ("char-at", func("a", vec![num(), Type::atom("str")], "a", vec![num()])),
