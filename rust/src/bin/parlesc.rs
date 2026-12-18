@@ -21,8 +21,10 @@
 //! ```
 //!
 //! With `-o` the compiler makes the program of the system by itself, with
-//! the LLVM and the linker that are in it, and with the library, which is in
-//! it too: no `clang` and no file of this crate is needed (`native.rs`).
+//! the LLVM, the linker and the library that it carries: no `clang` and no
+//! file of this crate is needed (`parles::native`).  A program that uses the
+//! word `native` is given them too, and makes programs in its turn: the
+//! compiler in Parles is one.
 //! That is so when the crate was built with the feature `native`; a compiler
 //! built without it says so.  `-O` is how fast the code is to be, as for
 //! clang (`-O1` if it is not given: `-O0` is made much sooner, and is
@@ -44,9 +46,9 @@
 use std::io::{Read, Write};
 use std::process::exit;
 
+/// What programs are made with (`parles::native`): `build.rs` made it.
 #[cfg(feature = "native")]
-#[path = "../native.rs"]
-mod native;
+static LOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/load"));
 
 const USAGE: &str = "usage: parlesc [--fragment] [--llvm] [program.par]  (reads standard input without a file)
        parlesc [--fragment] [-O0|-O1|-O2|-O3] [-c] -o program [program.par]";
@@ -72,12 +74,8 @@ struct Native {
 fn make(code: &str, name: &str, wanted: &Native) -> Result<(), String> {
     let out = std::path::Path::new(&wanted.out);
     let name = if name.is_empty() { "-" } else { name };
-    let made = if wanted.object {
-        native::object(code, wanted.level, name, out)
-    } else {
-        native::program(code, wanted.level, name, out, std::env::var_os("PARLES_TIME").is_some())
-    };
-    made.map_err(|e| format!("Cannot make {}: {}", wanted.out, e))
+    parles::native::make(code, wanted.level, name, out, !wanted.object)
+        .map_err(|e| format!("Cannot make {}: {}", wanted.out, e))
 }
 
 /// A compiler that was built without LLVM makes none.
@@ -111,7 +109,14 @@ fn main() {
             },
             #[cfg(feature = "native")]
             "--version" => {
-                println!("parlesc {} (LLVM {}, {})", env!("CARGO_PKG_VERSION"), native::version(), native::target());
+                parles::native::carry(LOAD);
+                match parles::native::version() {
+                    Ok((llvm, system)) => println!("parlesc {} (LLVM {}, {})", env!("CARGO_PKG_VERSION"), llvm, system),
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        exit(1);
+                    }
+                }
                 return;
             }
             // (a file may be called `-`, and is then read as any other)
@@ -125,6 +130,8 @@ fn main() {
         None if !object && level.is_none() => None,
         _ => usage(),
     };
+    #[cfg(feature = "native")]
+    parles::native::carry(LOAD);
     #[cfg(not(feature = "native"))]
     if native.is_some() {
         eprintln!("{}", WITHOUT);

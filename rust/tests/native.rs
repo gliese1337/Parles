@@ -241,27 +241,159 @@ fn the_options() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The compiler in Parles, made a program (as soon as can be: `-O0`),
-/// writes of itself what this compiler writes of it: the program for the
-/// machine, and the LLVM code.
+/// A program that uses the word `native` makes programs: it is given what
+/// they are made with, and the program it makes of some code is the one
+/// that the compiler makes of it.  On the machine the word has nothing to
+/// make programs with, and says so.
+#[test]
+fn a_program_makes_programs() {
+    let dir = directory("maker");
+    let source = dir.join("maker.par");
+    let src = r#"\main [argv argc ->
+        \said native (argv.at 2) (read-file argv.at 1) (argv.at 3) (length argv.at 4) (> argc 5);
+        if = said "" [0] [print said; 1]]"#;
+    std::fs::write(&source, src).unwrap();
+    let maker = dir.join("maker");
+    let (status, _, errors) = piped(parlesc(&dir).arg("-o").arg(&maker).arg(&source), b"");
+    assert_eq!((status, errors.as_str()), (Some(0), ""));
+    // a program of a megabyte is one of tens with what programs are made with
+    assert!(std::fs::metadata(&maker).unwrap().len() > 20_000_000);
+    let program = here().join("tests/programs/forward.par");
+    let name = program.to_str().unwrap();
+    let (status, code, _) = piped(Command::new(env!("CARGO_BIN_EXE_parlesc")).arg("--llvm").arg(&program), b"");
+    assert_eq!(status, Some(0));
+    let code_file = dir.join("forward.ll");
+    std::fs::write(&code_file, code).unwrap();
+    for (level, flag) in [("", "-O0"), ("xx", "-O2")] {
+        // the program
+        let (ours, theirs) = (dir.join("ours"), dir.join("theirs"));
+        let (status, _, errors) = piped(parlesc(&dir).arg(flag).arg("-o").arg(&ours).arg(&program), b"");
+        assert_eq!((status, errors.as_str()), (Some(0), ""));
+        let mut make = Command::new(&maker);
+        make.env("TMPDIR", dir.join("tmp")).arg(&code_file).arg(&theirs).arg(name).arg(level).arg("linked");
+        assert_eq!(piped(&mut make, b""), (Some(0), String::new(), String::new()));
+        assert!(std::fs::read(&ours).unwrap() == std::fs::read(&theirs).unwrap(), "the programs differ at {}", flag);
+        let expected = std::fs::read_to_string(program.with_extension("expected")).unwrap();
+        assert_eq!(piped(&mut Command::new(&theirs), b"").1, expected);
+        // the object file
+        let (status, _, errors) = piped(parlesc(&dir).arg(flag).arg("-c").arg("-o").arg(&ours).arg(&program), b"");
+        assert_eq!((status, errors.as_str()), (Some(0), ""));
+        let mut make = Command::new(&maker);
+        make.env("TMPDIR", dir.join("tmp")).arg(&code_file).arg(&theirs).arg(name).arg(level);
+        assert_eq!(piped(&mut make, b""), (Some(0), String::new(), String::new()));
+        assert!(std::fs::read(&ours).unwrap() == std::fs::read(&theirs).unwrap(), "the object files differ at {}", flag);
+    }
+    assert_eq!(files(&dir.join("tmp")), Vec::<String>::new());
+    // what cannot be made: the word says why, and the program goes on
+    let mut make = Command::new(&maker);
+    make.arg(&code_file).arg(dir.join("none").join("x")).arg(name).arg("").arg("linked");
+    let (status, printed, errors) = piped(&mut make, b"");
+    assert_eq!((status, errors.as_str()), (Some(1), ""));
+    assert!(printed.starts_with("ld.lld: error: cannot open output file "), "{}", printed);
+    std::fs::write(dir.join("bad.ll"), "this is not LLVM code\n").unwrap();
+    let mut make = Command::new(&maker);
+    make.arg(dir.join("bad.ll")).arg(dir.join("x")).arg("bad.ll").arg("").arg("linked");
+    let (status, printed, _) = piped(&mut make, b"");
+    assert_eq!(status, Some(1));
+    assert!(printed.starts_with("the LLVM code: bad.ll:1:1: error: expected top-level entity"), "{}", printed);
+    assert!(!dir.join("x").exists());
+    // how fast is 0 to 3
+    let mut make = Command::new(&maker);
+    make.arg(&code_file).arg(dir.join("x")).arg(name).arg("four").arg("linked");
+    let (status, _, errors) = piped(&mut make, b"");
+    assert_eq!((status, errors.as_str()), (Some(1), "Run-time error: native: 4 is not how fast a program can be made: 0 to 3\n"));
+    // on the machine there is nothing to make programs with
+    let text = parles::compile(src).expect("the program compiles").serialize();
+    let on_machine = parles::vm::load_program(&text).expect("the program loads");
+    let args: Vec<String> =
+        ["maker", code_file.to_str().unwrap(), dir.join("x").to_str().unwrap(), name, "", "linked"].map(str::to_string).to_vec();
+    let mut out = Vec::new();
+    let status = parles::vm::run_main(&on_machine, &args, &mut "".as_bytes(), &mut out);
+    assert!(matches!(status, Ok(1)));
+    assert!(String::from_utf8(out).unwrap().starts_with("there is nothing here to make programs with: "));
+    assert!(!dir.join("x").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The compiler in Parles, made a program (as soon as can be: `-O0`), is a
+/// compiler that makes programs by itself, as `parlesc` is.  It writes of
+/// itself what `parlesc` writes of it, the program for the machine and the
+/// LLVM code; the program that it makes of itself is itself, to the byte;
+/// and what it makes of every test program and fragment is what `parlesc`
+/// makes of it, to the byte, or it says what `parlesc` says.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in a debug build; run with --release")]
-fn the_compiler_in_parles_is_made_a_program() {
+fn the_compiler_in_parles_makes_itself() {
     let dir = directory("selfhost");
     let source = here().join("../selfhost/parlesc.par");
-    let exe = dir.join("parlesc-in-parles");
-    let (status, _, errors) = piped(parlesc(&dir).arg("-O0").arg(&source).arg("-o").arg(&exe), b"");
+    let first = dir.join("parlesc-in-parles");
+    let (status, _, errors) = piped(parlesc(&dir).arg("-O0").arg(&source).arg("-o").arg(&first), b"");
     assert_eq!((status, errors.as_str()), (Some(0), ""));
+    let in_parles = || {
+        let mut command = Command::new(&first);
+        command.env("TMPDIR", dir.join("tmp"));
+        command
+    };
     for option in [None, Some("--llvm")] {
         let mut own = Command::new(env!("CARGO_BIN_EXE_parlesc"));
-        let mut made = Command::new(&exe);
         own.args(option).arg(&source);
-        made.arg(&source).args(option);
-        let (wanted, found) = (piped(&mut own, b""), piped(&mut made, b""));
+        let (wanted, found) = (piped(&mut own, b""), piped(in_parles().arg(&source).args(option), b""));
         assert_eq!(wanted.0, Some(0));
         assert!(wanted.1.len() > 100_000);
         assert!(wanted == found, "{:?}: the compiler in Parles, as a program, writes something else", option);
     }
+    // itself, and then itself again by that one
+    let second = dir.join("second");
+    let made = piped(in_parles().arg(&source).arg("-O0").arg("-o").arg(&second), b"");
+    assert_eq!(made, (Some(0), String::new(), String::new()));
+    assert!(std::fs::read(&first).unwrap() == std::fs::read(&second).unwrap(), "the compiler does not make itself");
+    let third = dir.join("third");
+    let mut again = Command::new(&second);
+    again.env("TMPDIR", dir.join("tmp")).arg(dir.join("none.par")).arg("-o").arg(&third);
+    std::fs::write(dir.join("none.par"), r"\main [argv argc -> 41]").unwrap();
+    assert_eq!(piped(&mut again, b""), (Some(0), String::new(), String::new()));
+    assert_eq!(piped(&mut Command::new(&third), b"").0, Some(41));
+    // every test source, both ways
+    let (ours, theirs) = (dir.join("ours"), dir.join("theirs"));
+    for (path, fragment) in sources() {
+        let _ = std::fs::remove_file(&ours);
+        let _ = std::fs::remove_file(&theirs);
+        let (wanted, found) = if fragment {
+            let src = std::fs::read(&path).unwrap();
+            (
+                piped(parlesc(&dir).args(["--fragment", "-o"]).arg(&ours), &src),
+                piped(in_parles().args(["-", "--fragment", "-o"]).arg(&theirs), &src),
+            )
+        } else {
+            (
+                piped(parlesc(&dir).arg("-o").arg(&ours).arg(&path), b""),
+                piped(in_parles().arg(&path).arg("-o").arg(&theirs), b""),
+            )
+        };
+        assert_eq!(wanted, found, "{}", path.display());
+        assert_eq!(ours.exists(), theirs.exists(), "{}", path.display());
+        if ours.exists() {
+            assert!(std::fs::read(&ours).unwrap() == std::fs::read(&theirs).unwrap(), "{}: the programs differ", path.display());
+        }
+    }
+    // the object file, and a file that cannot be written
+    let program = here().join("tests/programs/forward.par");
+    let wanted = piped(parlesc(&dir).args(["-O2", "-c", "-o"]).arg(&ours).arg(&program), b"");
+    let found = piped(in_parles().arg(&program).args(["-c", "-O2", "-o"]).arg(&theirs), b"");
+    assert_eq!((wanted, found.clone()), (found, (Some(0), String::new(), String::new())));
+    assert!(std::fs::read(&ours).unwrap() == std::fs::read(&theirs).unwrap());
+    let nowhere = dir.join("none").join("x");
+    let wanted = piped(parlesc(&dir).arg("-o").arg(&nowhere).arg(&program), b"");
+    let found = piped(in_parles().arg(&program).arg("-o").arg(&nowhere), b"");
+    assert_eq!(wanted, found);
+    assert!(wanted.2.starts_with("Cannot make "), "{}", wanted.2);
+    // the options that do not go together: said, with status 1
+    for args in [&["-c"][..], &["-O1"][..], &["--llvm", "-o", "x"][..], &["-o"][..], &["-o", "x", "-o", "y"][..], &["--what"][..]] {
+        let (status, printed, errors) = piped(in_parles().arg(&program).args(args), b"");
+        assert_eq!((status, printed.as_str()), (Some(1), ""), "{:?}", args);
+        assert!(errors.starts_with("usage: parlesc "), "{:?}: {}", args, errors);
+    }
+    assert_eq!(files(&dir.join("tmp")), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

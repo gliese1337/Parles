@@ -181,9 +181,9 @@ fn the_code_of_a_quotation() {
         assert!(code.lines().any(|l| l == line), "no line {:?} in\n{}", line, code);
     }
     // the form of the code, and then: a fragment is 0 and a program is 1
-    assert!(code.contains("{ i64 2, i64 0, i64 "), "{}", code);
+    assert!(code.contains("{ i64 3, i64 0, i64 "), "{}", code);
     let code = native(r"\main [argv argc -> 0]", false, "-").unwrap();
-    assert!(code.contains("{ i64 2, i64 1, i64 "), "{}", code);
+    assert!(code.contains("{ i64 3, i64 1, i64 "), "{}", code);
     // a variable is found by the code, and what the library does goes by
     // way of a place of the function's
     let code = native(r#"\main [argv argc -> \f [+ argc]; print "%d" f 1; 0]"#, false, "-").unwrap();
@@ -211,7 +211,9 @@ fn the_code_of_a_quotation() {
     let code = native("#type t {a | b num}; b 1", true, "-").unwrap();
     assert!(code.contains(r#"@l0 = private constant { ptr, i64, [5 x i8] } { ptr null, i64 5, [5 x i8] c"d a 0" }"#));
     assert!(code.contains(r#"@l1 = private constant { ptr, i64, [7 x i8] } { ptr @l0, i64 7, [7 x i8] c"d b 1 -" }"#));
-    assert!(code.contains("ptr @l1, ptr @parles_call }"));
+    assert!(code.contains("ptr @l1, ptr @parles_call, ptr @parles_payload }"));
+    // what a program makes programs with, if the linker is given nothing else: nothing
+    assert!(code.lines().any(|l| l == "@parles_payload = weak constant i64 0"));
 }
 
 /// A compiler that was built without LLVM in it (the feature `native`)

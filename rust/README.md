@@ -5,8 +5,9 @@ first implementation, which was in Python (see "The Python implementation"
 below), and is now where the language is developed. No dependencies outside
 the standard library; to make a program of the system out of a Parles
 program, `clang` is needed as well (see "LLVM code"), or the compiler is
-built with LLVM in it and makes the program by itself (`cargo build
---features native`, see "A compiler that makes the program by itself").
+built with LLVM to carry and makes the program by itself (`cargo build
+--features native`, see "A compiler that makes the program by itself"); and
+so does the compiler in Parles, once it has been made a program that way.
 
 ## Build and run
 
@@ -166,12 +167,17 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
   `.expected` file; what stops such a program, at each `-O`; the options,
   and what is said of those that do not go together and of a file that
   cannot be written; that the compiler leaves no file of its own behind;
-  the compiler in Parles made a program, which writes of itself what this
-  compiler writes of it (release build); and, where there is a `clang` of
-  the LLVM that is in the compiler (`PARLES_CLANG`), that the object file of
-  each test program is to the byte the one that `clang -c` writes of the
-  code, at `-O0`, `-O1` and `-O2`. Without the feature, `tests/llvm.rs` has
-  what such a compiler says of `-o`.
+  and, where there is a `clang` of the LLVM that the compiler has
+  (`PARLES_CLANG`), that the object file of each test program is to the
+  byte the one that `clang -c` writes of the code, at `-O0`, `-O1` and
+  `-O2`. Then programs that make programs: one that gives its arguments to
+  `native` makes the program and the object file that `parlesc` makes, to
+  the byte, says why when it cannot, and on the machine has nothing to make
+  them with; and (release build) the compiler in Parles, made a program,
+  writes of itself what `parlesc` writes of it, makes itself to the byte,
+  and makes of every test program and fragment the program that `parlesc`
+  makes, to the byte, or says what `parlesc` says. Without the feature,
+  `tests/llvm.rs` has what such a compiler says of `-o`.
 * Unit tests in `src/format.rs`: each directive against what C prints.
 
 ## Layout
@@ -195,9 +201,9 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
 | `src/llvm.rs`        | a compiled program as LLVM code, and the operations that the code does by itself |
 | `src/vm/rt.rs`       | what a program compiled to LLVM code runs on: the stack, and the machine's operations as functions of a library |
 | `tools/llinline.py`  | writes the operations that the code does by itself from `src/llvm.rs` into the compiler in Parles |
-| `src/native.rs`      | with the feature `native`, part of `parlesc`: the object file and the program of the LLVM code, where the system keeps what a program is linked with, and the library that the compiler carries |
-| `native/shim.cpp`    | with the feature: the two things that are asked of LLVM and of its linker, in C++ as they are |
-| `build.rs`           | with the feature: compiles `native/shim.cpp`, builds the library for the compiler to carry, and says which of LLVM's libraries `parlesc` is linked with; nothing without it |
+| `src/native.rs`      | programs of the system made without `clang`: the load (the library and LLVM, as bytes), loading LLVM from it, the object file and the program of the LLVM code, where the system keeps what a program is linked with |
+| `native/shim.cpp`    | the two things that are asked of LLVM and of its linker, in C++ as they are: with the feature `native`, part of the load |
+| `build.rs`           | with the feature: makes the load (links `native/shim.cpp`, LLVM and LLD into a shared library, and builds the library of compiled programs); nothing without it |
 | `src/bin/parlesc.rs`, `src/bin/parlesvm.rs` | command line           |
 
 ## Beyond the first implementation
@@ -1406,8 +1412,8 @@ clang -O1 -Wno-override-module parlesc.ll target/release/libparles.a -o parlesc-
 ### A compiler that makes the program by itself
 
 `clang` is a second program to run, and it has to be told where the library
-is. A `parlesc` that is built with the feature `native` needs neither: LLVM
-is in it, LLVM's linker is in it, and so is the library.
+is. A `parlesc` that is built with the feature `native` needs neither: it
+has LLVM, LLVM's linker and the library with it.
 
 ```
 cargo build --release --features native
@@ -1419,8 +1425,8 @@ target/release/parlesc -o scan tests/programs/scan.par
 the program `FILE`, and nothing else anywhere. `-O` is what it is for
 `clang`, and `-O1` if it is not given: `-O0` makes the program in a fraction
 of the time, with the operations of the code as calls. With `-c` the file is
-the object file, not linked. `parlesc --version` says which LLVM is inside,
-and for what system it makes programs: the one it runs on. A compiler built
+the object file, not linked. `parlesc --version` says which LLVM it has, and
+for what system it makes programs: the one it runs on. A compiler built
 without the feature has the options, and says of `-o` that it was built
 without LLVM. `--llvm` is as it was, with or without the feature, and `-o`
 does not go with it.
@@ -1435,15 +1441,26 @@ in one program (`src/native.rs`, `native/shim.cpp`):
   has for the `-O` that is asked for. The file is, to the byte, the one that
   `clang -c` writes of the same code (in a file of the same name, which is
   in it): `tests/native.rs` compares them.
-* The library is in the compiler as the bytes of `libparles.a`. Together
-  with the object file it is written to a directory of the compiler's own,
-  under the system's directory for such files, which is gone when the
-  compiler is done.
-* LLD, which is LLVM's linker, links the two as `ld.lld` would, with what
-  `clang` tells a linker and, besides, `--gc-sections --strip-debug`: what
-  the program does not use of the library is not in it, nor is what a
-  debugger would read. The program of a few lines is 0.8 megabytes, where
-  the `clang` line above makes one of 7.4.
+* LLD, which is LLVM's linker, links the object file and the library as
+  `ld.lld` would, with what `clang` tells a linker and, besides,
+  `--gc-sections --strip-debug`: what the program does not use of the
+  library is not in it, nor is what a debugger would read. The program of a
+  few lines is 0.8 megabytes, where the `clang` line above makes one of 7.4.
+
+What it does this with is the *load*: two files, one after the other, that
+the compiler carries as bytes (`build.rs` makes it, and `parlesc` is built
+with it inside).
+
+* The library, `libparles.a`. It is written to a directory of the
+  compiler's own, with the object file, under the system's directory for
+  such files, and the directory is gone when the compiler is done.
+* LLVM and LLD as one shared library, which has the functions of
+  `native/shim.cpp` and nothing else to be seen from outside. The compiler
+  loads it from memory when it is asked for a program (from a file that is
+  only in memory, `memfd_create`; or, where there are none, from one in
+  that directory). So nothing of LLVM is linked into `parlesc`, and a
+  `parlesc` that is asked for the program of the machine, or for the LLVM
+  code, never loads it.
 
 No other program is run, and nothing of Parles has to be on the machine
 where the compiler is used. What does have to be there is what every
@@ -1454,7 +1471,9 @@ They are looked for where the C compilers look, in `/usr/lib/x86_64-linux-gnu`,
 `/usr/lib64` and `/usr/lib`, and in the directory of the latest GCC under
 `/usr/lib/gcc`; if they are not found, the message says which are missing.
 The program needs what a program made by `clang` needs when it runs: the C
-library, and `libgcc_s`.
+library, and `libgcc_s`. The compiler needs those, and when it makes a
+program the libraries of the system that LLVM uses (`libz`, `libzstd`,
+`libtinfo`).
 
 To build such a compiler (`build.rs`), there must be
 
@@ -1464,25 +1483,86 @@ To build such a compiler (`build.rs`), there must be
   the packages are `llvm-18-dev`, `liblld-18-dev` and `libpolly-18-dev`
   (with the libraries that `llvm-config --link-static --system-libs`
   names);
-* a C++ compiler (`CXX`, or `c++`), which compiles `native/shim.cpp`, and
-  its library (`CXXSTDLIB`, or `stdc++`);
-* `cargo`, which `build.rs` runs once more to build the library that the
-  compiler carries: this crate without the feature, in the release profile
+* a C++ compiler (`CXX`, or `c++`), which compiles `native/shim.cpp` and
+  links it with LLVM and LLD into the shared library, the C++ library
+  inside it;
+* `cargo`, which `build.rs` runs once more to build the library of the
+  load: this crate without the feature, in the release profile
   (`PARLES_RUNTIME` names a `libparles.a` to take in its place).
 
-LLVM is linked into `parlesc` statically, so the compiler is one file of 85
-megabytes (2 without the feature), which needs the libraries of the system
-that LLVM uses (`libz`, `libzstd`, `libtinfo`, `libstdc++`) and no LLVM.
-Only the part of LLVM for the processor it runs on is in it: LLD would have
-all of them prepared, in case it is given LLVM code to link, and `build.rs`
-gives it functions that do nothing for the others, without which the
-compiler is 127 megabytes. `parlesvm`, the library and the tests are the same with
-the feature and without it; no crate is added.
+The load is 54 megabytes (the library 8, LLVM 46), and `parlesc` with it is
+one file of 56 (2 without the feature). The library is 28 megabytes as
+`cargo` builds it: what is for a debugger, and the LLVM code that the
+objects of Rust's own library have beside their code, are taken out of the
+one that is carried (`llvm-objcopy`, which is where `llvm-config` is, or
+the system's `objcopy`; `trim` in `build.rs`), and the programs made with
+it are the same in everything that is loaded. Only the part of LLVM for the
+processor it runs on is there: LLD would have all of them prepared, in case
+it is given LLVM code to link, and `build.rs` gives it functions that do
+nothing for the others, without which LLVM is twice the size. `parlesvm`,
+the library and the tests are the same with the feature and without it; no
+crate is added.
 
 This is for Linux so far, on x86-64 (where it was built and run) and on
 64-bit ARM (where the names are written down and nothing was run);
 `build.rs` stops on another system. There the code that `--llvm` writes is
 for `clang`, as before.
+
+### Programs that make programs, and the compiler in Parles
+
+What `parlesc -o` does is there for a Parles program to do as well, in three
+words (see "Running" in the top-level README):
+
+* `capture`, of type `(A -> A)`, and `captured`, of type `(A -> A str)`:
+  what the program prints after `capture` is kept and not written, and
+  `captured` is all of it as one string, every line with its end, after
+  which what is printed is written again. (`capture` where printing is
+  kept already changes nothing, and `captured` where nothing was kept is the
+  empty string.) The instructions are `keep` and `kept`.
+* `native`, of type `(A bool num str str str -> A str)`: `native file code
+  name level linked` makes the program `file` of the LLVM code `code`, which
+  goes by the name `name`, as fast as `level` says (0 to 3); or, if `linked`
+  is false, the object file. What it leaves is the empty string, or why the
+  file was not made, in the words that `parlesc` has after `Cannot make
+  FILE:`. The instruction is `native`, which takes the last three from the
+  stack itself.
+
+All three are for `main` and what it calls, as `print` is: the compiler,
+which runs the statements outside all brackets, stops at them there (`only
+main, and what it calls, can capture`).
+
+A program that uses `native` is a compiler, and has to carry the load.
+`parlesc -o` (which is to say `native::make`) sees the call of
+`parles_op_native` in the code and links the load into the program, as the
+bytes they are: an object file that is nothing but those bytes under the
+name `parles_payload` (LLVM makes it, of code that says `.incbin`). The LLVM
+code of every program has that name for eight bytes of 0, weakly, so that
+the linker takes the other when it is given one; the description of the
+program (`@parles_program`, whose form is now 3) says where it is, and the
+library takes it for its load when the program starts. So such a program
+is some 55 megabytes larger than another, and makes programs as `parlesc`
+does, of the same bytes; among them programs that use `native`, which it
+gives the load it has. On the machine, and in a program that `clang` made,
+there is no load: `native` leaves `there is nothing here to make programs
+with: ...`.
+
+The compiler in Parles is such a program. After the name of its input it
+takes `-o FILE`, `-c` and `-O0` to `-O3` as `parlesc` does (and says how it
+is used, with status 1, where `parlesc` does with status 2). For `-o` it
+prints the LLVM code as it does for `--llvm`, between `capture` and
+`captured`, and gives what was kept to `native`:
+
+```
+target/release/parlesc -o parlesc-in-parles ../selfhost/parlesc.par
+./parlesc-in-parles tests/programs/scan.par -o scan
+./scan tests/programs/scan.input
+./parlesc-in-parles ../selfhost/parlesc.par -o again
+```
+
+`parlesc-in-parles` is one file that needs nothing of this crate, of LLVM
+or of `clang`: the compiler written in Parles, the library, and LLVM. The
+program `scan` that it makes is, to the byte, the one that `parlesc -o`
+makes; and `again` is `parlesc-in-parles`, to the byte.
 
 ### What was measured
 
@@ -1592,6 +1672,36 @@ Since the compiler makes programs by itself (the feature `native`):
   41.8 s there with `-O1`, 2.7 s and 2.4 s with `-O0`; the linker takes a
   tenth of a second. Its program is 5.4 megabytes (`-O1`; 12.0 by the
   `clang` line).
+
+Since programs make programs (`capture`, `captured`, `native`), and the
+compiler in Parles is one that does:
+
+* The compiler in Parles, made a program by `parlesc -o`, makes itself: the
+  file it writes is the file it is, to the byte (`-O0`; `tests/native.rs`).
+* What it makes is what `parlesc` makes: the 37 test sources (test), and
+  1,750 generated programs and fragments (`gen_program.py`, `gen_modules.py`,
+  `gen_init.py --edges`, `gen_typed.py`, `gen_mutate.py capture`), of which
+  773 compile, each made a program by both: the same bytes; and for the
+  rest the same words, but for 13 that import a file which is not there,
+  which the compiler in Parles is stopped by (as it is on the machine: see
+  "Modules").
+* The two compilers agree on the three words: `selfdiff.py`, with and
+  without `--llvm`, on 5,217 mutations of programs about them (`gen_mutate.py
+  capture`; 603 compile, 121 are stopped by the compiler for using them
+  outside `main`): no difference. Those that do not ask for a program do as
+  a program what they do on the machine (`llvmdiff.py` with `-`: 3,615, of
+  which 478 compile and run).
+* How long: a test program is made in 0.2 s by `parlesc -o` and by the
+  compiler in Parles (itself made with `-O0`) alike; a quarter of that is
+  loading LLVM. The compiler in Parles makes itself in 10 s with `-O0`, of
+  which LLVM takes 5. It is one file of 58 megabytes.
+* The library that is carried, 8 megabytes where it was 28: the load is 54
+  megabytes and was 74, `parlesc` 56 and 76, the compiler in Parles 58 and
+  78. A program made with the one is the program made with the other but
+  for 1.8 kilobytes of names in its table of symbols (the test program: the
+  sections that are loaded are the same bytes); the compiler in Parles
+  still makes itself to the byte. The time to make a program is the same
+  (five runs of each in turns: 0.17 to 0.23 s either way).
 
 ### What it does not do
 

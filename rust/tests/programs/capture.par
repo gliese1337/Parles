@@ -1,0 +1,18 @@
+#; "What is printed after capture is kept and not written; captured is all of it, each line
+    with its end, and what is printed after that is written again."
+\lines [n -> if = n 0 [] [print "line %d" n; lines - n 1]];
+\main [argv argc ->
+    print "before";
+    print "[%s]" captured;
+    capture;
+    print "kept one"; lines 3;
+    capture;
+    print "λ → %d" 42;
+    \s captured;
+    print "after";
+    print "%d characters" length s;
+    print s;
+    capture; \none captured; print "%d" length none;
+    print "[%s]" captured;
+    capture; print "never taken, so never written";
+    7]

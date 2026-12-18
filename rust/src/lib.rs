@@ -11,7 +11,8 @@
 //! and the program, serialized as text, is what the virtual machine loads.
 //! The same program written as LLVM code ([`llvm::llvm`]) is what `clang`
 //! makes a program of the system of, with this crate as its library
-//! ([`vm::rt`]).
+//! ([`vm::rt`]); or what the compiler itself makes one of, when it carries
+//! LLVM ([`native`]).
 //! For a program there is one more step: the compiler runs its statements
 //! outside all brackets on the machine ([`vm::initialise`]), and the
 //! program that is serialized is what they made, with the call of `main`.
@@ -37,6 +38,7 @@ pub mod data;
 pub mod format;
 pub mod llvm;
 pub mod modules;
+pub mod native;
 pub mod parser;
 pub mod program;
 pub mod simplify;

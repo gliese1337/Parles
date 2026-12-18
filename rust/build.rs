@@ -2,16 +2,23 @@
 //! done here without that feature.
 //!
 //! With it, `parlesc` makes programs of the system by itself (`-o`, see
-//! `src/native.rs`), and so it has in it
+//! `src/native.rs`), and so do the programs it makes of compilers: what
+//! they do it with is the *load*, a file that is made here and that
+//! `parlesc` is built with inside.  It is
 //!
-//! * LLVM and its linker LLD, by way of `native/shim.cpp`, which is compiled
-//!   here with the C++ compiler (`CXX`, or `c++`) as `llvm-config` says
-//!   (`LLVM_CONFIG`, or the `llvm-config` that is found: LLVM 18 or later,
-//!   with its static libraries and those of LLD), and
 //! * the library that such a program is linked with, which is the static
 //!   library of this crate: it is built here, by a `cargo` of its own, in
 //!   the release profile and without the feature (`PARLES_RUNTIME` names a
-//!   library to take in its place).
+//!   library to take in its place), and then relieved of what no program
+//!   is linked with (`trim`), which is two thirds of it, and
+//! * LLVM and its linker LLD as one shared library, by way of
+//!   `native/shim.cpp`, which is compiled and linked here with the C++
+//!   compiler (`CXX`, or `c++`) as `llvm-config` says (`LLVM_CONFIG`, or
+//!   the `llvm-config` that is found: LLVM 18 or later, with its static
+//!   libraries and those of LLD).
+//!
+//! Nothing of LLVM is linked into `parlesc` itself: it loads the shared
+//! library from the bytes it carries, when it is asked for a program.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,7 +28,7 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return;
     }
-    for name in ["LLVM_CONFIG", "CXX", "CXXSTDLIB", "PARLES_RUNTIME"] {
+    for name in ["LLVM_CONFIG", "CXX", "PARLES_RUNTIME"] {
         println!("cargo:rerun-if-env-changed={}", name);
     }
     println!("cargo:rerun-if-changed=native/shim.cpp");
@@ -37,7 +44,24 @@ fn main() {
         ));
     }
     runtime(&out, &target);
+    trim(&out.join("libparles.a"));
     llvm(&out);
+    // the load: how long it is, how long the two files are, and the files
+    let read = |name: &str| -> Vec<u8> {
+        let path = out.join(name);
+        std::fs::read(&path).unwrap_or_else(|e| stop(&format!("{}: {}", path.display(), e)))
+    };
+    let (library, shared) = (read("libparles.a"), read("libparlesllvm.so"));
+    let mut load = Vec::with_capacity(24 + library.len() + shared.len());
+    for number in [24 + library.len() + shared.len(), library.len(), shared.len()] {
+        load.extend((number as u64).to_le_bytes());
+    }
+    load.extend(library);
+    load.extend(shared);
+    let path = out.join("load");
+    if let Err(e) = std::fs::write(&path, load) {
+        stop(&format!("{}: {}", path.display(), e));
+    }
 }
 
 fn stop(message: &str) -> ! {
@@ -92,6 +116,42 @@ fn runtime(out: &Path, target: &str) {
     }
 }
 
+/// Takes out of the library what the linker has no use for: what is there
+/// for a debugger, and the LLVM code that the objects of Rust's own library
+/// have beside their code (`.llvmbc`, `.llvmcmd`), which is for a compiler
+/// that would put several of them together.  The library is 8 megabytes
+/// after it and 28 before, and the programs that are made with it are the
+/// same in all that is loaded (their tables of symbols are a little
+/// shorter).
+///
+/// `llvm-objcopy` does it, which is where `llvm-config` is, or else the
+/// `objcopy` of the system.  If there is neither, the library is carried
+/// as it is, and cargo says so.
+fn trim(library: &Path) {
+    let (config, _) = llvm_config();
+    let beside = printed(Command::new(&config).arg("--bindir")).map(|dir| Path::new(&dir).join("llvm-objcopy"));
+    let tools = beside.into_iter().chain([PathBuf::from("llvm-objcopy"), PathBuf::from("objcopy")]);
+    let trimmed = library.with_extension("trimmed");
+    for tool in tools {
+        let status = Command::new(&tool)
+            .args(["--strip-debug", "--remove-section=.llvmbc", "--remove-section=.llvmcmd"])
+            .arg(library)
+            .arg(&trimmed)
+            .status();
+        if matches!(status, Ok(status) if status.success()) {
+            if let Err(e) = std::fs::rename(&trimmed, library) {
+                stop(&format!("{}: {}", library.display(), e));
+            }
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(&trimmed);
+    println!(
+        "cargo:warning=no llvm-objcopy and no objcopy: the library that the compiler carries is 20 megabytes \
+         larger than it has to be"
+    );
+}
+
 /// The `llvm-config` to ask, and the version it is of.
 fn llvm_config() -> (String, u32) {
     let major = |name: &str| -> Option<u32> {
@@ -134,7 +194,8 @@ fn processors(system: &str) -> Option<&'static str> {
     })
 }
 
-/// Compiles `native/shim.cpp` and says what `parlesc` is linked with.
+/// Compiles `native/shim.cpp` and links it with LLVM and LLD, as
+/// `$OUT_DIR/libparlesllvm.so`.
 fn llvm(out: &Path) {
     let (config, version) = llvm_config();
     if version < 18 {
@@ -197,8 +258,21 @@ fn llvm(out: &Path) {
     libs.extend(components.iter());
     link.extend(ask(&libs));
     link.extend(ask(&["--link-static", "--system-libs"]));
-    link.push(format!("-l{}", std::env::var("CXXSTDLIB").unwrap_or_else(|_| "stdc++".to_string())));
-    for arg in link {
-        println!("cargo:rustc-link-arg-bin=parlesc={}", arg);
+    // The library is whole in itself but for the system's own libraries:
+    // what it has of C++ is inside it, nothing of it is seen from outside
+    // but the functions of `shim.cpp`, and what is not used is left out.
+    let shared = out.join("libparlesllvm.so");
+    let status = Command::new(&compiler)
+        .arg("-shared")
+        .arg("-o")
+        .arg(&shared)
+        .args(&link)
+        .args(["-static-libstdc++", "-static-libgcc"])
+        .args(["-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-Wl,-s", "-Wl,--no-undefined"])
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(_) => stop(&format!("{} could not link LLVM and LLD into a shared library", compiler)),
+        Err(e) => stop(&format!("{} (the C++ compiler; CXX names another): {}", compiler, e)),
     }
 }

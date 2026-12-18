@@ -91,10 +91,13 @@ pub struct ProgramDesc {
     lines: *const LineDesc,
     /// calls a quotation: the code and the environment
     call: unsafe extern "C" fn(Code, *const Env),
+    /// what the program makes programs with, if it makes any (`native`):
+    /// how many bytes there are, which is the first eight of them, or 0
+    payload: *const u64,
 }
 
 /// The form that this module is for.
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
 
 // What the code takes for granted, since it reads values and environments
 // itself: where the parts of each are.  (`laid_out` looks at the rest of
@@ -257,6 +260,8 @@ struct Runtime {
     /// a program is being initialised until it comes to its `args`
     init: bool,
     out: BufWriter<std::io::Stdout>,
+    /// what the program has printed since it said `capture`
+    kept: Option<Vec<u8>>,
     /// the format strings met so far, parsed
     formats: HashMap<usize, (Rc<Text>, Vec<Piece>)>,
     /// what an argument that is nowhere is
@@ -359,6 +364,13 @@ unsafe fn start(desc: &ProgramDesc, args: Vec<String>, floor: usize) -> ! {
             desc.version, VERSION
         ));
     }
+    // a program that makes programs has with it what it makes them with
+    if !desc.payload.is_null() {
+        let length = desc.payload.read_unaligned() as usize;
+        if length > 0 {
+            crate::native::carry(std::slice::from_raw_parts(desc.payload as *const u8, length));
+        }
+    }
     let mut quots: Vec<(Code, usize)> = Vec::new();
     let mut at = desc.quots;
     while !at.is_null() {
@@ -420,6 +432,7 @@ unsafe fn start(desc: &ProgramDesc, args: Vec<String>, floor: usize) -> ! {
         fragment,
         init: !fragment,
         out: BufWriter::new(std::io::stdout()),
+        kept: None,
         formats: HashMap::new(),
         none: Value::None,
     }));
@@ -610,8 +623,32 @@ op!(parles_op_print, |rt, a, b| {
     if rt.init {
         return Err(initialising("print"));
     }
-    writeln!(rt.out, "{}", a).map_err(|e| e.to_string())?;
+    match &mut rt.kept {
+        Some(kept) => writeln!(kept, "{}", a),
+        None => writeln!(rt.out, "{}", a),
+    }
+    .map_err(|e| e.to_string())?;
     Value::None
+});
+op!(parles_op_keep, |rt, a, b| {
+    if rt.init {
+        return Err(initialising("capture"));
+    }
+    rt.kept.get_or_insert_with(Vec::new);
+    Value::None
+});
+op!(parles_op_kept, |rt, a, b| {
+    if rt.init {
+        return Err(initialising("captured"));
+    }
+    Value::Str(Text::new(text_of(rt.kept.take().unwrap_or_default())))
+});
+op!(parles_op_native, |rt, a, b| {
+    if rt.init {
+        return Err(initialising("native"));
+    }
+    let (name, level, linked) = (pop()?, pop()?, pop()?);
+    native(a, b, &name, &level, &linked)?
 });
 op!(parles_op_read, |rt, a, b| {
     if rt.init {

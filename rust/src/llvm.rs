@@ -12,8 +12,11 @@
 //! and no system: `clang` compiles it for the one it runs on.
 //!
 //! A `parlesc` that is built with the feature `native` gives the text to
-//! the LLVM that is in it, and makes the program by itself (`parlesc -o`,
-//! `native.rs`): the code is the same.
+//! the LLVM that it carries, and makes the program by itself (`parlesc -o`,
+//! `native.rs`): the code is the same.  So does a program that uses the
+//! word `native`, with what it is given to carry: the code of every program
+//! says where that is (`@parles_payload`, which is eight bytes of 0 unless
+//! the linker is given the bytes themselves under that name).
 //!
 //! A quotation is a function, which is given the environment of the
 //! closure that is called:
@@ -172,10 +175,11 @@ declare i32 @parles_run(ptr, i32, ptr)
 
 /// The operations that are functions of the library, in the order of
 /// `program::Op`.
-const OPS: [&str; 40] = [
+const OPS: [&str; 43] = [
     "mov", "add", "sub", "mul", "div", "mod", "lt", "gt", "eq", "not", "dmod", "clos", "print", "pop",
     "and", "or", "fmt", "new", "get", "fld", "read", "file", "len", "char", "fail", "slice", "mark",
     "tup", "vec", "map", "at", "key", "has", "put", "size", "iter", "done", "next", "args", "exit",
+    "keep", "kept", "native",
 ];
 
 /// The operations that the code does by itself, each a function that
@@ -669,6 +673,7 @@ fn in_place(op: Op) -> bool {
 
 /// What every program ends with, but for the program itself.
 const TAIL: &str = "\
+@parles_payload = weak constant i64 0
 define void @parles_call(ptr %f, ptr %env) {
   call tailcc void %f(ptr %env)
   ret void
@@ -926,8 +931,8 @@ pub fn llvm(compiled: &Compiled, fragment: bool) -> Result<String, Error> {
         quotation(q, quot, &mut out)?;
     }
     out.push(format!(
-        "@parles_program = constant {{ i64, i64, i64, ptr, ptr, ptr }} \
-         {{ i64 2, i64 {}, i64 {}, ptr @d{}, ptr {}, ptr @parles_call }}",
+        "@parles_program = constant {{ i64, i64, i64, ptr, ptr, ptr, ptr }} \
+         {{ i64 3, i64 {}, i64 {}, ptr @d{}, ptr {}, ptr @parles_call, ptr @parles_payload }}",
         if fragment { 0 } else { 1 },
         compiled.entry,
         compiled.prog.len().saturating_sub(1),

@@ -75,6 +75,11 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         "length" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Len, 0)],
         "char-at" => binary(Dest::Stack, Op::Char),
         "fail" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Fail, 0)],
+        "capture" => vec![Instr::new(Dest::None, Op::Keep, Arg::Unused, Arg::Unused)],
+        "captured" => vec![Instr::new(Dest::Stack, Op::Kept, Arg::Unused, Arg::Unused)],
+        // the name of the file and the code; the name of the code, how fast
+        // and whether to link are taken from the stack by the instruction
+        "native" => binary(Dest::Stack, Op::Native),
         // the string and where the part starts; where it ends is taken
         // from the stack by the instruction
         "slice" => binary(Dest::Stack, Op::Slice),
@@ -172,6 +177,23 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         // the string on top, then where the part starts and where it ends:
         // `slice s from to`, `s.slice from to`
         ("slice", func("a", vec![num(), num(), Type::atom("str")], "a", vec![Type::atom("str")])),
+        // what is printed after `capture` is not written: `captured` is all
+        // of it
+        ("capture", func("a", vec![], "a", vec![])),
+        ("captured", func("a", vec![], "a", vec![Type::atom("str")])),
+        // the file on top, then the LLVM code, the name that the code goes
+        // by, how fast the program is to be and whether it is the program
+        // that is wanted or the object file: `native file code name 1 #t`.
+        // What it leaves is empty, or says why the file was not made
+        (
+            "native",
+            func(
+                "a",
+                vec![boolean(), num(), Type::atom("str"), Type::atom("str"), Type::atom("str")],
+                "a",
+                vec![Type::atom("str")],
+            ),
+        ),
         // never returns, so what it leaves can be whatever is wanted
         ("fail", func("a", vec![Type::atom("str")], "b", vec![])),
         // the position is under the vector, the key under the map:

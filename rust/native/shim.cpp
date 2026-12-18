@@ -1,8 +1,9 @@
-// What `parlesc` built with the feature `native` does with LLVM (see
+// What a compiler that makes programs by itself does with LLVM (see
 // `src/native.rs`): the LLVM code of a program, which is text, is made into
 // an object file, and LLD links object files into a program.  These are the
-// two functions that the compiler calls; everything else that it knows of
-// LLVM is in this file.
+// functions that the compiler calls; everything else that it knows of LLVM
+// is in this file, which `build.rs` makes a shared library of, together
+// with LLVM and LLD.
 
 #include "lld/Common/Driver.h"
 #include "llvm/ADT/StringRef.h"

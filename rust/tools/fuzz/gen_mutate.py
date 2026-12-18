@@ -5,8 +5,8 @@ messages.  This is the generator that found the mistakes the others missed.
     python3 gen_mutate.py COUNT SEED [GROUP... | --seeds FILE] > programs.txt
 
 GROUP names one of the sets of seed programs below (default: all of them but `structure`,
-`init` and `modules`); --seeds FILE takes the seed programs from FILE, one per line.  The seeds of
-`structure`, `init` and `modules` are programs, with a `main`, and so are what is made of them; all
+`init`, `modules` and `capture`); --seeds FILE takes the seed programs from FILE, one per line.  The seeds of
+`structure`, `init`, `modules` and `capture` are programs, with a `main`, and so are what is made of them; all
 the others are fragments, for `parlesc --fragment`.  The compiler runs the statements of a program
 that are outside all brackets, and a mutation can make one that never ends: give the compiler a
 time limit, as `rundiff.py`, `selfdiff.py` and `run_programs.py` do.  When working on a part of the
@@ -588,10 +588,25 @@ print a print b \a \b "top" "second"
 #mod a { #export \f [n : num -> 1] ; #export \v 3 } ; #import a ; \f [n : num -> 2] ; \v 0 ; #import a ; \main [argv argc -> + v f 0]
 #mod a { #export \f [n : num -> 1] ; #export #type t { c num } } ; #mod b { #import a ; \f [n : num -> 2] ; #export #import a ; #export \g [f 0] } ; \main [argv argc -> + b::g #match { b::c [n -> n] } b::c 5]
 ''',
+    'capture': r"""
+\main [argv argc -> capture ; print "a" ; print "%d" argc ; \s captured ; print s ; length s]
+\main [argv argc -> print "x" ; print captured ; capture ; capture ; print "kept" ; \s captured ; \t captured ; + length s length t]
+\say [n -> if = n 0 [] [print "line %d" n ; say - n 1]] ; \main [argv argc -> capture ; say 3 ; \s captured ; say 1 ; print "%d" length s ; print s ; 0]
+\shout [f -> capture ; call f ; captured] ; \main [argv argc -> \a shout [print "one"] ; \b shout [print "two" ; print a] ; print b ; length b]
+\lines [capture ; print "p" ; print "q" ; captured] ; \x 5 ; \main [argv argc -> \s lines ; capture ; print s ; print "%s|%d" s x ; print captured ; s.length]
+\main [argv argc -> capture ; print "lost" ; if > argc 9 [fail captured] [3]]
+\main [argv argc -> capture ; print "λ → é" ; \s captured ; print "%d %c" (length s) s.char-at 0 ; print s.slice 0 1 ; 0]
+\m #{"k" 1} ; \main [argv argc -> capture ; print "%d" m.get "k" ; \v #[captured captured] ; print v.at 0 ; + length v.at 0 length v.at 1]
+\x length captured ; \main [argv argc -> x]
+\quiet [capture ; 1] ; \x quiet ; \main [argv argc -> x]
+\main [argv argc -> \said native "/nowhere/at/all" "code" "name" 1 #t ; if > length said 0 [1] [0]]
+\x native "f" "c" "n" 0 #f ; \main [argv argc -> length x]
+\main [argv argc -> capture ; print "define" ; \said native "/nowhere/x" captured "n" 2 #f ; if = said "" [0] [1]]
+""",
 }
 
 # the groups whose seeds are programs and not fragments
-PROGRAMS = ('structure', 'init', 'modules')
+PROGRAMS = ('structure', 'init', 'modules', 'capture')
 
 def main(argv):
     if len(argv) < 2: sys.exit(__doc__)

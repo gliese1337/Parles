@@ -239,9 +239,21 @@ pub enum Op {
     /// Ends the program; the number in the first argument is its exit
     /// status.
     Exit,
+    /// From here on what the program prints is kept, and not written.
+    Keep,
+    /// What was kept, as a string: every line with its end.  What the
+    /// program prints from here on is written again.
+    Kept,
+    /// Makes a program of the system, or an object file: the first argument
+    /// is the name of the file to write and the second the LLVM code.
+    /// Popped from the stack are the name that the code goes by, how fast
+    /// the program is to be (0 to 3) and whether the file is the program
+    /// (or else the object file).  The result is a string: empty, or why
+    /// the file was not made.  (`native.rs`.)
+    Native,
 }
 
-const OPS: [(Op, &str); 44] = [
+const OPS: [(Op, &str); 47] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -286,6 +298,9 @@ const OPS: [(Op, &str); 44] = [
     (Op::Next, "next"),
     (Op::Args, "args"),
     (Op::Exit, "exit"),
+    (Op::Keep, "keep"),
+    (Op::Kept, "kept"),
+    (Op::Native, "native"),
 ];
 
 impl Op {

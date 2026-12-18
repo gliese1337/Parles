@@ -46,7 +46,7 @@
     "+" #t  "-" #t  "*" #t  "/" #t  "%%" #t  "/%%" #t  "<" #t  ">" #t  "=" #t  "not" #t  "and" #t  "or" #t
     "#t" #t  "#f" #t  "if" #t  "swap" #t  "dup" #t  "call" #t  "drop" #t  "print" #t  "read" #t  "read-file" #t
     "length" #t  "char-at" #t  "fail" #t  "slice" #t  "at" #t  "get" #t  "has" #t  "put" #t
-    "done" #t  "next" #t  "size" #t  "iter" #t};
+    "done" #t  "next" #t  "size" #t  "iter" #t  "capture" #t  "captured" #t  "native" #t};
 #; "the character that a letter after a backslash stands for in a string"
 \escapes #{110 10  116 9  114 13  48 0  92 92  34 34};
 #; "the operations that LLVM code does by itself, each a function of the
@@ -3117,6 +3117,9 @@
         "length" (b-word 1 (one string) 1 (one num) one 1)
         "char-at" (b-word 1 (cons string one num) 1 (one num) one 1)
         "slice" (b-word 1 (cons string two num) 1 (one string) one 1)
+        "capture" (b-word 1 nil 1 nil one 1)
+        "captured" (b-word 1 nil 1 (one string) one 1)
+        "native" (b-word 1 (cons string cons string cons string cons num one bool) 1 (one string) one 1)
         "fail" (b-word 1 (one string) 2 nil cons 1 one 2)
         "at" (b-word 1 (cons vec one num) 1 (one a) cons 1 one 2)
         "get" (b-word 1 (cons m one a) 1 (one b) cons 1 cons 2 one 3)
@@ -4806,6 +4809,11 @@
         "read-file" un d-stack "file"
         "length" un d-stack "len"
         "fail" un d-none "fail"
+        "capture" (cons (ins d-none "keep" a-none a-none) nil)
+        "captured" (cons (ins d-stack "kept" a-none a-none) nil)
+        #; "the name of the file and the code; the rest is taken from the
+            stack by the instruction"
+        "native" bin "native"
         #; "the call of main: the instruction pushes the number of
             arguments and the arguments itself"
         ":args" (cons (ins d-none "args" a-none a-none) nil)
@@ -5089,7 +5097,7 @@
     o-mov | o-add | o-sub | o-mul | o-div | o-mod | o-lt | o-gt | o-eq | o-not | o-dmod | o-jz | o-jmp
   | o-clos | o-print | o-call | o-pop | o-and | o-or | o-fmt | o-new | o-get | o-fld | o-jtag | o-read
   | o-len | o-char | o-fail | o-slice | o-mark | o-tup | o-vec | o-map | o-at | o-key | o-has | o-put
-  | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file};
+  | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file | o-keep | o-kept | o-native};
 #type xins {xins dst xop arg arg};
 #type xquot {xquot num num num (list xins)};
 #; "a call that is under way: the code still to run, the registers and
@@ -5333,7 +5341,7 @@
     "fld" o-fld  "jtag" o-jtag  "read" o-read  "len" o-len  "char" o-char  "fail" o-fail
     "slice" o-slice  "mark" o-mark  "tup" o-tup  "vec" o-vec  "map" o-map  "at" o-at  "key" o-key
     "has" o-has  "put" o-put  "size" o-size  "iter" o-iter  "done" o-done  "next" o-next
-    "args" o-args  "exit" o-exit  "file" o-file}];
+    "args" o-args  "exit" o-exit  "file" o-file  "keep" o-keep  "kept" o-kept  "native" o-native}];
 \x-decode [ops -> #match {
     nil [nil]
   | cons [i t -> #match {ins [d op a1 a2 ->
@@ -5564,6 +5572,9 @@
   | o-print [x-stop "only main, and what it calls, can print"]
   | o-read [x-stop "only main, and what it calls, can read"]
   | o-file [x-stop "only main, and what it calls, can read-file"]
+  | o-keep [x-stop "only main, and what it calls, can capture"]
+  | o-kept [x-stop "only main, and what it calls, can captured"]
+  | o-native [x-stop "only main, and what it calls, can native"]
   | o-fail [fail "Initialisation failed: %s" x-str v1]
   | o-args [#match {
         cons [i rest -> #match {xins [d2 op2 b1 b2 -> (some x-arg b1 regs eid m) m]} i]
@@ -5831,7 +5842,8 @@
     ll-declare iter #[
         "mov" "add" "sub" "mul" "div" "mod" "lt" "gt" "eq" "not" "dmod" "clos" "print" "pop"
         "and" "or" "fmt" "new" "get" "fld" "read" "file" "len" "char" "fail" "slice" "mark"
-        "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"];
+        "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"
+        "keep" "kept" "native"];
     ll-inline];
 \ll-declare [c ->
     if done c [] [
@@ -6314,6 +6326,7 @@
     so that the place for its result can be the stack's?"
 \ll-in-place [op -> and (ll-here.has op) and (not = op "dmod") not = op "pop"];
 \ll-tail [
+    print "@parles_payload = weak constant i64 0";
     print "define void @parles_call(ptr %%f, ptr %%env) {";
     print "  call tailcc void %%f(ptr %%env)";
     print "  ret void";
@@ -6482,7 +6495,7 @@
     ll-head;
     \k ll-lines 0 lines;
     ll-quots 0 quots;
-    print "@parles_program = constant { i64, i64, i64, ptr, ptr, ptr } { i64 2, i64 %d, i64 %d, ptr @d%d, ptr %s, ptr @parles_call }"
+    print "@parles_program = constant { i64, i64, i64, ptr, ptr, ptr, ptr } { i64 3, i64 %d, i64 %d, ptr @d%d, ptr %s, ptr @parles_call, ptr @parles_payload }"
         (if frag [0] [1]) entry (- (len quots) 1) (ll-line-name k);
     ll-tail];
 
@@ -6571,19 +6584,52 @@
     } flatten (#match {none [none] | some [m -> some mark own-words entry m]} merged)];
 
 #; "The source is the input.  The arguments after the name of the input
-    say what it is and what is printed: --fragment that it is a fragment
+    say what it is and what is made of it: --fragment that it is a fragment
     and not a program, --llvm that LLVM code is wanted and not the program
-    for the machine.
+    for the machine, and -o that what is wanted is the program of the
+    system, in the file that is named: with -c the object file and not the
+    program, and with -O0 to -O3 as fast a program as that says (-O1 if
+    nothing is said).
 
         parlesvm parlesc.code program.par
         parlesvm parlesc.code fragment.par --fragment
         parlesvm parlesc.code program.par --llvm
+        parlesc-in-parles program.par -o program
+
+    The last is this compiler when it is a program of the system that was
+    made by a compiler which makes such programs (parlesc -o, or this one):
+    it has with it what they are made with, and the word native makes them
+    (native.rs).  The LLVM code is printed as it is for --llvm, but kept
+    and not written, and what was kept is what native is given.  On the
+    machine, and in a program that clang made, native has nothing to make
+    programs with and says so.
 
     The name of the input is where the files that the program imports are
     looked for from (not if it is -, the standard input)."
-\has-option [o argv i argc -> if < i argc [if = o argv.at i [#t] [has-option o argv (+ i 1) argc]] [#f]];
+#type cli {cl-frag : bool  cl-ll : bool  cl-obj : bool  cl-level : num  cl-out : (opt str)};
+\bad-usage [fail "usage: parlesc program.par [--fragment] [--llvm]\n       parlesc program.par [--fragment] [-O0|-O1|-O2|-O3] [-c] -o program"];
+\level-of [a -> if = a "-O0" [0] [if = a "-O1" [1] [if = a "-O2" [2] [if = a "-O3" [3] [-1]]]]];
+\options [argv i argc o ->
+    if < i argc [
+        \a argv.at i;
+        \more [o2 -> options argv (+ i 1) argc o2];
+        if = a "--fragment" [more cli #t o.cl-ll o.cl-obj o.cl-level o.cl-out] [
+        if = a "--llvm" [more cli o.cl-frag #t o.cl-obj o.cl-level o.cl-out] [
+        if = a "-c" [more cli o.cl-frag o.cl-ll #t o.cl-level o.cl-out] [
+        if > (level-of a) -1 [more cli o.cl-frag o.cl-ll o.cl-obj (level-of a) o.cl-out] [
+        if and (= a "-o") and (< (+ i 1) argc) is-none o.cl-out [
+            options argv (+ i 2) argc cli o.cl-frag o.cl-ll o.cl-obj o.cl-level some argv.at + i 1
+        ] [bad-usage]]]]]
+    ] [o]];
 \main [argv argc ->
-    compile read (not has-option "--fragment" argv 2 argc)
-        (if > argc 1 [if = "-" argv.at 1 [""] [argv.at 1]] [""])
-        (has-option "--llvm" argv 2 argc);
-    0]
+    \o options argv 2 argc cli #f #f #f -1 none;
+    \path if > argc 1 [if = "-" argv.at 1 [""] [argv.at 1]] [""];
+    #match {
+        none [if or o.cl-obj (> o.cl-level -1) [bad-usage] [compile read (not o.cl-frag) path o.cl-ll; 0]]
+      | some [file ->
+            if o.cl-ll [bad-usage] [
+                capture;
+                compile read (not o.cl-frag) path #t;
+                \said native file captured (if = path "" ["-"] [path]) (if < o.cl-level 0 [1] [o.cl-level]) not o.cl-obj;
+                if = said "" [0] [fail "Cannot make %s: %s" file said]]]
+    } o.cl-out]

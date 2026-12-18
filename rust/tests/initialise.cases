@@ -96,3 +96,7 @@ status 66	\keep [x -> [y -> + x y]] ; \go [i acc -> if < i 1 [acc] [go - i 1 cal
 status 45	\deep [n -> \f [+ n] ; if < n 1 [0] [f deep - n 1]] ; \t deep 2500 ; \main [argv argc -> % t 251]
 status 161	\keep [x -> [y -> + x y]] ; \fill [i m -> if < i 1 [m] [fill - i 1 (if = 0 % (call (keep i) 0) 400 [m.put i keep i] [m])]] ; \fs fill 3000 #{} ; \main [argv argc -> call (fs.get 1200) call (fs.get 2800) 1]
 status 8	\keep [x -> [y -> + x y]] ; \go [i acc -> if < i 1 [acc] [go - i 1 call (keep i) acc]] ; \t #( #[go 3000 0] (keep 7) ) ; \main [argv argc -> call t.#1 size t.#0]
+Initialisation error: only main, and what it calls, can capture	\quiet [capture ; 1] ; \x quiet ; \main [argv argc -> x]
+Initialisation error: only main, and what it calls, can captured	\x length captured ; \main [argv argc -> x]
+Initialisation error: only main, and what it calls, can native	\x native "file" "code" "name" 1 #t ; \main [argv argc -> length x]
+status 3	\said [capture ; print "ab" ; captured] ; \main [argv argc -> length said]

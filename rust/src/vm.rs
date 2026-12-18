@@ -969,6 +969,25 @@ fn order(a: &Value, b: &Value) -> Ordering {
     Ordering::Equal
 }
 
+/// What was kept of what a program printed, as a string.
+fn text_of(kept: Vec<u8>) -> String {
+    // (what is printed is strings and numbers, which are text)
+    String::from_utf8(kept).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// The instruction `native`: the file, the code, the name of the code, how
+/// fast, and whether to link.  The string that it answers is empty if the
+/// file was made, or says why it was not.
+fn native(file: &Value, code: &Value, name: &Value, level: &Value, linked: &Value) -> Result<Value, String> {
+    let level = match int(level)? {
+        level @ 0..=3 => level as u8,
+        level => return Err(format!("native: {} is not how fast a program can be made: 0 to 3", level)),
+    };
+    let file = text(file)?.to_string();
+    let made = crate::native::make(text(code)?, level, text(name)?, std::path::Path::new(&file), int(linked)? != 0);
+    Ok(Value::Str(Text::new(made.err().unwrap_or_default())))
+}
+
 fn truth(b: bool) -> Value {
     Value::Int(b as i64)
 }
@@ -1188,6 +1207,8 @@ fn execute<W: Write>(
 ) -> Result<End, String> {
     // a program is being initialised until it comes to its `args`
     let mut init = !matches!(mode, Mode::Fragment);
+    // what the program has printed since it said `capture`
+    let mut kept: Option<Vec<u8>> = None;
     let ctors: Vec<Rc<CtorDef>> = ctors.iter().cloned().map(Rc::new).collect();
     let ends: Vec<Vec<bool>> = prog.iter().map(|q| endings(&q.instrs)).collect();
     // set up the global environment
@@ -1345,8 +1366,34 @@ fn execute<W: Write>(
                 if init {
                     return Err(initialising("print", mode));
                 }
-                writeln!(out, "{}", v1).map_err(|e| e.to_string())?;
+                match &mut kept {
+                    Some(kept) => writeln!(kept, "{}", v1),
+                    None => writeln!(out, "{}", v1),
+                }
+                .map_err(|e| e.to_string())?;
                 Value::None
+            }
+            Op::Keep => {
+                if init {
+                    return Err(initialising("capture", mode));
+                }
+                kept.get_or_insert_with(Vec::new);
+                Value::None
+            }
+            Op::Kept => {
+                if init {
+                    return Err(initialising("captured", mode));
+                }
+                Value::Str(Text::new(text_of(kept.take().unwrap_or_default())))
+            }
+            Op::Native => {
+                if init {
+                    return Err(initialising("native", mode));
+                }
+                let name = stack.pop().ok_or("stack underflow")?;
+                let level = stack.pop().ok_or("stack underflow")?;
+                let linked = stack.pop().ok_or("stack underflow")?;
+                native(&v1, &v2, &name, &level, &linked)?
             }
             Op::Call => {
                 let (quot, penv) = match v1 {
