@@ -216,10 +216,19 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r#"\greet [print "hello"]; \kept #[[greet]]; \main [argv argc -> call kept.at 0; argc]"#, Run("hello\n", 4)),
         (r"\step id [+ 1]; \id [x -> x]; \main [argv argc -> call step argc]", Reject("Unbound word: id")),
         (r"\id [x -> x]; \step id [+ 1]; \main [argv argc -> call step argc]", Run("", 5)),
-        // not one that takes more than it is given, or leaves more
+        // not one that takes more than it is given
         (r"\main [a b c -> 0]", Run("", 0)),
-        (r"\main [argv argc -> argc argc]", Run("", 0)),
         (r"\main [+]", Run("", 0)),
+        // ---- what main leaves under its number is not looked at
+        (r"\main [argv argc -> argc argc]", Run("", 4)),
+        (r#"\main [argv argc -> print "ran"; [argc]; 0]"#, Run("ran\n", 0)),
+        (r#"\main [argv argc -> 3 "under"]"#, Run("", 3)),
+        (r#"\main [argv argc -> print "ran"; 7 argc argv #[1 2] #{"k" [argc]}]"#, Run("ran\n", 7)),
+        (r#"\twice [x -> x x]; \main [argv argc -> print "ran"; twice twice 2]"#, Run("ran\n", 2)),
+        // but the number is to be on top, and there is to be one
+        (r#"\main [argv argc -> print "not called"; "on top" 3]"#, Run("", 0)),
+        (r#"\main [argv argc -> print "not called"; argv argc]"#, Run("", 0)),
+        (r#"\main [argv argc -> print "not called"]"#, Run("", 0)),
     ]
 }
 

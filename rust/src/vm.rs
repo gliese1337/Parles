@@ -51,7 +51,7 @@ use crate::ast::Lit;
 use crate::base64;
 use crate::format::{self, ArgType, Piece};
 use crate::program::{Arg, CtorDef, Dest, EnvDef, Image, Instr, Object, Op, Quotation, Ref};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -135,7 +135,14 @@ impl Deref for Text {
 }
 
 /// Variables that live as long as some closure can reach them.
+///
+/// (The first five are where compiled code looks for them, which reads
+/// them itself: see `llvm`.)
+#[repr(C)]
 pub struct Env {
+    /// where the variables are, and how many there are: what `vars` holds
+    at: Cell<*mut Value>,
+    count: Cell<usize>,
     /// access link
     parent: Option<Rc<Env>>,
     /// the global environment, at the far end of the access links, and how
@@ -146,6 +153,34 @@ pub struct Env {
     /// after it has the next number
     id: u64,
     vars: RefCell<Vec<Value>>,
+}
+
+/// So many places that hold nothing.
+fn nones(count: usize) -> Vec<Value> {
+    let mut places: Vec<Value> = Vec::with_capacity(count);
+    // (all zeros is `Value::None`)
+    unsafe {
+        std::ptr::write_bytes(places.as_mut_ptr(), 0, count);
+        places.set_len(count);
+    }
+    places
+}
+
+impl Env {
+    fn new(parent: Option<Rc<Env>>, global: Option<Rc<Env>>, depth: usize, id: u64, vars: Vec<Value>) -> Env {
+        let mut vars = vars;
+        // (the variables stay where they are when `vars` is moved)
+        let (at, count) = (Cell::new(vars.as_mut_ptr()), Cell::new(vars.len()));
+        Env { at, count, parent, global, depth, id, vars: RefCell::new(vars) }
+    }
+
+    /// Gives the environment its variables, in place of those it has.
+    fn fill(&self, vars: Vec<Value>) {
+        let mut held = self.vars.borrow_mut();
+        *held = vars;
+        self.at.set(held.as_mut_ptr());
+        self.count.set(held.len());
+    }
 }
 
 /// A value of a declared type.
@@ -680,11 +715,10 @@ impl Frame {
         } else {
             let global = Some(penv.global.clone().unwrap_or_else(|| penv.clone()));
             let depth = penv.depth + 1;
-            let vars = RefCell::new(vec![Value::None; q.vsize]);
             *made += 1;
-            Rc::new(Env { parent: Some(penv), global, depth, id: *made, vars })
+            Rc::new(Env::new(Some(penv), global, depth, *made, nones(q.vsize)))
         };
-        Ok(Frame { quot, env, rfile: vec![Value::None; q.rsize], r_ip })
+        Ok(Frame { quot, env, rfile: nones(q.rsize), r_ip })
     }
 }
 
@@ -1157,13 +1191,7 @@ fn execute<W: Write>(
     let ctors: Vec<Rc<CtorDef>> = ctors.iter().cloned().map(Rc::new).collect();
     let ends: Vec<Vec<bool>> = prog.iter().map(|q| endings(&q.instrs)).collect();
     // set up the global environment
-    let genv = Rc::new(Env {
-        parent: None,
-        global: None,
-        depth: 0,
-        id: 0,
-        vars: RefCell::new((0..prog.len()).map(Value::Quot).collect()),
-    });
+    let genv = Rc::new(Env::new(None, None, 0, 0, (0..prog.len()).map(Value::Quot).collect()));
     // the values that the program starts with, and how many environments
     // have been made
     let (objects, mut made) = restore(image, prog.len(), &ctors, &genv)?;
@@ -1515,13 +1543,7 @@ fn restore(
         }
         made = def.id;
         let parent = envs.get(&def.parent).ok_or_else(|| format!("no environment {}", def.parent))?;
-        let env = Env {
-            parent: Some(parent.clone()),
-            global: Some(genv.clone()),
-            depth: parent.depth + 1,
-            id: def.id,
-            vars: RefCell::new(Vec::new()),
-        };
+        let env = Env::new(Some(parent.clone()), Some(genv.clone()), parent.depth + 1, def.id, Vec::new());
         envs.insert(def.id, Rc::new(env));
     }
     let mut objects: Vec<Value> = Vec::with_capacity(image.objects.len());
@@ -1572,7 +1594,7 @@ fn restore(
         objects.push(made);
     }
     for def in image.envs {
-        *envs[&def.id].vars.borrow_mut() = values(def.vars, &objects)?;
+        envs[&def.id].fill(values(def.vars, &objects)?);
     }
     Ok((objects, made))
 }

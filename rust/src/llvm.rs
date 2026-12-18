@@ -15,7 +15,7 @@
 //! closure that is called:
 //!
 //! ```text
-//! define internal tailcc void @q0(ptr %penv) {
+//! define internal tailcc void @q0(ptr %penv) noimplicitfloat {
 //!   %r = alloca [2 x %V]             the registers
 //!   %t = alloca %V                   a value on its way to the stack
 //!   %k1 = alloca %V                  a number that is the first argument
@@ -23,22 +23,23 @@
 //!   %pe = alloca ptr                 the environment of a closure to call
 //!   store [2 x %V] zeroinitializer, ptr %r
 //!   store %V zeroinitializer, ptr %t
-//!   %env = call ptr @parles_enter(ptr %penv, i64 0)
+//!   %env = call ptr @enter(ptr %penv, i64 0, ptr %r)
 //!   br label %i0
 //! i0:                                r0 = mov #1
 //!   store %V { i64 1, i64 1, i64 0 }, ptr %k1
 //!   %d0 = getelementptr %V, ptr %r, i64 0
-//!   call void @parles_op_mov(ptr %d0, ptr %k1, ptr null)
+//!   call void @mov(ptr %d0, ptr %k1, ptr null)
 //!   br label %i1
 //! i1:                                r1 = pop
 //!   %d1 = getelementptr %V, ptr %r, i64 1
-//!   call void @parles_op_pop(ptr %d1, ptr null, ptr null)
+//!   call void @pop(ptr %d1, ptr null, ptr null)
 //!   br label %i2
 //! i2:                                s = add r0 r1
 //!   %x2 = getelementptr %V, ptr %r, i64 0
 //!   %y2 = getelementptr %V, ptr %r, i64 1
-//!   call void @parles_op_add(ptr %t, ptr %x2, ptr %y2)
-//!   call void @parles_push(ptr %t)
+//!   %d2 = call ptr @slot()
+//!   call void @add(ptr %d2, ptr %x2, ptr %y2)
+//!   call void @pushed()
 //!   br label %i3
 //! i3:
 //!   call void @parles_leave(ptr %r, i64 2, ptr %env)
@@ -52,19 +53,50 @@
 //! Each instruction is a block of its own, named after its place, so a jump
 //! is a branch to a block; the last block is the end of the quotation.  A
 //! value is three words (`%V`), of which the first says what it is: none if
-//! all three are 0, and a number if it is 1, the number being the second.
-//! An operation of the machine is a function of the library (`vm::rt`),
-//! which is given where the result goes and where the arguments are:
+//! it is 0, and a number if it is 1, the number being the second.  An
+//! operation of the machine is a function, which is given where the result
+//! goes and where the arguments are:
 //!
 //! | where                | in the code                                     |
 //! |----------------------|-------------------------------------------------|
-//! | `s`                  | `%t`, which `parles_push` then empties          |
-//! | `n`                  | `%t`, which `parles_clear` then empties         |
+//! | `s`                  | the place that `slot` gives, on the stack, which `pushed` then counts; or `%t`, which `push` then moves there |
+//! | `n`                  | `%t`, which `clear` then empties                |
 //! | `rN`                 | a place in `%r`                                 |
-//! | `vN`, `[D]N`         | what `parles_var` answers                       |
+//! | `vN`, `[D]N`         | what `var` answers                              |
 //! | `@N`                 | what `parles_object` answers                    |
 //! | `#N`                 | `%k1` or `%k2`, where the number is stored      |
 //! | a string             | a variable of the code, `@sQ.I.A`               |
+//!
+//! The functions whose names begin `parles_` are the library's (`vm::rt`).
+//! The others are in the code itself, written out at the top of every
+//! program (`INLINE`), and `clang` makes each of them part of the function
+//! that calls it when it is asked to make the code fast (`-O1` and up; with
+//! `-O0` they stay calls, and the program is made in a fraction of the
+//! time).  They are the operations on the stack, on numbers and on
+//! variables:
+//!
+//! * `slot`, `pushed`, `push` and `pop`: the stack is the library's
+//!   (`parles_sp` is where the next value goes), and the code moves values
+//!   on and off it by itself.  The result of an operation that leaves the
+//!   stack alone is written straight into the stack's next place.
+//! * `add`, `sub`, `mul`, `div`, `mod`, `dmod`, `lt`, `gt`, `eq`, `not`,
+//!   `and`, `or`, and `zero` for `jz`: on numbers.
+//! * `var`, which follows the links of the environments to a variable, and
+//!   `enter`, the environment of a call that has no variables of its own.
+//! * `mov`: a number or nothing is copied there and then; any other value
+//!   is held elsewhere, and `copy`, which is called, counts one more use
+//!   of it.
+//!
+//! Each does what is common and leaves the rest to the function of the
+//! library that does all of it (`parles_op_add`, `parles_var`, ...):
+//! whatever has to stop the program (an overflow, a division by zero, an
+//! empty stack), so that the messages are the library's; an argument that
+//! is not a number; more room for the stack; a new environment; and a
+//! result that goes where a value is which has to be let go of.  They read
+//! values and environments where the library has them, which `vm::rt`
+//! checks when the program starts.  `noimplicitfloat` keeps a value from
+//! being moved as two words at once and a third, which is slow when the
+//! words were stored one by one just before.
 //!
 //! The string that is argument A of instruction I of quotation Q is made a
 //! value the first time the instruction runs (`parles_text`).
@@ -107,9 +139,10 @@
 //! @l0 = private constant { ptr, i64, [7 x i8] } { ptr null, i64 7, [7 x i8] c"d nil 0" }
 //! ```
 //!
-//! and the last thing is the program itself: whether it is a fragment (0)
-//! or a program (1), the quotation to start in, the last quotation, the
-//! last line, and a function by which the library calls the code.
+//! and the last thing is the program itself: the form of the code (2: the
+//! library runs no other), whether it is a fragment (0) or a program (1),
+//! the quotation to start in, the last quotation, the last line, and a
+//! function by which the library calls the code.
 
 use crate::ast::Lit;
 use crate::compiler::Compiled;
@@ -126,9 +159,7 @@ declare void @parles_leave(ptr, i64, ptr)
 declare ptr @parles_var(ptr, i64, i64)
 declare ptr @parles_object(i64)
 declare void @parles_text(ptr)
-declare void @parles_push(ptr)
 declare void @parles_clear(ptr)
-declare i64 @parles_zero(ptr)
 declare i64 @parles_tag(ptr)
 declare ptr @parles_callee(ptr, ptr)
 declare void @parles_jump()
@@ -142,6 +173,495 @@ const OPS: [&str; 40] = [
     "and", "or", "fmt", "new", "get", "fld", "read", "file", "len", "char", "fail", "slice", "mark",
     "tup", "vec", "map", "at", "key", "has", "put", "size", "iter", "done", "next", "args", "exit",
 ];
+
+/// The operations that the code does by itself, each a function that
+/// `clang` makes part of the functions which call it: those of `HERE`, and
+/// what they are made of.  One that cannot do what is asked, or would have
+/// to stop the program, leaves it to the library.
+///
+/// (The compiler in Parles prints the same lines: `tools/llinline.py`
+/// writes them there from here.)
+const INLINE: &str = "\
+; The stack: where the next value goes, where the first is, where the room ends.
+@parles_sp = external global ptr
+@parles_base = external global ptr
+@parles_limit = external global ptr
+; Where the stack of calls may not go below.
+@parles_floor = external global ptr
+declare void @parles_grow()
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
+; The environment of a call: the closure's, unless the library has to make one.
+define internal ptr @enter(ptr %penv, i64 %vsize, ptr %here) noimplicitfloat {
+entry:
+  %floor = load ptr, ptr @parles_floor
+  %deep = icmp ult ptr %here, %floor
+  %new = icmp ne i64 %vsize, 0
+  %slow = or i1 %deep, %new
+  br i1 %slow, label %lib, label %same
+same:
+  ret ptr %penv
+lib:
+  %env = call ptr @parles_enter(ptr %penv, i64 %vsize)
+  ret ptr %env
+}
+; Where variable index of the environment so many links up is.
+define internal ptr @var(ptr %env, i64 %links, i64 %index) noimplicitfloat {
+entry:
+  %own = icmp eq i64 %links, 0
+  br i1 %own, label %found, label %far
+far:
+  %pdepth = getelementptr i64, ptr %env, i64 4
+  %depth = load i64, ptr %pdepth
+  %top = icmp eq i64 %links, %depth
+  br i1 %top, label %global, label %walk
+global:
+  %pglobal = getelementptr ptr, ptr %env, i64 3
+  %shared = load ptr, ptr %pglobal
+  %genv = getelementptr i8, ptr %shared, i64 16
+  %lone = icmp eq ptr %shared, null
+  br i1 %lone, label %lib, label %found
+walk:
+  %at = phi ptr [ %env, %far ], [ %up, %step ]
+  %left = phi i64 [ %links, %far ], [ %less, %step ]
+  %pparent = getelementptr ptr, ptr %at, i64 2
+  %parent = load ptr, ptr %pparent
+  %short = icmp eq ptr %parent, null
+  br i1 %short, label %lib, label %step
+step:
+  %up = getelementptr i8, ptr %parent, i64 16
+  %less = sub i64 %left, 1
+  %there = icmp eq i64 %less, 0
+  br i1 %there, label %found, label %walk
+found:
+  %e = phi ptr [ %env, %entry ], [ %genv, %global ], [ %up, %step ]
+  %pcount = getelementptr i64, ptr %e, i64 1
+  %count = load i64, ptr %pcount
+  %in = icmp ult i64 %index, %count
+  br i1 %in, label %place, label %lib
+place:
+  %vars = load ptr, ptr %e
+  %p = getelementptr %V, ptr %vars, i64 %index
+  ret ptr %p
+lib:
+  %q = call ptr @parles_var(ptr %env, i64 %links, i64 %index)
+  ret ptr %q
+}
+; The place on the stack for the next value, which holds none.
+define internal ptr @slot() noimplicitfloat {
+entry:
+  %sp = load ptr, ptr @parles_sp
+  %limit = load ptr, ptr @parles_limit
+  %full = icmp eq ptr %sp, %limit
+  br i1 %full, label %grow, label %room
+grow:
+  call void @parles_grow()
+  %moved = load ptr, ptr @parles_sp
+  ret ptr %moved
+room:
+  ret ptr %sp
+}
+; The place that slot gave now holds a value of the stack.
+define internal void @pushed() noimplicitfloat {
+  %sp = load ptr, ptr @parles_sp
+  %next = getelementptr %V, ptr %sp, i64 1
+  store ptr %next, ptr @parles_sp
+  ret void
+}
+; Moves a value to the stack and leaves none where it was.
+define internal void @push(ptr %from) noimplicitfloat {
+  %to = call ptr @slot()
+  %v = load %V, ptr %from
+  store %V %v, ptr %to
+  store i64 0, ptr %from
+  call void @pushed()
+  ret void
+}
+; Lets go of a value and leaves none.
+define internal void @clear(ptr %at) noimplicitfloat {
+entry:
+  %tag = load i64, ptr %at
+  %held = icmp ugt i64 %tag, 1
+  br i1 %held, label %lib, label %plain
+plain:
+  store i64 0, ptr %at
+  ret void
+lib:
+  call void @parles_clear(ptr %at)
+  ret void
+}
+; d = pop
+define internal void @pop(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %sp = load ptr, ptr @parles_sp
+  %base = load ptr, ptr @parles_base
+  %none = icmp eq ptr %sp, %base
+  %old = load i64, ptr %d
+  %held = icmp ugt i64 %old, 1
+  %slow = or i1 %none, %held
+  br i1 %slow, label %lib, label %fast
+fast:
+  %top = getelementptr %V, ptr %sp, i64 -1
+  %v = load %V, ptr %top
+  store %V %v, ptr %d
+  store i64 0, ptr %top
+  store ptr %top, ptr @parles_sp
+  ret void
+lib:
+  call void @parles_op_pop(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+; d = mov x, for a value that is held elsewhere and has its uses counted.
+define internal fastcc void @copy(ptr %d, ptr %x) noinline noimplicitfloat {
+entry:
+  %old = load i64, ptr %d
+  %held = icmp ugt i64 %old, 1
+  br i1 %held, label %lib, label %free
+free:
+  %v = load %V, ptr %x
+  %tag = extractvalue %V %v, 0
+  %one = extractvalue %V %v, 1
+  %two = extractvalue %V %v, 2
+  switch i64 %tag, label %lib [
+    i64 0, label %plain
+    i64 1, label %plain
+    i64 2, label %first
+    i64 3, label %plain
+    i64 4, label %second
+    i64 5, label %first
+    i64 6, label %first
+    i64 7, label %tree
+    i64 8, label %first
+  ]
+tree:
+  %leaf = icmp eq i64 %one, 0
+  br i1 %leaf, label %plain, label %first
+first:
+  br label %used
+second:
+  br label %used
+used:
+  %word = phi i64 [ %one, %first ], [ %two, %second ]
+  %uses = inttoptr i64 %word to ptr
+  %n = load i64, ptr %uses
+  %more = add i64 %n, 1
+  store i64 %more, ptr %uses
+  br label %plain
+plain:
+  store %V %v, ptr %d
+  ret void
+lib:
+  call void @parles_op_mov(ptr %d, ptr %x, ptr null)
+  ret void
+}
+; d = mov x
+define internal void @mov(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %old = load i64, ptr %d
+  %tag = load i64, ptr %x
+  %either = or i64 %old, %tag
+  %plain = icmp ule i64 %either, 1
+  br i1 %plain, label %number, label %other
+number:
+  %n = call i64 @num(ptr %x)
+  %at = getelementptr %V, ptr %d, i64 0, i32 1
+  store i64 %tag, ptr %d
+  store i64 %n, ptr %at
+  ret void
+other:
+  call fastcc void @copy(ptr %d, ptr %x)
+  ret void
+}
+; Are x and y numbers, and does d hold nothing that must be let go of?
+define internal i1 @ints(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+  %old = load i64, ptr %d
+  %a = load i64, ptr %x
+  %b = load i64, ptr %y
+  %free = icmp ule i64 %old, 1
+  %first = icmp eq i64 %a, 1
+  %second = icmp eq i64 %b, 1
+  %both = and i1 %first, %second
+  %all = and i1 %free, %both
+  ret i1 %all
+}
+; The number that is at x.
+define internal i64 @num(ptr %x) noimplicitfloat {
+  %at = getelementptr %V, ptr %x, i64 0, i32 1
+  %n = load i64, ptr %at
+  ret i64 %n
+}
+; Stores a number at d.
+define internal void @int(ptr %d, i64 %n) noimplicitfloat {
+  %at = getelementptr %V, ptr %d, i64 0, i32 1
+  store i64 1, ptr %d
+  store i64 %n, ptr %at
+  ret void
+}
+; Is the value at x the number 0?
+define internal i64 @zero(ptr %x) noimplicitfloat {
+  %tag = load i64, ptr %x
+  %n = call i64 @num(ptr %x)
+  %int = icmp eq i64 %tag, 1
+  %nil = icmp eq i64 %n, 0
+  %both = and i1 %int, %nil
+  %z = zext i1 %both to i64
+  ret i64 %z
+}
+; d = add x y, and so on: what cannot be done here is left to the library.
+define internal void @add(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %r = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)
+  %over = extractvalue { i64, i1 } %r, 1
+  br i1 %over, label %lib, label %fits
+fits:
+  %n = extractvalue { i64, i1 } %r, 0
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_add(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @sub(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %r = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)
+  %over = extractvalue { i64, i1 } %r, 1
+  br i1 %over, label %lib, label %fits
+fits:
+  %n = extractvalue { i64, i1 } %r, 0
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_sub(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @mul(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %r = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)
+  %over = extractvalue { i64, i1 } %r, 1
+  br i1 %over, label %lib, label %fits
+fits:
+  %n = extractvalue { i64, i1 } %r, 0
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_mul(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+; Can a be divided by b?
+define internal i1 @divides(i64 %a, i64 %b) noimplicitfloat {
+  %zero = icmp eq i64 %b, 0
+  %least = icmp eq i64 %a, -9223372036854775808
+  %minus = icmp eq i64 %b, -1
+  %over = and i1 %least, %minus
+  %bad = or i1 %zero, %over
+  %ok = xor i1 %bad, true
+  ret i1 %ok
+}
+; Is the quotient to be rounded down, the remainder being r?
+define internal i1 @down(i64 %r, i64 %b) noimplicitfloat {
+  %some = icmp ne i64 %r, 0
+  %rneg = icmp slt i64 %r, 0
+  %bneg = icmp slt i64 %b, 0
+  %differ = xor i1 %rneg, %bneg
+  %down = and i1 %some, %differ
+  ret i1 %down
+}
+; a divided by b, rounded towards negative infinity.
+define internal i64 @quotient(i64 %a, i64 %b) noimplicitfloat {
+  %q = sdiv i64 %a, %b
+  %r = srem i64 %a, %b
+  %down = call i1 @down(i64 %r, i64 %b)
+  %less = sub i64 %q, 1
+  %n = select i1 %down, i64 %less, i64 %q
+  ret i64 %n
+}
+; What is left of a then, which has the sign of b.
+define internal i64 @remainder(i64 %a, i64 %b) noimplicitfloat {
+  %r = srem i64 %a, %b
+  %down = call i1 @down(i64 %r, i64 %b)
+  %more = add i64 %r, %b
+  %n = select i1 %down, i64 %more, i64 %r
+  ret i64 %n
+}
+define internal void @div(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %ok = call i1 @divides(i64 %a, i64 %b)
+  br i1 %ok, label %fits, label %lib
+fits:
+  %n = call i64 @quotient(i64 %a, i64 %b)
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_div(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @mod(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %ok = call i1 @divides(i64 %a, i64 %b)
+  br i1 %ok, label %fits, label %lib
+fits:
+  %n = call i64 @remainder(i64 %a, i64 %b)
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_mod(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @dmod(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %ok = call i1 @divides(i64 %a, i64 %b)
+  br i1 %ok, label %fits, label %lib
+fits:
+  %q = call i64 @quotient(i64 %a, i64 %b)
+  %r = call i64 @remainder(i64 %a, i64 %b)
+  %under = call ptr @slot()
+  call void @int(ptr %under, i64 %r)
+  call void @pushed()
+  %over = call ptr @slot()
+  call void @int(ptr %over, i64 %q)
+  call void @pushed()
+  store i64 0, ptr %d
+  ret void
+lib:
+  call void @parles_op_dmod(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @lt(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %c = icmp slt i64 %a, %b
+  %n = zext i1 %c to i64
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_lt(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @gt(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %c = icmp sgt i64 %a, %b
+  %n = zext i1 %c to i64
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_gt(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @eq(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %c = icmp eq i64 %a, %b
+  %n = zext i1 %c to i64
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_eq(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @and(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %p = icmp ne i64 %a, 0
+  %q = icmp ne i64 %b, 0
+  %c = and i1 %p, %q
+  %n = zext i1 %c to i64
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_and(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @or(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %ints = call i1 @ints(ptr %d, ptr %x, ptr %y)
+  br i1 %ints, label %both, label %lib
+both:
+  %a = call i64 @num(ptr %x)
+  %b = call i64 @num(ptr %y)
+  %either = or i64 %a, %b
+  %c = icmp ne i64 %either, 0
+  %n = zext i1 %c to i64
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_or(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+define internal void @not(ptr %d, ptr %x, ptr %y) noimplicitfloat {
+entry:
+  %old = load i64, ptr %d
+  %held = icmp ugt i64 %old, 1
+  br i1 %held, label %lib, label %free
+free:
+  %n = call i64 @zero(ptr %x)
+  call void @int(ptr %d, i64 %n)
+  ret void
+lib:
+  call void @parles_op_not(ptr %d, ptr %x, ptr %y)
+  ret void
+}
+";
+
+/// The operations that are functions of the code (`INLINE`) and not of the
+/// library.
+const HERE: [Op; 14] = [
+    Op::Mov, Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Mod, Op::Lt, Op::Gt, Op::Eq, Op::Not, Op::Dmod, Op::Pop,
+    Op::And, Op::Or,
+];
+
+/// Those of them that do nothing to the stack, so that the place for
+/// their result can be the stack's.
+fn in_place(op: Op) -> bool {
+    HERE.contains(&op) && op != Op::Dmod && op != Op::Pop
+}
 
 /// What every program ends with, but for the program itself.
 const TAIL: &str = "\
@@ -215,7 +735,7 @@ fn argument(arg: &Arg, name: &str, k: &str, s: &str, out: &mut Vec<String>) -> S
             name.to_string()
         }
         Arg::Display(links, n) => {
-            out.push(format!("  {} = call ptr @parles_var(ptr %env, i64 {}, i64 {})", name, links, n));
+            out.push(format!("  {} = call ptr @var(ptr %env, i64 {}, i64 {})", name, links, n));
             name.to_string()
         }
         Arg::Image(n) => {
@@ -248,7 +768,7 @@ fn instruction(q: usize, i: usize, quot: &Quotation, out: &mut Vec<String>) -> R
         Op::Jz => {
             let to = block(next.saturating_add(offset(arg2)?), len);
             let x = argument(arg1, &format!("%x{}", i), "%k1", &format!("@s{}.{}.1", q, i), out);
-            out.push(format!("  %z{} = call i64 @parles_zero(ptr {})", i, x));
+            out.push(format!("  %z{} = call i64 @zero(ptr {})", i, x));
             out.push(format!("  %c{} = icmp ne i64 %z{}, 0", i, i));
             out.push(format!("  br i1 %c{}, label %{}, label %i{}", i, to, next));
             return Ok(());
@@ -290,18 +810,23 @@ fn instruction(q: usize, i: usize, quot: &Quotation, out: &mut Vec<String>) -> R
         _ => argument(arg2, &format!("%y{}", i), "%k2", &format!("@s{}.{}.2", q, i), out),
     };
     let (d, after) = match dest {
-        Dest::Stack => ("%t".to_string(), "  call void @parles_push(ptr %t)"),
-        Dest::None => ("%t".to_string(), "  call void @parles_clear(ptr %t)"),
+        Dest::Stack if in_place(*op) => {
+            out.push(format!("  %d{} = call ptr @slot()", i));
+            (format!("%d{}", i), "  call void @pushed()")
+        }
+        Dest::Stack => ("%t".to_string(), "  call void @push(ptr %t)"),
+        Dest::None => ("%t".to_string(), "  call void @clear(ptr %t)"),
         Dest::Reg(n) => {
             out.push(format!("  %d{} = getelementptr %V, ptr %r, i64 {}", i, n));
             (format!("%d{}", i), "")
         }
         Dest::Var(n) => {
-            out.push(format!("  %d{} = call ptr @parles_var(ptr %env, i64 0, i64 {})", i, n));
+            out.push(format!("  %d{} = call ptr @var(ptr %env, i64 0, i64 {})", i, n));
             (format!("%d{}", i), "")
         }
     };
-    out.push(format!("  call void @parles_op_{}(ptr {}, ptr {}, ptr {})", op.name(), d, x, y));
+    let library = if HERE.contains(op) { "" } else { "parles_op_" };
+    out.push(format!("  call void @{}{}(ptr {}, ptr {}, ptr {})", library, op.name(), d, x, y));
     if !after.is_empty() {
         out.push(after.to_string());
     }
@@ -313,7 +838,7 @@ fn instruction(q: usize, i: usize, quot: &Quotation, out: &mut Vec<String>) -> R
 /// quotations and its strings.
 fn quotation(q: usize, quot: &Quotation, out: &mut Vec<String>) -> Result<(), Error> {
     let len = quot.instrs.len();
-    out.push(format!("define internal tailcc void @q{}(ptr %penv) {{", q));
+    out.push(format!("define internal tailcc void @q{}(ptr %penv) noimplicitfloat {{", q));
     out.push(format!("  %r = alloca [{} x %V]", quot.rsize));
     out.push("  %t = alloca %V".to_string());
     out.push("  %k1 = alloca %V".to_string());
@@ -321,7 +846,7 @@ fn quotation(q: usize, quot: &Quotation, out: &mut Vec<String>) -> Result<(), Er
     out.push("  %pe = alloca ptr".to_string());
     out.push(format!("  store [{} x %V] zeroinitializer, ptr %r", quot.rsize));
     out.push("  store %V zeroinitializer, ptr %t".to_string());
-    out.push(format!("  %env = call ptr @parles_enter(ptr %penv, i64 {})", quot.vsize));
+    out.push(format!("  %env = call ptr @enter(ptr %penv, i64 {}, ptr %r)", quot.vsize));
     out.push("  br label %i0".to_string());
     for i in 0..len {
         instruction(q, i, quot, out)?;
@@ -376,6 +901,7 @@ pub fn llvm(compiled: &Compiled, fragment: bool) -> Result<String, Error> {
     for op in OPS {
         out.push(format!("declare void @parles_op_{}(ptr, ptr, ptr)", op));
     }
+    out.extend(INLINE.lines().map(str::to_string));
     // the lines of the constructors and of the initialised values
     let mut lines: Vec<String> = compiled.ctors.iter().map(|ctor| ctor.serialize()).collect();
     lines.extend(compiled.image.envs.iter().map(|env| env.to_string()));
@@ -397,7 +923,7 @@ pub fn llvm(compiled: &Compiled, fragment: bool) -> Result<String, Error> {
     }
     out.push(format!(
         "@parles_program = constant {{ i64, i64, i64, ptr, ptr, ptr }} \
-         {{ i64 1, i64 {}, i64 {}, ptr @d{}, ptr {}, ptr @parles_call }}",
+         {{ i64 2, i64 {}, i64 {}, ptr @d{}, ptr {}, ptr @parles_call }}",
         if fragment { 0 } else { 1 },
         compiled.entry,
         compiled.prog.len().saturating_sub(1),

@@ -70,7 +70,7 @@ impl Timer {
 /// The statements of a program that are outside all brackets take nothing
 /// from the stack and leave nothing on it: they bind names.  When they have
 /// run, the word `main` is called, if there is one that takes the number of
-/// arguments and the arguments and leaves a number (see the README).
+/// arguments and the arguments and leaves a number on top (see the README).
 ///
 /// It is the compiler that runs those statements (`initialised`).  What is
 /// compiled is what they made, and the call of `main`; a program that

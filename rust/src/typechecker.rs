@@ -2858,9 +2858,11 @@ impl Checker {
     /// that are in scope where the program ends, the innermost first (or
     /// the one thing that the name means there): a word that can be called
     /// on the empty stack with the number of arguments and, on top of it,
-    /// the arguments, to leave a number and nothing else.  If there is none
-    /// the program has no `main`: a word called `main` that cannot be
-    /// called like that is a word like any other, and nothing is changed.
+    /// the arguments, to leave a number on top of whatever else it leaves.
+    /// The number is the program's status, and what is under it is not
+    /// looked at.  If there is none the program has no `main`: a word
+    /// called `main` that cannot be called like that is a word like any
+    /// other, and nothing is changed.
     ///
     /// A program has one `main`.  Where several words are called `main`
     /// (see "Overloaded words"), each is tried: if more than one of them
@@ -2909,11 +2911,11 @@ impl Checker {
     }
 
     /// Can the word `name` be called on the ground with `given` on it, to
-    /// leave a number?  The call is inferred as any other call is, so a
-    /// `main` whose type is not as general as `(U num (vec str) -> U num)`
-    /// but can be made to fit where it is called (one that calls a function
-    /// kept in a variable, say, which runs on one stack only) is called.  If
-    /// it cannot, what was learnt on the way is forgotten.
+    /// leave a number on top?  The call is inferred as any other call is,
+    /// so a `main` whose type is not as general as `(U num (vec str) -> V
+    /// num)` but can be made to fit where it is called (one that calls a
+    /// function kept in a variable, say, which runs on one stack only) is
+    /// called.  If it cannot, what was learnt on the way is forgotten.
     fn main_fits(&mut self, name: &str, ground: &Name, given: Vec<Type>) -> bool {
         let b = match self.lookup(name) {
             Some((b, _)) if b.word => b,
@@ -2928,7 +2930,9 @@ impl Checker {
             input: bare(ground),
             output: StackType { row: ground.clone(), top: given },
         };
-        let wanted = StackType { row: ground.clone(), top: vec![Type::atom("num")] };
+        // (what it leaves under the number is its own affair: any stack)
+        let rest = self.fresh();
+        let wanted = StackType { row: rest, top: vec![Type::atom("num")] };
         // (nothing else is done on the way: the overloaded uses that this
         // settles are looked at once the word is known to be the main)
         let fits = self.solve(Job::Stacks(given.output.clone(), effect.input.clone(), Relation::Subsume)).is_ok()

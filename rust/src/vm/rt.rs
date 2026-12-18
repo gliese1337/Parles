@@ -23,6 +23,15 @@
 //! call void @parles_op_add(ptr %d, ptr %x, ptr %y)
 //! ```
 //!
+//! The code does some of this by itself and calls the function here for the
+//! rest (see `llvm`): it pushes and pops values, adds and compares
+//! numbers, finds variables and copies values, and comes here when that
+//! would stop the program, when the stack needs more room, and when a
+//! value has to be let go of.  So the stack is in the open (`parles_sp`),
+//! an environment begins with where its variables are (`Env`), and the
+//! code reads values where they are: `laid_out` checks, before the program
+//! starts, that they are where the code looks.
+//!
 //! The registers of a call are in its frame on the processor's stack, and
 //! this is told when the call ends (`parles_leave`), so that what they hold
 //! is let go of.  Calls are the processor's calls: a program runs on a
@@ -85,12 +94,155 @@ pub struct ProgramDesc {
 }
 
 /// The form that this module is for.
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 
+// What the code takes for granted, since it reads values and environments
+// itself: where the parts of each are.  (`laid_out` looks at the rest of
+// it, which cannot be told before the program runs.)
 const _: () = assert!(std::mem::size_of::<Value>() == 24);
+const _: () = assert!(std::mem::offset_of!(Env, at) == 0);
+const _: () = assert!(std::mem::offset_of!(Env, count) == 8);
+const _: () = assert!(std::mem::offset_of!(Env, parent) == 16);
+const _: () = assert!(std::mem::offset_of!(Env, global) == 24);
+const _: () = assert!(std::mem::offset_of!(Env, depth) == 32);
+const _: () = assert!(std::mem::size_of::<Option<Rc<Env>>>() == 8);
+const _: () = assert!(std::mem::size_of::<Tree>() == 8);
+
+// The stack, which the code pushes on and pops off by itself.  It is the
+// values from `parles_base` up to `parles_sp`, the top being the last, in
+// room that ends at `parles_limit`; every place from `parles_sp` up to
+// there holds none.  The code asks for more room when it is full
+// (`parles_grow`), and leaves a pop that finds nothing to `parles_op_pop`.
+
+/// Where the next value that is pushed goes.
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static mut parles_sp: *mut Value = std::ptr::null_mut();
+/// Where the first value is.
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static mut parles_base: *mut Value = std::ptr::null_mut();
+/// Where the room for the stack ends.
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static mut parles_limit: *mut Value = std::ptr::null_mut();
+/// Where the stack of calls may not go below.
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static mut parles_floor: usize = 0;
+
+/// Makes the room for the stack twice what it is.
+#[no_mangle]
+#[cold]
+pub extern "C" fn parles_grow() {
+    use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+    unsafe {
+        let height = parles_sp.offset_from(parles_base) as usize;
+        let room = parles_limit.offset_from(parles_base) as usize;
+        let more = (room * 2).max(1024);
+        let layout = match Layout::array::<Value>(more) {
+            Ok(layout) => layout,
+            Err(_) => fault("the stack is too high"),
+        };
+        // (all zeros: none in every place)
+        let base = alloc_zeroed(layout) as *mut Value;
+        if base.is_null() {
+            handle_alloc_error(layout);
+        }
+        if room > 0 {
+            std::ptr::copy_nonoverlapping(parles_base, base, height);
+            dealloc(parles_base as *mut u8, Layout::array::<Value>(room).unwrap());
+        }
+        parles_base = base;
+        parles_sp = base.add(height);
+        parles_limit = base.add(more);
+    }
+}
+
+#[inline(always)]
+unsafe fn push(value: Value) {
+    if parles_sp == parles_limit {
+        parles_grow();
+    }
+    parles_sp.write(value);
+    parles_sp = parles_sp.add(1);
+}
+
+#[inline(always)]
+unsafe fn pop() -> Result<Value, String> {
+    if parles_sp == parles_base {
+        return Err("stack underflow".to_string());
+    }
+    parles_sp = parles_sp.sub(1);
+    let value = parles_sp.read();
+    parles_sp.write(Value::None);
+    Ok(value)
+}
+
+/// How many values are on the stack.
+unsafe fn height() -> usize {
+    parles_sp.offset_from(parles_base) as usize
+}
+
+/// Takes the values from `at` up off the stack: the top is the last.
+unsafe fn split_off(at: usize) -> Vec<Value> {
+    let mut values = Vec::with_capacity(height() - at);
+    let from = parles_base.add(at);
+    let mut place = from;
+    while place < parles_sp {
+        values.push(place.read());
+        place.write(Value::None);
+        place = place.add(1);
+    }
+    parles_sp = from;
+    values
+}
+
+/// Are values, and what counts the uses of one, where the code looks for
+/// them?  A value that is held somewhere else is a pointer to the count of
+/// its uses, which is one more for each place that it is in; an
+/// environment is two words after its count.  (The library that Rust comes
+/// with says nothing about this, so it is looked at: with another Rust it
+/// could be otherwise, and then the code may not run.)
+fn laid_out() -> bool {
+    unsafe fn words(value: &Value) -> [usize; 3] {
+        *(value as *const Value as *const [usize; 3])
+    }
+    unsafe {
+        let text = Text::new("");
+        let env = Rc::new(Env::new(None, None, 0, 0, Vec::new()));
+        let data = Rc::new(Data {
+            ctor: Rc::new(CtorDef { name: String::new(), tag: 0, fields: Vec::new() }),
+            fields: Vec::new(),
+        });
+        let group = Rc::new(Group { shape: Shape::Tuple, items: Vec::new() });
+        let mut tree: Tree = None;
+        insert(&mut tree, Value::Int(0), Value::Int(0));
+        let cursor = Rc::new(Cursor { over: Value::None, at: 0 });
+        // each held twice
+        let values = [
+            (2, 1, Value::Str(text.clone())),
+            (4, 2, Value::Clos(0, env.clone())),
+            (5, 1, Value::Data(data.clone())),
+            (6, 1, Value::Group(group.clone())),
+            (7, 1, Value::Map(tree.clone())),
+            (8, 1, Value::Cursor(cursor.clone())),
+        ];
+        let counted = values.iter().all(|(tag, at, value)| {
+            let words = words(value);
+            words[0] == *tag && *(words[*at] as *const usize) == 2
+        });
+        counted
+            && words(&Value::None)[0] == 0
+            && words(&Value::Int(7))[..2] == [1, 7]
+            && words(&Value::Quot(7))[..2] == [3, 7]
+            && words(&Value::Map(None))[..2] == [7, 0]
+            && words(&values[1].2)[2] + 16 == Rc::as_ptr(&env) as usize
+            && *(&env.parent as *const Option<Rc<Env>> as *const usize) == 0
+    }
+}
 
 struct Runtime {
-    stack: Vec<Value>,
     /// how high the stack was at the start of each literal under way
     marks: Vec<usize>,
     /// the initialised values
@@ -107,8 +259,6 @@ struct Runtime {
     out: BufWriter<std::io::Stdout>,
     /// the format strings met so far, parsed
     formats: HashMap<usize, (Rc<Text>, Vec<Piece>)>,
-    /// where the stack of calls may not go below
-    floor: usize,
     /// what an argument that is nowhere is
     none: Value,
 }
@@ -153,10 +303,6 @@ fn finish(status: i32) -> ! {
 
 fn initialising(what: &str) -> String {
     format!("{} during initialisation: only main, and what it calls, can {}", what, what)
-}
-
-fn pop(rt: &mut Runtime) -> Result<Value, String> {
-    rt.stack.pop().ok_or_else(|| "stack underflow".to_string())
 }
 
 /// Runs the program that the code describes, with the arguments of the
@@ -252,21 +398,19 @@ unsafe fn start(desc: &ProgramDesc, args: Vec<String>, floor: usize) -> ! {
         invalid(format!("no quotation {} to start in", entry));
     }
     let ctors: Vec<Rc<CtorDef>> = ctors.into_iter().map(Rc::new).collect();
-    let genv = Rc::new(Env {
-        parent: None,
-        global: None,
-        depth: 0,
-        id: 0,
-        vars: RefCell::new((0..quots.len()).map(Value::Quot).collect()),
-    });
+    if !laid_out() {
+        invalid("this library was built with a Rust whose values are not where the code looks for them".to_string());
+    }
+    let genv = Rc::new(Env::new(None, None, 0, 0, (0..quots.len()).map(Value::Quot).collect()));
     let (objects, made) = match restore(image, quots.len(), &ctors, &genv) {
         Ok(restored) => restored,
         Err(message) => invalid(message),
     };
     let fragment = desc.mode == 0;
     let code = quots[entry].0;
+    parles_floor = floor;
+    parles_grow();
     RT = Box::into_raw(Box::new(Runtime {
-        stack: Vec::new(),
         marks: Vec::new(),
         objects,
         ctors,
@@ -277,13 +421,12 @@ unsafe fn start(desc: &ProgramDesc, args: Vec<String>, floor: usize) -> ! {
         init: !fragment,
         out: BufWriter::new(std::io::stdout()),
         formats: HashMap::new(),
-        floor,
         none: Value::None,
     }));
     (desc.call)(code, Rc::into_raw(genv));
     let rt = rt();
     if fragment {
-        let mut stack = std::mem::take(&mut rt.stack);
+        let mut stack = split_off(0);
         stack.reverse();
         if writeln!(rt.out, "Final Stack: {}", format_stack(&stack)).is_err() {
             std::process::exit(1);
@@ -304,7 +447,7 @@ unsafe fn start(desc: &ProgramDesc, args: Vec<String>, floor: usize) -> ! {
 pub unsafe extern "C" fn parles_enter(penv: *const Env, vsize: u64) -> *const Env {
     let rt = rt();
     let here = 0u8;
-    if (&here as *const u8 as usize) < rt.floor {
+    if (&here as *const u8 as usize) < parles_floor {
         fault("the stack of calls is full (PARLES_STACK is its size in megabytes)");
     }
     if vsize == 0 {
@@ -313,9 +456,8 @@ pub unsafe extern "C" fn parles_enter(penv: *const Env, vsize: u64) -> *const En
     let penv = Rc::from_raw(penv);
     let global = Some(penv.global.clone().unwrap_or_else(|| penv.clone()));
     let depth = penv.depth + 1;
-    let vars = RefCell::new(vec![Value::None; vsize as usize]);
     rt.made += 1;
-    Rc::into_raw(Rc::new(Env { parent: Some(penv), global, depth, id: rt.made, vars }))
+    Rc::into_raw(Rc::new(Env::new(Some(penv), global, depth, rt.made, nones(vsize as usize))))
 }
 
 /// The end of a call: its registers and its environment are let go of.
@@ -385,22 +527,10 @@ pub unsafe extern "C" fn parles_text(desc: *mut TextDesc) {
     }
 }
 
-/// Puts the value at `from` on the stack and leaves nothing there.
-#[no_mangle]
-pub unsafe extern "C" fn parles_push(from: *mut Value) {
-    rt().stack.push(std::mem::replace(&mut *from, Value::None));
-}
-
 /// Lets go of the value at `at`.
 #[no_mangle]
 pub unsafe extern "C" fn parles_clear(at: *mut Value) {
     *at = Value::None;
-}
-
-/// Is the value the number 0?  (1 if it is.)
-#[no_mangle]
-pub unsafe extern "C" fn parles_zero(at: *const Value) -> u64 {
-    matches!(arg(at), Value::Int(0)) as u64
 }
 
 /// The place of the value's constructor in its type.
@@ -471,11 +601,11 @@ op!(parles_op_and, |rt, a, b| truth(int(a)? != 0 && int(b)? != 0));
 op!(parles_op_or, |rt, a, b| truth(int(a)? != 0 || int(b)? != 0));
 op!(parles_op_dmod, |rt, a, b| {
     let (q, r) = divmod(int(a)?, int(b)?)?;
-    rt.stack.push(Value::Int(r));
-    rt.stack.push(Value::Int(q));
+    push(Value::Int(r));
+    push(Value::Int(q));
     Value::None
 });
-op!(parles_op_pop, |rt, a, b| pop(rt)?);
+op!(parles_op_pop, |rt, a, b| pop()?);
 op!(parles_op_print, |rt, a, b| {
     if rt.init {
         return Err(initialising("print"));
@@ -527,7 +657,7 @@ op!(parles_op_char, |rt, a, b| {
 });
 op!(parles_op_slice, |rt, a, b| {
     let (text, from) = (text(a)?, int(b)?);
-    let to = int(&pop(rt)?)?;
+    let to = int(&pop()?)?;
     let part = match (usize::try_from(from), usize::try_from(to)) {
         (Ok(from), Ok(to)) => text.slice(from, to),
         _ => None,
@@ -565,7 +695,7 @@ op!(parles_op_fmt, |rt, a, b| {
     for piece in &rt.formats[&key].1 {
         match piece {
             Piece::Text(t) => text.push_str(t),
-            Piece::Arg(spec) => match (rt.stack.pop().ok_or("stack underflow")?, spec.arg()) {
+            Piece::Arg(spec) => match (pop()?, spec.arg()) {
                 (Value::Int(n), ArgType::Num) => text.push_str(&spec.num(n)?),
                 (Value::Str(s), ArgType::Str) => text.push_str(&spec.text(&s)),
                 (v, ArgType::Num) => return Err(format!("expected a number to format, found {}", v)),
@@ -604,7 +734,7 @@ op!(parles_op_new, |rt, a, b| {
     let ctor = ctor.ok_or_else(|| format!("no constructor {}", a))?.clone();
     let mut fields = Vec::with_capacity(ctor.fields.len());
     for _ in 0..ctor.fields.len() {
-        fields.push(pop(rt)?);
+        fields.push(pop()?);
     }
     Value::Data(Rc::new(Data { ctor, fields }))
 });
@@ -626,7 +756,7 @@ op!(parles_op_fld, |rt, a, b| {
     }
 });
 op!(parles_op_mark, |rt, a, b| {
-    rt.marks.push(rt.stack.len());
+    rt.marks.push(height());
     Value::None
 });
 op!(parles_op_tup, |rt, a, b| Value::Group(Rc::new(Group { shape: Shape::Tuple, items: literal(rt)? })));
@@ -654,7 +784,7 @@ op!(parles_op_key, |rt, a, b| match lookup(map(a)?, b) {
 });
 op!(parles_op_has, |rt, a, b| truth(lookup(map(a)?, b).is_some()));
 op!(parles_op_put, |rt, a, b| {
-    let value = pop(rt)?;
+    let value = pop()?;
     let mut tree = map(a)?.clone();
     insert(&mut tree, b.clone(), value);
     Value::Map(tree)
@@ -687,9 +817,9 @@ op!(parles_op_next, |rt, a, b| {
     };
     let value = value.ok_or("next: the cursor is at the end")?;
     let after = Cursor { over: cursor.over.clone(), at: cursor.at + 1 };
-    rt.stack.push(Value::Cursor(Rc::new(after)));
-    rt.stack.push(value);
-    rt.stack.push(key);
+    push(Value::Cursor(Rc::new(after)));
+    push(value);
+    push(key);
     Value::None
 });
 op!(parles_op_args, |rt, a, b| {
@@ -697,9 +827,9 @@ op!(parles_op_args, |rt, a, b| {
         return Err("args: a fragment has no arguments".to_string());
     }
     rt.init = false;
-    rt.stack.push(Value::Int(rt.args.len() as i64));
+    push(Value::Int(rt.args.len() as i64));
     let items = rt.args.iter().map(|arg| Value::Str(Text::new(arg.as_str()))).collect();
-    rt.stack.push(Value::Group(Rc::new(Group { shape: Shape::Vector, items })));
+    push(Value::Group(Rc::new(Group { shape: Shape::Vector, items })));
     Value::None
 });
 op!(parles_op_exit, |rt, a, b| finish(int(a)? as i32));
@@ -707,11 +837,19 @@ op!(parles_op_exit, |rt, a, b| finish(int(a)? as i32));
 /// The items of the literal that ends here, the first written first.
 fn literal(rt: &mut Runtime) -> Result<Vec<Value>, String> {
     let at = rt.marks.pop().ok_or("the end of a literal that was not begun")?;
-    if at > rt.stack.len() {
+    if at > unsafe { height() } {
         return Err("stack underflow".to_string());
     }
     // the top of the stack is the first item
-    let mut items = rt.stack.split_off(at);
+    let mut items = unsafe { split_off(at) };
     items.reverse();
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn values_are_where_the_code_looks_for_them() {
+        assert!(super::laid_out());
+    }
 }

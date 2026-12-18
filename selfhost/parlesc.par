@@ -49,6 +49,11 @@
     "done" #t  "next" #t  "size" #t  "iter" #t};
 #; "the character that a letter after a backslash stands for in a string"
 \escapes #{110 10  116 9  114 13  48 0  92 92  34 34};
+#; "the operations that LLVM code does by itself, each a function of the
+    code and not of the library (llvm.rs)"
+\ll-here #{
+    "mov" #t  "add" #t  "sub" #t  "mul" #t  "div" #t  "mod" #t  "lt" #t  "gt" #t  "eq" #t  "not" #t
+    "dmod" #t  "pop" #t  "and" #t  "or" #t};
 
 #; "---------------------------------------------------------------- lists"
 
@@ -3880,25 +3885,27 @@
 \plural [n -> if = n 1 [""] ["s"]];
 #; "Is name a word that can be called as main is: on the empty stack, with
     the number of arguments and, on top of it, the arguments, to leave a
-    number and nothing else?  If so it is the program's main; if not it is
-    a word like any other.  The call is inferred as any other call is, so
-    a main whose type is not as general as (U num (vec str) -> U num) but
+    number on top of whatever else it leaves (rest: any stack)?  If so it
+    is the program's main; if not it is a word like any other.  The call is
+    inferred as any other call is, so
+    a main whose type is not as general as (U num (vec str) -> V num) but
     can be made to fit where it is called is called.  (When words of one
     name and different types can stand side by side, it is this call that
     will choose among the words called main.)"
-\main-fits [ground out st -> #match {
+\main-fits [ground rest out st -> #match {
     s-ok [st2 ->
         #; "(a word that takes more than it is given would take it from
             the empty stack)"
         if empty stack-items sprune (cstk ground nil) st2 [some st2] [none]]
   | s-err [msg st2 -> none]
-  } solve (cons (j-stacks out (cstk ground cons (c-atom "num") nil) #t) nil) first-step st];
+  } solve (cons (j-stacks out (cstk rest cons (c-atom "num") nil) #t) nil) first-step st];
 \find-main [name en st -> #match {
     none [st]
   | some [b -> #match {binding [type word qs varies id ->
         if word [
             \ground st.tc-top.tp-ground;
-            instantiate qs st; \m; \st1;
+            instantiate qs st; \m; \st0;
+            tc-fresh st0; \rest; \st1;
             #match {
                 c-func [a b ->
                     \given cstk ground cons (c-app "vec" cons (c-atom "str") nil) cons (c-atom "num") nil;
@@ -3906,7 +3913,7 @@
                         some [st3 -> \t st3.tc-top; set-top (top t.tp-ground t.tp-marks some name) st3]
                       | none [st1]
                     } #match {
-                        s-ok [st2 -> main-fits ground b st2]
+                        s-ok [st2 -> main-fits ground rest b st2]
                       | s-err [msg st2 -> none]
                     } solve (cons (j-stacks given a #t) nil) first-step st1]
               | #else [x -> st]
@@ -5816,9 +5823,7 @@
     print "declare ptr @parles_var(ptr, i64, i64)";
     print "declare ptr @parles_object(i64)";
     print "declare void @parles_text(ptr)";
-    print "declare void @parles_push(ptr)";
     print "declare void @parles_clear(ptr)";
-    print "declare i64 @parles_zero(ptr)";
     print "declare i64 @parles_tag(ptr)";
     print "declare ptr @parles_callee(ptr, ptr)";
     print "declare void @parles_jump()";
@@ -5826,12 +5831,488 @@
     ll-declare iter #[
         "mov" "add" "sub" "mul" "div" "mod" "lt" "gt" "eq" "not" "dmod" "clos" "print" "pop"
         "and" "or" "fmt" "new" "get" "fld" "read" "file" "len" "char" "fail" "slice" "mark"
-        "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"]];
+        "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"];
+    ll-inline];
 \ll-declare [c ->
     if done c [] [
         next c; \k; \op; \rest;
         print "declare void @parles_op_%s(ptr, ptr, ptr)" op;
         ll-declare rest]];
+#; "The operations that the code does by itself, each a function that is
+    made part of every function which calls it; one that cannot do what
+    is asked, or would have to stop the program, leaves it to the library.
+    (The lines are those of INLINE in llvm.rs: rust/tools/llinline.py
+    writes them here from there.)"
+\ll-inline [
+    print "; The stack: where the next value goes, where the first is, where the room ends.";
+    print "@parles_sp = external global ptr";
+    print "@parles_base = external global ptr";
+    print "@parles_limit = external global ptr";
+    print "; Where the stack of calls may not go below.";
+    print "@parles_floor = external global ptr";
+    print "declare void @parles_grow()";
+    print "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)";
+    print "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)";
+    print "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)";
+    print "; The environment of a call: the closure's, unless the library has to make one.";
+    print "define internal ptr @enter(ptr %%penv, i64 %%vsize, ptr %%here) noimplicitfloat {";
+    print "entry:";
+    print "  %%floor = load ptr, ptr @parles_floor";
+    print "  %%deep = icmp ult ptr %%here, %%floor";
+    print "  %%new = icmp ne i64 %%vsize, 0";
+    print "  %%slow = or i1 %%deep, %%new";
+    print "  br i1 %%slow, label %%lib, label %%same";
+    print "same:";
+    print "  ret ptr %%penv";
+    print "lib:";
+    print "  %%env = call ptr @parles_enter(ptr %%penv, i64 %%vsize)";
+    print "  ret ptr %%env";
+    print "}";
+    print "; Where variable index of the environment so many links up is.";
+    print "define internal ptr @var(ptr %%env, i64 %%links, i64 %%index) noimplicitfloat {";
+    print "entry:";
+    print "  %%own = icmp eq i64 %%links, 0";
+    print "  br i1 %%own, label %%found, label %%far";
+    print "far:";
+    print "  %%pdepth = getelementptr i64, ptr %%env, i64 4";
+    print "  %%depth = load i64, ptr %%pdepth";
+    print "  %%top = icmp eq i64 %%links, %%depth";
+    print "  br i1 %%top, label %%global, label %%walk";
+    print "global:";
+    print "  %%pglobal = getelementptr ptr, ptr %%env, i64 3";
+    print "  %%shared = load ptr, ptr %%pglobal";
+    print "  %%genv = getelementptr i8, ptr %%shared, i64 16";
+    print "  %%lone = icmp eq ptr %%shared, null";
+    print "  br i1 %%lone, label %%lib, label %%found";
+    print "walk:";
+    print "  %%at = phi ptr [ %%env, %%far ], [ %%up, %%step ]";
+    print "  %%left = phi i64 [ %%links, %%far ], [ %%less, %%step ]";
+    print "  %%pparent = getelementptr ptr, ptr %%at, i64 2";
+    print "  %%parent = load ptr, ptr %%pparent";
+    print "  %%short = icmp eq ptr %%parent, null";
+    print "  br i1 %%short, label %%lib, label %%step";
+    print "step:";
+    print "  %%up = getelementptr i8, ptr %%parent, i64 16";
+    print "  %%less = sub i64 %%left, 1";
+    print "  %%there = icmp eq i64 %%less, 0";
+    print "  br i1 %%there, label %%found, label %%walk";
+    print "found:";
+    print "  %%e = phi ptr [ %%env, %%entry ], [ %%genv, %%global ], [ %%up, %%step ]";
+    print "  %%pcount = getelementptr i64, ptr %%e, i64 1";
+    print "  %%count = load i64, ptr %%pcount";
+    print "  %%in = icmp ult i64 %%index, %%count";
+    print "  br i1 %%in, label %%place, label %%lib";
+    print "place:";
+    print "  %%vars = load ptr, ptr %%e";
+    print "  %%p = getelementptr %%V, ptr %%vars, i64 %%index";
+    print "  ret ptr %%p";
+    print "lib:";
+    print "  %%q = call ptr @parles_var(ptr %%env, i64 %%links, i64 %%index)";
+    print "  ret ptr %%q";
+    print "}";
+    print "; The place on the stack for the next value, which holds none.";
+    print "define internal ptr @slot() noimplicitfloat {";
+    print "entry:";
+    print "  %%sp = load ptr, ptr @parles_sp";
+    print "  %%limit = load ptr, ptr @parles_limit";
+    print "  %%full = icmp eq ptr %%sp, %%limit";
+    print "  br i1 %%full, label %%grow, label %%room";
+    print "grow:";
+    print "  call void @parles_grow()";
+    print "  %%moved = load ptr, ptr @parles_sp";
+    print "  ret ptr %%moved";
+    print "room:";
+    print "  ret ptr %%sp";
+    print "}";
+    print "; The place that slot gave now holds a value of the stack.";
+    print "define internal void @pushed() noimplicitfloat {";
+    print "  %%sp = load ptr, ptr @parles_sp";
+    print "  %%next = getelementptr %%V, ptr %%sp, i64 1";
+    print "  store ptr %%next, ptr @parles_sp";
+    print "  ret void";
+    print "}";
+    print "; Moves a value to the stack and leaves none where it was.";
+    print "define internal void @push(ptr %%from) noimplicitfloat {";
+    print "  %%to = call ptr @slot()";
+    print "  %%v = load %%V, ptr %%from";
+    print "  store %%V %%v, ptr %%to";
+    print "  store i64 0, ptr %%from";
+    print "  call void @pushed()";
+    print "  ret void";
+    print "}";
+    print "; Lets go of a value and leaves none.";
+    print "define internal void @clear(ptr %%at) noimplicitfloat {";
+    print "entry:";
+    print "  %%tag = load i64, ptr %%at";
+    print "  %%held = icmp ugt i64 %%tag, 1";
+    print "  br i1 %%held, label %%lib, label %%plain";
+    print "plain:";
+    print "  store i64 0, ptr %%at";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_clear(ptr %%at)";
+    print "  ret void";
+    print "}";
+    print "; d = pop";
+    print "define internal void @pop(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%sp = load ptr, ptr @parles_sp";
+    print "  %%base = load ptr, ptr @parles_base";
+    print "  %%none = icmp eq ptr %%sp, %%base";
+    print "  %%old = load i64, ptr %%d";
+    print "  %%held = icmp ugt i64 %%old, 1";
+    print "  %%slow = or i1 %%none, %%held";
+    print "  br i1 %%slow, label %%lib, label %%fast";
+    print "fast:";
+    print "  %%top = getelementptr %%V, ptr %%sp, i64 -1";
+    print "  %%v = load %%V, ptr %%top";
+    print "  store %%V %%v, ptr %%d";
+    print "  store i64 0, ptr %%top";
+    print "  store ptr %%top, ptr @parles_sp";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_pop(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "; d = mov x, for a value that is held elsewhere and has its uses counted.";
+    print "define internal fastcc void @copy(ptr %%d, ptr %%x) noinline noimplicitfloat {";
+    print "entry:";
+    print "  %%old = load i64, ptr %%d";
+    print "  %%held = icmp ugt i64 %%old, 1";
+    print "  br i1 %%held, label %%lib, label %%free";
+    print "free:";
+    print "  %%v = load %%V, ptr %%x";
+    print "  %%tag = extractvalue %%V %%v, 0";
+    print "  %%one = extractvalue %%V %%v, 1";
+    print "  %%two = extractvalue %%V %%v, 2";
+    print "  switch i64 %%tag, label %%lib [";
+    print "    i64 0, label %%plain";
+    print "    i64 1, label %%plain";
+    print "    i64 2, label %%first";
+    print "    i64 3, label %%plain";
+    print "    i64 4, label %%second";
+    print "    i64 5, label %%first";
+    print "    i64 6, label %%first";
+    print "    i64 7, label %%tree";
+    print "    i64 8, label %%first";
+    print "  ]";
+    print "tree:";
+    print "  %%leaf = icmp eq i64 %%one, 0";
+    print "  br i1 %%leaf, label %%plain, label %%first";
+    print "first:";
+    print "  br label %%used";
+    print "second:";
+    print "  br label %%used";
+    print "used:";
+    print "  %%word = phi i64 [ %%one, %%first ], [ %%two, %%second ]";
+    print "  %%uses = inttoptr i64 %%word to ptr";
+    print "  %%n = load i64, ptr %%uses";
+    print "  %%more = add i64 %%n, 1";
+    print "  store i64 %%more, ptr %%uses";
+    print "  br label %%plain";
+    print "plain:";
+    print "  store %%V %%v, ptr %%d";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_mov(ptr %%d, ptr %%x, ptr null)";
+    print "  ret void";
+    print "}";
+    print "; d = mov x";
+    print "define internal void @mov(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%old = load i64, ptr %%d";
+    print "  %%tag = load i64, ptr %%x";
+    print "  %%either = or i64 %%old, %%tag";
+    print "  %%plain = icmp ule i64 %%either, 1";
+    print "  br i1 %%plain, label %%number, label %%other";
+    print "number:";
+    print "  %%n = call i64 @num(ptr %%x)";
+    print "  %%at = getelementptr %%V, ptr %%d, i64 0, i32 1";
+    print "  store i64 %%tag, ptr %%d";
+    print "  store i64 %%n, ptr %%at";
+    print "  ret void";
+    print "other:";
+    print "  call fastcc void @copy(ptr %%d, ptr %%x)";
+    print "  ret void";
+    print "}";
+    print "; Are x and y numbers, and does d hold nothing that must be let go of?";
+    print "define internal i1 @ints(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "  %%old = load i64, ptr %%d";
+    print "  %%a = load i64, ptr %%x";
+    print "  %%b = load i64, ptr %%y";
+    print "  %%free = icmp ule i64 %%old, 1";
+    print "  %%first = icmp eq i64 %%a, 1";
+    print "  %%second = icmp eq i64 %%b, 1";
+    print "  %%both = and i1 %%first, %%second";
+    print "  %%all = and i1 %%free, %%both";
+    print "  ret i1 %%all";
+    print "}";
+    print "; The number that is at x.";
+    print "define internal i64 @num(ptr %%x) noimplicitfloat {";
+    print "  %%at = getelementptr %%V, ptr %%x, i64 0, i32 1";
+    print "  %%n = load i64, ptr %%at";
+    print "  ret i64 %%n";
+    print "}";
+    print "; Stores a number at d.";
+    print "define internal void @int(ptr %%d, i64 %%n) noimplicitfloat {";
+    print "  %%at = getelementptr %%V, ptr %%d, i64 0, i32 1";
+    print "  store i64 1, ptr %%d";
+    print "  store i64 %%n, ptr %%at";
+    print "  ret void";
+    print "}";
+    print "; Is the value at x the number 0?";
+    print "define internal i64 @zero(ptr %%x) noimplicitfloat {";
+    print "  %%tag = load i64, ptr %%x";
+    print "  %%n = call i64 @num(ptr %%x)";
+    print "  %%int = icmp eq i64 %%tag, 1";
+    print "  %%nil = icmp eq i64 %%n, 0";
+    print "  %%both = and i1 %%int, %%nil";
+    print "  %%z = zext i1 %%both to i64";
+    print "  ret i64 %%z";
+    print "}";
+    print "; d = add x y, and so on: what cannot be done here is left to the library.";
+    print "define internal void @add(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%r = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %%a, i64 %%b)";
+    print "  %%over = extractvalue { i64, i1 } %%r, 1";
+    print "  br i1 %%over, label %%lib, label %%fits";
+    print "fits:";
+    print "  %%n = extractvalue { i64, i1 } %%r, 0";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_add(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @sub(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%r = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %%a, i64 %%b)";
+    print "  %%over = extractvalue { i64, i1 } %%r, 1";
+    print "  br i1 %%over, label %%lib, label %%fits";
+    print "fits:";
+    print "  %%n = extractvalue { i64, i1 } %%r, 0";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_sub(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @mul(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%r = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %%a, i64 %%b)";
+    print "  %%over = extractvalue { i64, i1 } %%r, 1";
+    print "  br i1 %%over, label %%lib, label %%fits";
+    print "fits:";
+    print "  %%n = extractvalue { i64, i1 } %%r, 0";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_mul(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "; Can a be divided by b?";
+    print "define internal i1 @divides(i64 %%a, i64 %%b) noimplicitfloat {";
+    print "  %%zero = icmp eq i64 %%b, 0";
+    print "  %%least = icmp eq i64 %%a, -9223372036854775808";
+    print "  %%minus = icmp eq i64 %%b, -1";
+    print "  %%over = and i1 %%least, %%minus";
+    print "  %%bad = or i1 %%zero, %%over";
+    print "  %%ok = xor i1 %%bad, true";
+    print "  ret i1 %%ok";
+    print "}";
+    print "; Is the quotient to be rounded down, the remainder being r?";
+    print "define internal i1 @down(i64 %%r, i64 %%b) noimplicitfloat {";
+    print "  %%some = icmp ne i64 %%r, 0";
+    print "  %%rneg = icmp slt i64 %%r, 0";
+    print "  %%bneg = icmp slt i64 %%b, 0";
+    print "  %%differ = xor i1 %%rneg, %%bneg";
+    print "  %%down = and i1 %%some, %%differ";
+    print "  ret i1 %%down";
+    print "}";
+    print "; a divided by b, rounded towards negative infinity.";
+    print "define internal i64 @quotient(i64 %%a, i64 %%b) noimplicitfloat {";
+    print "  %%q = sdiv i64 %%a, %%b";
+    print "  %%r = srem i64 %%a, %%b";
+    print "  %%down = call i1 @down(i64 %%r, i64 %%b)";
+    print "  %%less = sub i64 %%q, 1";
+    print "  %%n = select i1 %%down, i64 %%less, i64 %%q";
+    print "  ret i64 %%n";
+    print "}";
+    print "; What is left of a then, which has the sign of b.";
+    print "define internal i64 @remainder(i64 %%a, i64 %%b) noimplicitfloat {";
+    print "  %%r = srem i64 %%a, %%b";
+    print "  %%down = call i1 @down(i64 %%r, i64 %%b)";
+    print "  %%more = add i64 %%r, %%b";
+    print "  %%n = select i1 %%down, i64 %%more, i64 %%r";
+    print "  ret i64 %%n";
+    print "}";
+    print "define internal void @div(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%ok = call i1 @divides(i64 %%a, i64 %%b)";
+    print "  br i1 %%ok, label %%fits, label %%lib";
+    print "fits:";
+    print "  %%n = call i64 @quotient(i64 %%a, i64 %%b)";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_div(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @mod(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%ok = call i1 @divides(i64 %%a, i64 %%b)";
+    print "  br i1 %%ok, label %%fits, label %%lib";
+    print "fits:";
+    print "  %%n = call i64 @remainder(i64 %%a, i64 %%b)";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_mod(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @dmod(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%ok = call i1 @divides(i64 %%a, i64 %%b)";
+    print "  br i1 %%ok, label %%fits, label %%lib";
+    print "fits:";
+    print "  %%q = call i64 @quotient(i64 %%a, i64 %%b)";
+    print "  %%r = call i64 @remainder(i64 %%a, i64 %%b)";
+    print "  %%under = call ptr @slot()";
+    print "  call void @int(ptr %%under, i64 %%r)";
+    print "  call void @pushed()";
+    print "  %%over = call ptr @slot()";
+    print "  call void @int(ptr %%over, i64 %%q)";
+    print "  call void @pushed()";
+    print "  store i64 0, ptr %%d";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_dmod(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @lt(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%c = icmp slt i64 %%a, %%b";
+    print "  %%n = zext i1 %%c to i64";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_lt(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @gt(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%c = icmp sgt i64 %%a, %%b";
+    print "  %%n = zext i1 %%c to i64";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_gt(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @eq(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%c = icmp eq i64 %%a, %%b";
+    print "  %%n = zext i1 %%c to i64";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_eq(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @and(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%p = icmp ne i64 %%a, 0";
+    print "  %%q = icmp ne i64 %%b, 0";
+    print "  %%c = and i1 %%p, %%q";
+    print "  %%n = zext i1 %%c to i64";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_and(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @or(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%ints = call i1 @ints(ptr %%d, ptr %%x, ptr %%y)";
+    print "  br i1 %%ints, label %%both, label %%lib";
+    print "both:";
+    print "  %%a = call i64 @num(ptr %%x)";
+    print "  %%b = call i64 @num(ptr %%y)";
+    print "  %%either = or i64 %%a, %%b";
+    print "  %%c = icmp ne i64 %%either, 0";
+    print "  %%n = zext i1 %%c to i64";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_or(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}";
+    print "define internal void @not(ptr %%d, ptr %%x, ptr %%y) noimplicitfloat {";
+    print "entry:";
+    print "  %%old = load i64, ptr %%d";
+    print "  %%held = icmp ugt i64 %%old, 1";
+    print "  br i1 %%held, label %%lib, label %%free";
+    print "free:";
+    print "  %%n = call i64 @zero(ptr %%x)";
+    print "  call void @int(ptr %%d, i64 %%n)";
+    print "  ret void";
+    print "lib:";
+    print "  call void @parles_op_not(ptr %%d, ptr %%x, ptr %%y)";
+    print "  ret void";
+    print "}"];
+#; "is the operation one of those (ll-here) that does nothing to the stack,
+    so that the place for its result can be the stack's?"
+\ll-in-place [op -> and (ll-here.has op) and (not = op "dmod") not = op "pop"];
 \ll-tail [
     print "define void @parles_call(ptr %%f, ptr %%env) {";
     print "  call tailcc void %%f(ptr %%env)";
@@ -5895,18 +6376,18 @@
   | a-str [s -> print "  call void @parles_text(ptr @s%d.%d.%d)" q i p; "@s%d.%d.%d" q i p]
   | a-reg [n -> print "  %s = getelementptr %%V, ptr %%r, i64 %d" (ll-name p i) n; ll-name p i]
   | a-disp [links n ->
-        print "  %s = call ptr @parles_var(ptr %%env, i64 %d, i64 %d)" (ll-name p i) links n;
+        print "  %s = call ptr @var(ptr %%env, i64 %d, i64 %d)" (ll-name p i) links n;
         ll-name p i]
   | a-obj [n -> print "  %s = call ptr @parles_object(i64 %d)" (ll-name p i) n; ll-name p i]}];
 #; "where the result goes, and what is done with it afterwards"
-\ll-dest [i -> #match {
-    d-stack ["%%t"]
+\ll-dest [i op -> #match {
+    d-stack [if ll-in-place op [print "  %%d%d = call ptr @slot()" i; "%%d%d" i] ["%%t"]]
   | d-none ["%%t"]
   | d-reg [n -> print "  %%d%d = getelementptr %%V, ptr %%r, i64 %d" i n; "%%d%d" i]
-  | d-var [n -> print "  %%d%d = call ptr @parles_var(ptr %%env, i64 0, i64 %d)" i n; "%%d%d" i]}];
-\ll-after [#match {
-    d-stack [print "  call void @parles_push(ptr %%t)"]
-  | d-none [print "  call void @parles_clear(ptr %%t)"]
+  | d-var [n -> print "  %%d%d = call ptr @var(ptr %%env, i64 0, i64 %d)" i n; "%%d%d" i]}];
+\ll-after [op -> #match {
+    d-stack [if ll-in-place op [print "  call void @pushed()"] [print "  call void @push(ptr %%t)"]]
+  | d-none [print "  call void @clear(ptr %%t)"]
   | #else [d -> ]}];
 #; "a case of the switch that a jtag is, for each jump that follows it"
 \ll-cases [tag to -> #match {
@@ -5921,7 +6402,7 @@
     if = op "jz" [
         \to ll-block (+ (+ i 1) ll-offset a2) n;
         \x ll-arg q i 1 a1;
-        print "  %%z%d = call i64 @parles_zero(ptr %s)" i x;
+        print "  %%z%d = call i64 @zero(ptr %s)" i x;
         print "  %%c%d = icmp ne i64 %%z%d, 0" i i;
         print "  br i1 %%c%d, label %%%s, label %%i%d" i to + i 1] [
     if = op "jtag" [
@@ -5943,9 +6424,9 @@
         \x ll-arg q i 1 a1;
         #; "(what makes a closure is given the environment it is made in)"
         \y if = op "clos" ["%%env"] [ll-arg q i 2 a2];
-        \to ll-dest i d;
-        print "  call void @parles_op_%s(ptr %s, ptr %s, ptr %s)" op to x y;
-        ll-after d;
+        \to ll-dest i op d;
+        print "  call void @%s%s(ptr %s, ptr %s, ptr %s)" (if ll-here.has op [""] ["parles_op_"]) op to x y;
+        ll-after op d;
         print "  br label %%i%d" + i 1]]]]]}];
 \ll-code [q i n rsize -> #match {
     nil []
@@ -5964,7 +6445,7 @@
     quotations, and its strings"
 \ll-quot [q -> #match {quot [rsize vsize dskip code ->
     \n len code;
-    print "define internal tailcc void @q%d(ptr %%penv) {" q;
+    print "define internal tailcc void @q%d(ptr %%penv) noimplicitfloat {" q;
     print "  %%r = alloca [%d x %%V]" rsize;
     print "  %%t = alloca %%V";
     print "  %%k1 = alloca %%V";
@@ -5972,7 +6453,7 @@
     print "  %%pe = alloca ptr";
     print "  store [%d x %%V] zeroinitializer, ptr %%r" rsize;
     print "  store %%V zeroinitializer, ptr %%t";
-    print "  %%env = call ptr @parles_enter(ptr %%penv, i64 %d)" vsize;
+    print "  %%env = call ptr @enter(ptr %%penv, i64 %d, ptr %%r)" vsize;
     print "  br label %%i0";
     ll-code q 0 n rsize code;
     print "i%d:" n;
@@ -6001,7 +6482,7 @@
     ll-head;
     \k ll-lines 0 lines;
     ll-quots 0 quots;
-    print "@parles_program = constant { i64, i64, i64, ptr, ptr, ptr } { i64 1, i64 %d, i64 %d, ptr @d%d, ptr %s, ptr @parles_call }"
+    print "@parles_program = constant { i64, i64, i64, ptr, ptr, ptr } { i64 2, i64 %d, i64 %d, ptr @d%d, ptr %s, ptr @parles_call }"
         (if frag [0] [1]) entry (- (len quots) 1) (ll-line-name k);
     ll-tail];
 

@@ -146,9 +146,13 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
   Parles itself; what the code of small programs says, line by line; and,
   where there is a `clang` of LLVM 18 or later (`PARLES_CLANG` names
   another one), every test program and fragment compiled, linked and run
-  against its `.expected` file, and each thing that stops a compiled
-  program with what it says. Without a `clang` those two tests pass and say
-  that they compiled nothing.
+  against its `.expected` file, each thing that stops a compiled
+  program with what it says, and programs about what the code does by
+  itself (numbers at their ends and of both signs, a stack higher than its
+  first room, registers and variables that hold one value after another,
+  variables five scopes out) against what the machine does with them.
+  Without a `clang` those three tests pass and say that they compiled
+  nothing.
 * Unit tests in `src/format.rs`: each directive against what C prints.
 
 ## Layout
@@ -169,8 +173,9 @@ programs of `tests/programs`, `tests/initialise.rs` and part of
 | `src/format.rs`      | printf directives: parsing and formatting   |
 | `src/compiler.rs`    | the pipeline, linking, running the statements of a program |
 | `src/vm.rs`          | the machine, writing down and making the initialised values, and the loader |
-| `src/llvm.rs`        | a compiled program as LLVM code             |
-| `src/vm/rt.rs`       | what a program compiled to LLVM code runs on: the machine's operations as functions of a library |
+| `src/llvm.rs`        | a compiled program as LLVM code, and the operations that the code does by itself |
+| `src/vm/rt.rs`       | what a program compiled to LLVM code runs on: the stack, and the machine's operations as functions of a library |
+| `tools/llinline.py`  | writes the operations that the code does by itself from `src/llvm.rs` into the compiler in Parles |
 | `src/bin/parlesc.rs`, `src/bin/parlesvm.rs` | command line           |
 
 ## Beyond the first implementation
@@ -369,9 +374,11 @@ cannot be written, and they are found only in the code outside all brackets.
   for it.
 
   `:main name` is the call of that word on the ground, with a `num` and a
-  `(vec str)` on it, to leave a `num`, inferred as any call is. If it does
-  not fit, or fits only by taking items from the ground, what it changed is
-  undone (`undo`) and the program has no `main`. Afterwards the words are
+  `(vec str)` on it, to leave a `num` on top of any stack at all (a new
+  row variable, not the ground: what `main` leaves under its number is not
+  looked at, and stays on the stack when `exit` ends the program), inferred
+  as any call is. If it does not fit, or fits only by taking items from the
+  ground, what it changed is undone (`undo`) and the program has no `main`. Afterwards the words are
   replaced in the tree: `:^` and `:;` by nothing, `:main` by `:args name
   :exit`, or by nothing.
 * **The machine** has two instructions for the call. `n = args` pushes the
@@ -1278,10 +1285,12 @@ compiler does everything it did before, the running of the statements
 outside all brackets included, and `--llvm` only changes how the result is
 written (`llvm::llvm`, where the form of the code is described with an
 example). Each quotation is a function, each instruction a block of it, and
-each operation of the machine a call of a function of the library that does
-what the machine does (`parles_op_add`, `parles_op_put`, ...), on the
-machine's own values: the maps, the cursors, the formats, equality, the
-order of keys and every message are the machine's code. Jumps are branches,
+each operation of the machine a call of a function that does what the
+machine does, on the machine's own values. Most are functions of the library
+(`parles_op_put`, `parles_op_fld`, ...): the maps, the cursors, the formats,
+equality, the order of keys and every message are the machine's code. The
+operations on the stack, on numbers and on variables are functions of the
+code itself (see "What the code does by itself" below). Jumps are branches,
 a `jtag` is a `switch`, and a call is a call of the processor, which leaves
 its frame first if nothing follows it in the quotation (`musttail`), so a
 loop written as a word that calls itself last runs in constant room, as on
@@ -1310,6 +1319,50 @@ none. It differs from the machine running the same program in these ways:
   therefore no trouble to a program that does not read.
 * The name of the program, argument 0, is that of the binary.
 
+### What the code does by itself
+
+Every program begins with some thirty short functions in LLVM code
+(`INLINE` in `src/llvm.rs`), which are what the instructions call for
+
+* the stack: pushing (`slot` and `pushed`, or `push`) and `pop`. The stack is
+  the library's, and the code reads and moves its top (`parles_sp`); the
+  result of an operation that leaves the stack alone is written straight
+  into the stack's next place;
+* numbers: `add`, `sub`, `mul`, `div`, `mod`, `dmod`, `lt`, `gt`, `eq`,
+  `not`, `and`, `or`, and the test of a `jz`;
+* variables: `var` follows the links from the environment of the call to
+  the one that has the variable; `enter` is the environment of a call that
+  has no variables of its own; and `mov` copies a number where it stands,
+  and calls `copy`, which is LLVM code too, to count one more use of a value
+  that is held elsewhere.
+
+With `-O1` or more, `clang` makes them part of the functions that call them,
+so that nothing is called for a number that is added or a value that is
+popped; with `-O0` they stay calls. Each does what is common and calls the
+library for the rest, which is the same function as before
+(`parles_op_add`, `parles_var`, `parles_enter`, ...): for whatever stops the
+program (an overflow, a division by zero, a pop from an empty stack), so the
+messages are the library's; for an argument that is not a number; for more
+room for the stack; for a new environment; and for a result that goes where
+a value is which has to be let go of.
+
+For this the code and the library agree on more than they did. A value is
+three words, the first of which says what it is; the environment begins with
+where its variables are and how many, its links and its depth (`Env` in
+`src/vm.rs` has a fixed layout); and a value that is held elsewhere is a
+pointer to the count of its uses. The last is how Rust's `Rc` is made, which
+Rust does not promise, so the library looks before the program starts
+(`laid_out` in `src/vm/rt.rs`) and stops with `invalid program: this library
+was built with a Rust whose values are not where the code looks for them` if
+it is otherwise. The code says which form it is of (2), and a library of
+another form does not run it: code written by an earlier `parlesc` has to be
+written again.
+
+The compiler in Parles prints the same functions, line for line.
+`tools/llinline.py` writes them into `selfhost/parlesc.par` from
+`src/llvm.rs` (`--check` says whether they are the same), which is to be run
+after `INLINE` is changed.
+
 ### The compiler in Parles
 
 `selfhost/parlesc.par` writes the same code when `--llvm` follows the name
@@ -1330,6 +1383,8 @@ clang -O1 -Wno-override-module parlesc.ll target/release/libparles.a -o parlesc-
 
 ### What was measured
 
+When the code was first written (every operation a call of the library):
+
 * The two compilers write the same code: `selfdiff.py --llvm` on 36,840
   generated programs and fragments (`gen_typed.py`, `gen_data.py`,
   `gen_mutate.py` with the groups `literals`, `collections`, `cursors`,
@@ -1349,33 +1404,78 @@ clang -O1 -Wno-override-module parlesc.ll target/release/libparles.a -o parlesc-
   `fail`), with the same words. The only difference found was the name of
   the program in a `main` that prints it, which the tool now gives both as
   `-`.
-* How fast. The compiler in Parles compiling itself, the best of three runs
-  of each: 28.4 s on the machine and 14.2 s compiled (`-O1`; 15.0 s with
-  `-O0` and 13.3 s with `-O2`), on a machine that was doing other things
-  besides, where the runs of one kind differ by a third. A loop that counts
-  20,000,000 down with a word that calls itself, with a remainder and a sum
-  each time round: 25.9 s and 7.8 s. So a compiled program takes a half to
-  a third of the time. It is not more because the work is the library's as
-  it was the machine's: in a profile of the compiler compiling itself
-  (14,124 samples a millisecond apart), 7% of the time is in the code that
-  `clang` compiled, 21% in the system's C library (allocating, freeing and
-  copying), 17% in letting go of values, and the rest in the operations, the most in `parles_push` (10%),
-  `parles_op_fld` (6%), `parles_op_mov` and `parles_op_pop` (5% each). What
-  LLVM can do for a program is therefore little, and `-O0` is nearly as good
-  as `-O2`: nothing of an operation is in the code for it to work on.
-* How long `clang` takes: 7.5 s with `-O0`, 21.7 s with `-O1` and 24.2 s
-  with `-O2` for the compiler in Parles, which is 8.2 megabytes of code in
-  2,732 functions; a third of a second for a test program.
+* How fast: the compiler in Parles compiling itself took half the time of
+  the machine, and a loop that counts down with a word that calls itself a
+  third. In a profile of the compiler compiling itself, 7% of the time was
+  in the code that `clang` compiled, and of the operations the most in
+  `parles_push` (10%), `parles_op_mov` and `parles_op_pop` (5% each).
+
+Since the code does the stack, numbers and variables by itself:
+
+* A compiled program still does what the machine does: `llvmdiff.py` on
+  9,939 generated programs and fragments (`fuzzgen.py`, `gen_typed.py`,
+  `gen_data.py` both ways, and `gen_program.py` and `gen_init.py` of
+  those), of which 3,228 compile and run, 105 of them stopped; and with
+  `-O0`, where the functions of the code are called and not made part of
+  their callers, on 2,100 of them (793 run). None differ. The two compilers
+  write the same code (`selfdiff.py --llvm` on 3,400 of them, 1,351
+  compile), the compiler in Parles writes its own code as before, three
+  ways, and without `--llvm` both write what they wrote (`diff.py` against
+  the build before, 9,939 programs and fragments).
+* How fast. The best of five runs of each, taken in turns on a machine that
+  was doing other things besides (the same binary differs by a fifth from
+  one hour to the next, so the times of one line are to be compared and not
+  those of different lines):
+
+  | | machine | every operation a call, `-O1` | now, `-O0` | now, `-O1` |
+  |---|---|---|---|---|
+  | the compiler in Parles compiling itself | 10.1 s | 4.2 s | 4.1 s | 3.4 s |
+  | 30,000,000 times round a word that calls itself, with a product, a remainder and a sum | 17.5 s | 5.3 s | 5.1 s | 2.0 s |
+
+  `-O2` is no faster than `-O1`. So a program of numbers takes two fifths of
+  the time it took, and the compiler four fifths: on the machine it runs
+  338 million instructions of which 30% are `pop`, 28% `mov`, 3% `jz` and
+  3% on numbers, and none of those is a call any more (but `mov` of a value
+  that is held elsewhere, which calls `copy` in the code, and one `pop` or
+  `mov` in six, 33 million in all, which goes where a value is that has to
+  be let go of and is the library's). What is left is not in the code: in a profile of the compiler
+  compiling itself (3,854 samples a millisecond apart), 19% of the time is
+  in the code that `clang` compiled, 26% in the system's C library
+  (allocating, freeing, comparing strings), 18% in letting go of values, 8%
+  in `parles_op_fld` and 4% in `parles_op_get` (the fields of a value), 3%
+  each in `parles_callee` and `parles_op_new`, and 2% each in
+  `parles_enter`, `parles_leave` and `parles_op_clos`.
+* A value was moved as two words at once and a third (`movups`), after the
+  words had been stored one at a time: the processor then waits for the
+  stores. In the loop above, 55% of the samples were in the code that
+  `clang` compiled, at the instructions that follow such a move, and 28%
+  when the functions were given `noimplicitfloat`, which is why they have
+  it.
+* How long `clang` takes for the compiler in Parles, which is 8.2 megabytes
+  of code in 2,740 functions: 3.8 s with `-O0`, 50 s with `-O1` and 55 s
+  with `-O2`, where it took 3.3 s, 10.8 s and 11.6 s when every operation
+  was a call. The code that `clang` writes for the instructions is that much
+  more: the binary is 12.0 megabytes and was 9.6. So `-O0` makes, in a
+  third of the time that `-O1` took before, a program as fast as that one
+  was; and `-O1` takes five times as long to make one that is a fifth
+  faster. A test program takes a third of a second either way.
+* Tried and left out, because nothing was gained: letting go of the value
+  that a result replaces in the code and not in the library (the same time
+  to run, twice as long for `clang`); and counting the use of a copied value
+  in the calling function and not in `copy` (the same time to run, a tenth
+  more code).
 
 ### What it does not do
 
-Numbers are not added in the code, nor are values pushed and popped there:
-every operation is a call. The values are those of the machine, reference
-counts and all, and the environment of a scope that defines a recursive word
-is kept until the program ends, as on the machine. Making the code do some
-of the work itself (arithmetic on numbers, the stack, the variables of the
-frame) is what would make a compiled program faster than this, and the
-profile says how much there is to gain from each.
+The fields of a value (`fld`, `get`, `new`, `jtag`), closures and calls
+(`clos`, `call`, the end of a call), strings, maps and cursors are calls of
+the library, on the machine's values, reference counts and all; the
+environment of a scope that defines a recursive word is kept until the
+program ends, as on the machine. A register is not known to hold a number,
+so each operation looks first; and a value is copied onto the stack and
+popped off it where a compiler that knew what is used once would move it.
+The profile says what there is to gain: most of the time is now spent
+making values, counting their uses and letting go of them.
 
 ## Stacks in types
 

@@ -122,7 +122,7 @@ fn the_compiler_in_parles_writes_the_same_code() {
         let found = native(src, false, "-");
         assert_eq!(selfhosted(&compiler, src, false, "-"), found, "{}", src);
     }
-    assert!(native(PROGRAMS[1], false, "-").unwrap().contains("define internal tailcc void @q0(ptr %penv) {"));
+    assert!(native(PROGRAMS[1], false, "-").unwrap().contains("define internal tailcc void @q0(ptr %penv) noimplicitfloat {"));
     for src in FRAGMENTS {
         let found = native(src, true, "-");
         assert_eq!(selfhosted(&compiler, src, true, "-"), found, "{}", src);
@@ -163,22 +163,39 @@ fn the_code_of_a_quotation() {
         "declare void @parles_op_add(ptr, ptr, ptr)",
         "  %r = alloca [2 x %V]",
         "  store [2 x %V] zeroinitializer, ptr %r",
+        "  %env = call ptr @enter(ptr %penv, i64 0, ptr %r)",
         "  store %V { i64 1, i64 1, i64 0 }, ptr %k1",
-        "  call void @parles_op_mov(ptr %d0, ptr %k1, ptr null)",
+        // the operations that the code does by itself are functions of the code
+        "define internal void @add(ptr %d, ptr %x, ptr %y) noimplicitfloat {",
+        "  call void @mov(ptr %d0, ptr %k1, ptr null)",
         "  %d1 = getelementptr %V, ptr %r, i64 1",
-        "  call void @parles_op_pop(ptr %d1, ptr null, ptr null)",
-        "  call void @parles_op_add(ptr %t, ptr %x2, ptr %y2)",
-        "  call void @parles_push(ptr %t)",
+        "  call void @pop(ptr %d1, ptr null, ptr null)",
+        // and the result of one that leaves the stack alone goes straight onto it
+        "  %d2 = call ptr @slot()",
+        "  call void @add(ptr %d2, ptr %x2, ptr %y2)",
+        "  call void @pushed()",
         "@d0 = private constant { ptr, i64, ptr } { ptr @q0, i64 0, ptr null }",
         "define i32 @main(i32 %argc, ptr %argv) {",
     ];
     for line in wanted {
         assert!(code.lines().any(|l| l == line), "no line {:?} in\n{}", line, code);
     }
-    // a fragment is 0 and a program is 1
-    assert!(code.contains("{ i64 1, i64 0, i64 "), "{}", code);
+    // the form of the code, and then: a fragment is 0 and a program is 1
+    assert!(code.contains("{ i64 2, i64 0, i64 "), "{}", code);
     let code = native(r"\main [argv argc -> 0]", false, "-").unwrap();
-    assert!(code.contains("{ i64 1, i64 1, i64 "), "{}", code);
+    assert!(code.contains("{ i64 2, i64 1, i64 "), "{}", code);
+    // a variable is found by the code, and what the library does goes by
+    // way of a place of the function's
+    let code = native(r#"\main [argv argc -> \f [+ argc]; print "%d" f 1; 0]"#, false, "-").unwrap();
+    for line in [
+        "  %d1 = call ptr @var(ptr %env, i64 0, i64 0)",
+        "  call void @pop(ptr %d1, ptr null, ptr null)",
+        "  %x0 = call ptr @var(ptr %env, i64 0, i64 0)",
+        "  call void @push(ptr %t)",
+        "  call void @clear(ptr %t)",
+    ] {
+        assert!(code.lines().any(|l| l == line), "no line {:?} in\n{}", line, code);
+    }
     // a call that ends a quotation leaves for what it calls
     let code = native(PROGRAMS[8], false, "-").unwrap();
     assert!(code.contains("  musttail call tailcc void %f"), "{}", code);
@@ -346,6 +363,13 @@ fn compiled_programs_stop_as_on_the_machine() {
         (r"\main [argv argc -> #[1].at argc]", "", "Run-time error: at: no item 1 in a vector of 1 item\n", 1),
         (r#"\main [argv argc -> #{"a" 2}.get "%d" argc]"#, "", "Run-time error: get: the map has no key '1'\n", 1),
         (r"\main [argv argc -> + 256 argc]", "", "", 1),
+        // what the code does by itself, where it cannot: the library says why
+        (r"\main [argv argc -> + 9223372036854775807 argc]", "", "Run-time error: integer overflow\n", 1),
+        (r"\main [argv argc -> - -9223372036854775807 + argc 1]", "", "Run-time error: integer overflow\n", 1),
+        (r"\main [argv argc -> / (- -9223372036854775807 argc) - 0 argc]", "", "Run-time error: integer overflow\n", 1),
+        (r"\main [argv argc -> % (- -9223372036854775807 argc) - 0 argc]", "", "Run-time error: integer overflow\n", 1),
+        (r"\main [argv argc -> % 5 - argc argc]", "", "Run-time error: division by zero\n", 1),
+        (r"\main [argv argc -> \q \r /% 5 - argc argc; q]", "", "Run-time error: division by zero\n", 1),
         (
             r"\deep [n -> if = n 0 [0] [+ 1 deep - n 1]]; \main [argv argc -> deep 100000000]",
             "",
@@ -359,6 +383,81 @@ fn compiled_programs_stop_as_on_the_machine() {
         let output = compiled(&clang, &library, &dir, &source, false);
         let wanted = format!("{}{}[exit status {}]\n", printed, said, status);
         assert_eq!(output, wanted, "{}", src);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the machine does with a program, as `compiled` tells it of the
+/// binary.
+fn on_the_machine(src: &str) -> String {
+    let text = parles::compile(src).expect("the program compiles").serialize();
+    let program = load_program(&text).expect("the program loads");
+    let mut out = Vec::new();
+    let status = run_main(&program, &["program".to_string()], &mut "".as_bytes(), &mut out);
+    let printed = String::from_utf8(out).unwrap();
+    match status {
+        Ok(0) => printed,
+        Ok(status) => format!("{}[exit status {}]\n", printed, status),
+        Err(Stop::Failed(message)) => format!("{}{}\n[exit status 1]\n", printed, message),
+        Err(Stop::Fault(message)) => format!("{}Run-time error: {}\n[exit status 1]\n", printed, message),
+    }
+}
+
+/// The operations that the code does by itself (the stack, numbers,
+/// variables: `INLINE` in `src/llvm.rs`) do what the machine does.
+#[test]
+fn what_the_code_does_by_itself_is_what_the_machine_does() {
+    let (Some(clang), Some(library)) = (clang(), library()) else {
+        eprintln!("no clang of LLVM 18 or later, or no library: nothing was compiled");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("parles-llvm-inline-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // a vector of more items than the stack has room for at first
+    let items: Vec<String> = (0..5000).map(|n| n.to_string()).collect();
+    let tall = format!(
+        r#"\sum [v i acc -> if = i size v [acc] [sum v (+ i 1) + acc v.at i]]; \main [argv argc -> print "%d" sum #[{}] 0 0; 0]"#,
+        items.join(" ")
+    );
+    let programs = [
+        // numbers: every operation, with both signs and at the ends
+        r#"\yes [c -> if c [1] [0]];
+           \row [a b ->
+               print "%d %d" b a;
+               print "%d" + a b; print "%d" - a b; print "%d" * a b;
+               print "%d" / a b; print "%d" % a b;
+               \q \r /% a b; print "%d" q; print "%d" r;
+               print "%d" yes < a b; print "%d" yes > a b; print "%d" yes = a b;
+               print "%d" yes and (> a 0) > b 0; print "%d" yes or (> a 0) > b 0; print "%d" yes not = a 0];
+           \main [argv argc ->
+               row 7 2; row -7 2; row 7 -2; row -7 -2; row 0 5; row 6 3; row -6 3; row 6 -3; row 1 1;
+               row 9223372036854775806 1; row -9223372036854775807 -1; row 3037000499 3037000499;
+               row 4611686018427387903 2; row -4611686018427387904 2;
+               0]"#,
+        // the stack: more values than there is room for at first
+        tall.as_str(),
+        // registers and variables that hold one value after another, and
+        // values that are let go of
+        r#"#type (list 'a) {nil | cons 'a (list 'a)};
+           \upto [n acc -> if = n 0 [acc] [upto (- n 1) cons n acc]];
+           \total [acc -> #match {nil [acc] | cons [h t -> total (+ acc h) t]}];
+           \both [a b -> \x a; \y b; \x y; \y a; drop x; drop a; total 0 y];
+           \main [argv argc ->
+               \l upto 1000 nil; \m #{"a" l}; \s "text"; \c iter #[l l];
+               drop l; drop m; drop s; drop c; drop [l]; drop #(l s);
+               print "%d" both l upto 10 nil; print "%d" total 0 m.get "a"; print s; 0]"#,
+        // variables: of the quotation, of those around it, and the words
+        r#"\k 100;
+           \mk [a -> [b -> [c -> [d -> [e -> + k + a + (* 10 b) + (* 100 c) + (* 1000 d) * 10000 e]]]]];
+           \main [argv argc -> \f mk 1; \g call f 2; \h call g 3; \i call h 4; print "%d" call i 5; print "%d" k; 0]"#,
+    ];
+    for (n, src) in programs.iter().enumerate() {
+        let source = dir.join(format!("inline{}.par", n));
+        std::fs::write(&source, src).unwrap();
+        let output = compiled(&clang, &library, &dir, &source, false);
+        // (it ran, to its end: a `main` that does not fit is not called)
+        assert!(!output.is_empty() && !output.contains("rror"), "program {}: {}", n, output);
+        assert_eq!(output, on_the_machine(src), "program {}", n);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
