@@ -2,9 +2,9 @@
     uses them, and main is itself one of two words of its name."
 
 #type (list 'a) {nil | cons 'a (list 'a)};
-#type total : (A (list num) -> A num);
+#type total : (A (list i64) -> A i64);
 
-\show [n : num -> "%d" n];
+\show [n : i64 -> "%d" n];
 \show [s : str -> s];
 \show [#match {nil [""] | cons [h t -> "%s %s" show h show t]}];
 
@@ -17,7 +17,7 @@
 \numbers cons 1 cons 2 cons 3 nil;
 
 #; "another main: a word like any other, which the program's main can call"
-\main [n : num -> + n 100];
+\main [n : i64 -> + n 100];
 
 \main [argv argc ->
     print show argc;

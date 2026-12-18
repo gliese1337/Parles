@@ -8,10 +8,10 @@
 //!
 //! | conversion | argument | result                                   |
 //! |------------|----------|------------------------------------------|
-//! | `d`, `i`   | num      | decimal                                  |
-//! | `x`, `X`   | num      | hexadecimal (two's complement, 64 bits)  |
-//! | `o`        | num      | octal (likewise)                         |
-//! | `c`        | num      | the character with that code point       |
+//! | `d`, `i`   | i64      | decimal                                  |
+//! | `x`, `X`   | i64      | hexadecimal (two's complement, 64 bits)  |
+//! | `o`        | i64      | octal (likewise)                         |
+//! | `c`        | i64      | the character with that code point       |
 //! | `s`        | str      | the string                               |
 //!
 //! and `%%` for a percent sign.  The flags are `-` (pad on the right), `0`

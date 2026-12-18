@@ -17,7 +17,7 @@ enum Want {
 }
 use Want::{Reject, Run, Type};
 
-const AP: &str = r"\ap [f : (forall A . A num -> A num) -> f 1 f 2 3]; ";
+const AP: &str = r"\ap [f : (forall A . A i64 -> A i64) -> f 1 f 2 3]; ";
 const BOTH: &str = r#"\both [f : (forall A 'x . A 'x -> A 'x 'x) -> f 1 f "s"]; "#;
 
 fn ap(rest: &str) -> String {
@@ -36,76 +36,76 @@ fn s(src: &str) -> String {
 fn cases() -> Vec<(String, Want)> {
     vec![
         // ---- words bound to quotes behave like built-ins
-        (s(r"\inc [+ 1]; + inc 5 inc inc 6"), Run("(R -> R num)", "[14]")),
-        (s(r#"\sw [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
-        (s(r#"print swap 1 "x"; + 1 swap "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
-        (s(r"\average [x y -> / + x y 2]; average 6 10"), Run("(R -> R num)", "[8]")),
+        (s(r"\inc [+ 1]; + inc 5 inc inc 6"), Run("(R -> R i64)", "[14]")),
+        (s(r#"\sw [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R i64 str i64)", "[2, 'x', 1]")),
+        (s(r#"print swap 1 "x"; + 1 swap "x" 1"#), Run("(R -> R i64 str i64)", "[2, 'x', 1]")),
+        (s(r"\average [x y -> / + x y 2]; average 6 10"), Run("(R -> R i64)", "[8]")),
         (s(r#"\average [x y -> / + x y 2]; average "a" 10"#), Reject),
-        (s(r"\myif [if]; + myif < 1 2 [+ 1] [+ 2] 5 myif > 1 2 [1] [2]"), Run("(R -> R num)", "[8]")),
+        (s(r"\myif [if]; + myif < 1 2 [+ 1] [+ 2] 5 myif > 1 2 [1] [2]"), Run("(R -> R i64)", "[8]")),
         (s(r#"\myif [if]; myif < 1 2 [1] ["x"]"#), Reject),
-        (s(r#"\dup2 [x -> x x]; + dup2 4; dup2 "s""#), Run("(R -> R num str str)", "['s', 's', 8]")),
-        (s(r"\inc [+ 1]; \add2 [inc inc]; add2 5"), Run("(R -> R num)", "[7]")),
-        (s(r"\drop [1]; drop"), Run("(R -> R num)", "[1]")),
+        (s(r#"\dup2 [x -> x x]; + dup2 4; dup2 "s""#), Run("(R -> R i64 str str)", "['s', 's', 8]")),
+        (s(r"\inc [+ 1]; \add2 [inc inc]; add2 5"), Run("(R -> R i64)", "[7]")),
+        (s(r"\drop [1]; drop"), Run("(R -> R i64)", "[1]")),
 
         // ---- signatures on bound words are checked, not just unified
-        (s(r"\swap : (A any any -> A any any) [a : any b : any -> b a]; / swap 3 6"), Run("(R -> R num)", "[2]")),
-        (s(r#"\sw : (A 'y 'x -> A 'x 'y) [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R num str num)", "[2, 'x', 1]")),
+        (s(r"\swap : (A any any -> A any any) [a : any b : any -> b a]; / swap 3 6"), Run("(R -> R i64)", "[2]")),
+        (s(r#"\sw : (A 'y 'x -> A 'x 'y) [a b -> b a]; print sw 1 "x"; + 1 sw "x" 1"#), Run("(R -> R i64 str i64)", "[2, 'x', 1]")),
         (s(r"\sw : (A 'y 'x -> A 'y 'x) [a b -> b a]; sw 1 2"), Reject),
-        (s(r"\myif : (A (A -> B) (A -> B) bool -> B) [if]; myif < 1 2 [1] [2]"), Run("(R -> R num)", "[1]")),
-        (s(r"\f : (A num -> A num) [print]; f 1"), Reject),
+        (s(r"\myif : (A (A -> B) (A -> B) bool -> B) [if]; myif < 1 2 [1] [2]"), Run("(R -> R i64)", "[1]")),
+        (s(r"\f : (A i64 -> A i64) [print]; f 1"), Reject),
         (s(r"\f : (A -> B) [x y -> / + x y 2]; f 6 10"), Reject),
         (s(r"\id : (A 'x -> A 'x) [x -> + x 0]; id 1"), Reject),
 
         // ---- arguments are monomorphic unless annotated with forall
-        (s(r"\twice [f : (A -> A) -> f f]; twice [+ 1] 5"), Run("(R -> R num)", "[7]")),
-        (s(r"\twice [f -> call f call f]; twice [+ 1] 5"), Run("(R -> R num)", "[7]")),
-        (s(r"\ap [f : (A num -> A num) -> f 1 f 2 3]; ap [+ 1]"), Reject),
+        (s(r"\twice [f : (A -> A) -> f f]; twice [+ 1] 5"), Run("(R -> R i64)", "[7]")),
+        (s(r"\twice [f -> call f call f]; twice [+ 1] 5"), Run("(R -> R i64)", "[7]")),
+        (s(r"\ap [f : (A i64 -> A i64) -> f 1 f 2 3]; ap [+ 1]"), Reject),
         (s(r#"{x -> + x 1} "s""#), Reject),
-        (s(r#"{x : num -> x} "s""#), Reject),
+        (s(r#"{x : i64 -> x} "s""#), Reject),
 
         // ---- higher-rank arguments
-        (ap("ap [+ 1]"), Run("(R -> R num num num)", "[2, 3, 3]")),
-        (ap(r"\inc [+ 1]; ap [inc]"), Run("(R -> R num num num)", "[2, 3, 3]")),
-        (ap("{x -> ap [+ x]} 10"), Run("(R -> R num num num)", "[11, 12, 3]")),
-        (ap("{g : (forall B . B num -> B num) -> ap [g]} [+ 1]"), Run("(R -> R num num num)", "[2, 3, 3]")),
+        (ap("ap [+ 1]"), Run("(R -> R i64 i64 i64)", "[2, 3, 3]")),
+        (ap(r"\inc [+ 1]; ap [inc]"), Run("(R -> R i64 i64 i64)", "[2, 3, 3]")),
+        (ap("{x -> ap [+ x]} 10"), Run("(R -> R i64 i64 i64)", "[11, 12, 3]")),
+        (ap("{g : (forall B . B i64 -> B i64) -> ap [g]} [+ 1]"), Run("(R -> R i64 i64 i64)", "[2, 3, 3]")),
         (ap("ap [print]"), Reject),
         (ap("ap [+]"), Reject),
-        (ap("[g : (B num -> B num) -> ap [g]]"), Reject),
+        (ap("[g : (B i64 -> B i64) -> ap [g]]"), Reject),
         (ap("ap swap 5 [+ 1]"), Reject),
-        (both("both [dup]"), Run("(R -> R str str num num)", "[1, 1, 's', 's']")),
-        (both("both [x -> x x]"), Run("(R -> R str str num num)", "[1, 1, 's', 's']")),
+        (both("both [dup]"), Run("(R -> R str str i64 i64)", "[1, 1, 's', 's']")),
+        (both("both [x -> x x]"), Run("(R -> R str str i64 i64)", "[1, 1, 's', 's']")),
         (both("both [x -> x 1]"), Reject),
         (s(r#"\poly [f : (forall A 'x . A 'x -> A 'x) -> f 1 f "s"]; [y -> poly [z -> y]]"#), Reject),
-        (both("[both]"), Type("(R -> R (forall S . S (forall T 'a . T 'a -> T 'a 'a) -> S str str num num))")),
-        (s("[ap : (forall R . R (forall A . A num -> A num) -> R num) -> ap [+ 1] ap [* 2]]"),
-         Type("(R -> R (forall S . S (forall T . T (forall U . U num -> U num) -> T num) -> S num num))")),
+        (both("[both]"), Type("(R -> R (forall S . S (forall T 'a . T 'a -> T 'a 'a) -> S str str i64 i64))")),
+        (s("[ap : (forall R . R (forall A . A i64 -> A i64) -> R i64) -> ap [+ 1] ap [* 2]]"),
+         Type("(R -> R (forall S . S (forall T . T (forall U . U i64 -> U i64) -> T i64) -> S i64 i64))")),
 
         // ---- inferred quote types
-        (s("[x y -> / + x y 2]"), Type("(R -> R (forall S . S num num -> S num))")),
+        (s("[x y -> / + x y 2]"), Type("(R -> R (forall S . S i64 i64 -> S i64))")),
         (s("[x -> x x]"), Type("(R -> R (forall S 'a . S 'a -> S 'a 'a))")),
         (s("[if]"), Type("(R -> R (forall S T . S (S -> T) (S -> T) bool -> T))")),
         (s("[f -> call f call f]"), Type("(R -> R (forall S . S (S -> S) -> S))")),
-        (s("call if < 1 2 [[+ 1]] [[+ 2]] 5"), Run("(R -> R num)", "[6]")),
+        (s("call if < 1 2 [[+ 1]] [[+ 2]] 5"), Run("(R -> R i64)", "[6]")),
 
         // ---- built-ins and parsing
-        (s("dup 1"), Run("(R -> R num num)", "[1, 1]")),
-        (s("% 7 3 9"), Run("(R -> R num num)", "[1, 9]")),
-        (s(r"\x 5 6"), Run("(R -> R num)", "[6]")),
-        (s("; 1"), Run("(R -> R num)", "[1]")),
+        (s("dup 1"), Run("(R -> R i64 i64)", "[1, 1]")),
+        (s("% 7 3 9"), Run("(R -> R i64 i64)", "[1, 9]")),
+        (s(r"\x 5 6"), Run("(R -> R i64)", "[6]")),
+        (s("; 1"), Run("(R -> R i64)", "[1]")),
         (s("(+ 2)"), Reject),
-        (s("((1 |+ 2) |* (3 |+ 4))"), Run("(R -> R num)", "[21]")),
+        (s("((1 |+ 2) |* (3 |+ 4))"), Run("(R -> R i64)", "[21]")),
 
         // ---- recursion: a word bound to a quote is in scope inside the quote
-        (s(r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Run("(R -> R num)", "[120]")),
-        (s(r"\fib [n -> if < n 2 [n] [+ fib - n 1 fib - n 2]]; fib 15"), Run("(R -> R num)", "[610]")),
-        (s(r"\loop [n acc -> if = n 0 [acc] [loop - n 1 + acc n]]; loop 100000 0"), Run("(R -> R num)", "[5000050000]")),
-        (s(r"\gcd [a b -> if = b 0 [a] [gcd b % a b]]; gcd 48 18"), Run("(R -> R num)", "[6]")),
-        (s(r"\ack [m n -> if = m 0 [+ n 1] [if = n 0 [ack - m 1 1] [ack - m 1 ack m - n 1]]]; ack 2 3"), Run("(R -> R num)", "[9]")),
-        (s(r"\rep [n f -> if = n 0 [] [rep - n 1 f call f]]; rep 3 [+ 1] 10"), Run("(R -> R num)", "[13]")),
-        (s(r"\outer [n -> \inner [m -> if = m 0 [n] [inner - m 1]]; inner n]; outer 4"), Run("(R -> R num)", "[4]")),
-        (s(r"\fact : (A num -> A num) [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Run("(R -> R num)", "[120]")),
-        (s(r"\fact : (A num -> A str) [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Reject),
-        (ap(r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; ap [fact]"), Run("(R -> R num num num)", "[1, 2, 3]")),
+        (s(r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Run("(R -> R i64)", "[120]")),
+        (s(r"\fib [n -> if < n 2 [n] [+ fib - n 1 fib - n 2]]; fib 15"), Run("(R -> R i64)", "[610]")),
+        (s(r"\loop [n acc -> if = n 0 [acc] [loop - n 1 + acc n]]; loop 100000 0"), Run("(R -> R i64)", "[5000050000]")),
+        (s(r"\gcd [a b -> if = b 0 [a] [gcd b % a b]]; gcd 48 18"), Run("(R -> R i64)", "[6]")),
+        (s(r"\ack [m n -> if = m 0 [+ n 1] [if = n 0 [ack - m 1 1] [ack - m 1 ack m - n 1]]]; ack 2 3"), Run("(R -> R i64)", "[9]")),
+        (s(r"\rep [n f -> if = n 0 [] [rep - n 1 f call f]]; rep 3 [+ 1] 10"), Run("(R -> R i64)", "[13]")),
+        (s(r"\outer [n -> \inner [m -> if = m 0 [n] [inner - m 1]]; inner n]; outer 4"), Run("(R -> R i64)", "[4]")),
+        (s(r"\fact : (A i64 -> A i64) [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Run("(R -> R i64)", "[120]")),
+        (s(r"\fact : (A i64 -> A str) [n -> if = n 0 [1] [* n fact - n 1]]; fact 5"), Reject),
+        (ap(r"\fact [n -> if = n 0 [1] [* n fact - n 1]]; ap [fact]"), Run("(R -> R i64 i64 i64)", "[1, 2, 3]")),
         (s(r"\f [n -> if = n 0 [] [f - n 1 n]]; f 3"), Reject),
         (s(r#"\f [x -> if = x 0 ["done"] [f - x 1]]; + 1 f 2"#), Reject),
         (s(r"\loop [loop]; [loop]"), Type("(R -> R (forall S T . S -> T))")),
@@ -113,42 +113,42 @@ fn cases() -> Vec<(String, Want)> {
 
         // ---- mutual recursion: words defined one after another see each other
         (s(r"\even [n -> if = n 0 [1] [odd - n 1]]; \odd [n -> if = n 0 [0] [even - n 1]]; even 10 odd 7 even 7"),
-         Run("(R -> R num num num)", "[1, 1, 0]")),
+         Run("(R -> R i64 i64 i64)", "[1, 1, 0]")),
         (s(r"\a [n -> if = n 0 [0] [+ 1 b - n 1]]; \b [n -> if = n 0 [0] [+ 1 c - n 1]]; \c [n -> if = n 0 [0] [+ 1 a - n 1]]; a 10"),
-         Run("(R -> R num)", "[10]")),
-        (s(r"\even : (A num -> A num) [n -> if = n 0 [1] [odd - n 1]]; \odd [n -> if = n 0 [0] [even - n 1]]; even 10"),
-         Run("(R -> R num)", "[1]")),
+         Run("(R -> R i64)", "[10]")),
+        (s(r"\even : (A i64 -> A i64) [n -> if = n 0 [1] [odd - n 1]]; \odd [n -> if = n 0 [0] [even - n 1]]; even 10"),
+         Run("(R -> R i64)", "[1]")),
         (s(r#"\even [n -> if = n 0 [1] [odd - n 1]]; \odd [n -> if = n 0 ["no"] [even - n 1]]; even 10"#), Reject),
-        (s(r"\f [g]; \g [1]; f"), Run("(R -> R num)", "[1]")),
-        (s(r"\f [[g]]; \g [5]; call f"), Run("(R -> R num)", "[5]")),
+        (s(r"\f [g]; \g [1]; f"), Run("(R -> R i64)", "[1]")),
+        (s(r"\f [[g]]; \g [5]; call f"), Run("(R -> R i64)", "[5]")),
         (s(r"\f [g]; f; \g [1]"), Reject),
-        (s(r#"\use [id 1 id "s"]; \id [x -> x]; use"#), Run("(R -> R str num)", "[1, 's']")),
-        (s(r#"\f [x -> g x]; \g [x -> x]; f 1 f "s""#), Run("(R -> R str num)", "[1, 's']")),
+        (s(r#"\use [id 1 id "s"]; \id [x -> x]; use"#), Run("(R -> R str i64)", "[1, 's']")),
+        (s(r#"\f [x -> g x]; \g [x -> x]; f 1 f "s""#), Run("(R -> R str i64)", "[1, 's']")),
         (s(r#"\f [x -> if = x 0 [0] [g x]]; \g [x -> f - x 1]; f 1 f "s""#), Reject),
         (s(r"\outer [\e [n -> if = n 0 [1] [o - n 1]]; \o [n -> if = n 0 [0] [e - n 1]]; e]; outer 4 outer 3"),
-         Run("(R -> R num num)", "[1, 0]")),
-        (s(r"{g -> \f [g]; \g [2]; f} 1"), Run("(R -> R num)", "[2]")),
+         Run("(R -> R i64 i64)", "[1, 0]")),
+        (s(r"{g -> \f [g]; \g [2]; f} 1"), Run("(R -> R i64)", "[2]")),
         (s(r"\d1 [+ 1]; \d2 [d1 d1]; \d3 [d2 d2]; \d4 [d3 d3]; \d5 [d4 d4]; \d6 [d5 d5]; \d7 [d6 d6]; \d8 [d7 d7]; \d9 [d8 d8]; \d10 [d9 d9]; d10 0"),
-         Run("(R -> R num)", "[512]")),
-        (s("{a -> {a -> {a1 -> + a a1} 1} 2} 3"), Run("(R -> R num)", "[3]")),
+         Run("(R -> R i64)", "[512]")),
+        (s("{a -> {a -> {a1 -> + a a1} 1} 2} 3"), Run("(R -> R i64)", "[3]")),
         (s("{ {f -> f 1} } [f]"), Reject),
 
         // ---- closures at every nesting depth
-        (s(r"\f [drop [1] 5]; f"), Run("(R -> R num)", "[5]")),
-        (s(r"\k [x -> call [call [x]]]; k 5"), Run("(R -> R num)", "[5]")),
-        (s(r"\adder [n -> [+ n]]; call adder 3 4"), Run("(R -> R num)", "[7]")),
-        (s(r"\adder [n -> [m -> [+ + n m]]]; call call adder 1 2 3"), Run("(R -> R num)", "[6]")),
-        (s(r"\f [x -> {y -> [+ x y]} 2]; call f 1 10"), Run("(R -> R num num)", "[3, 10]")),
-        (s(r"\compose [f g -> [call f call g]]; call compose [+ 1] [* 2] 5"), Run("(R -> R num)", "[11]")),
-        (s(r"\a [x -> if < x 10 [+ x 1] [x]]; \b [a a]; \c [b b]; c 7"), Run("(R -> R num)", "[10]")),
-        (s(r"\f [a -> [b -> [c -> + a + b c]]]; call call f 1 2 3"), Run("(R -> R num)", "[6]")),
+        (s(r"\f [drop [1] 5]; f"), Run("(R -> R i64)", "[5]")),
+        (s(r"\k [x -> call [call [x]]]; k 5"), Run("(R -> R i64)", "[5]")),
+        (s(r"\adder [n -> [+ n]]; call adder 3 4"), Run("(R -> R i64)", "[7]")),
+        (s(r"\adder [n -> [m -> [+ + n m]]]; call call adder 1 2 3"), Run("(R -> R i64)", "[6]")),
+        (s(r"\f [x -> {y -> [+ x y]} 2]; call f 1 10"), Run("(R -> R i64 i64)", "[3, 10]")),
+        (s(r"\compose [f g -> [call f call g]]; call compose [+ 1] [* 2] 5"), Run("(R -> R i64)", "[11]")),
+        (s(r"\a [x -> if < x 10 [+ x 1] [x]]; \b [a a]; \c [b b]; c 7"), Run("(R -> R i64)", "[10]")),
+        (s(r"\f [a -> [b -> [c -> + a + b c]]]; call call f 1 2 3"), Run("(R -> R i64)", "[6]")),
         (s(r#"{f : (A str -> A) -> f "x"} [print]"#), Run("(R -> R)", "[]")),
 
         // ---- the empty program, and binding what is already on the stack
         (s(""), Run("(R -> R)", "[]")),
-        (s(r"1 2; \x; + x"), Run("(R -> R num)", "[3]")),
-        (s(r"[+ 1]; \f; call f 2"), Run("(R -> R num)", "[3]")),
-        (s("{ {x ->}; 1 } 2"), Run("(R -> R num)", "[1]")),
+        (s(r"1 2; \x; + x"), Run("(R -> R i64)", "[3]")),
+        (s(r"[+ 1]; \f; call f 2"), Run("(R -> R i64)", "[3]")),
+        (s("{ {x ->}; 1 } 2"), Run("(R -> R i64)", "[1]")),
     ]
 }
 
@@ -219,7 +219,7 @@ fn words_inside_recursive_words() {
         (r#"\f [n -> \i [x -> x]; drop i "s"; if < n 1 [i 7] [f - n 1]]; f 2"#, "[7]"),
         // the binders inside a kept word are still on record: g is called,
         // v is pushed
-        (r"\f [n -> \ap [g : (A num -> A num) x -> g x]; if < n 1 [ap [+ 1] 1] [f - n 1]]; f 2", "[2]"),
+        (r"\f [n -> \ap [g : (A i64 -> A i64) x -> g x]; if < n 1 [ap [+ 1] 1] [f - n 1]]; f 2", "[2]"),
         (r"\f [n -> \h [\v 5; \w [+ v]; w 1]; if < n 1 [h] [f - n 1]]; f 3", "[6]"),
         // a kept pair of words that use each other
         (
@@ -244,7 +244,7 @@ fn words_inside_recursive_words() {
         ),
     ];
     for (src, stack) in cases {
-        if let Err(problem) = check(src, &Run("(R -> R num)", stack)) {
+        if let Err(problem) = check(src, &Run("(R -> R i64)", stack)) {
             panic!("{}\n      {}", src, problem);
         }
     }
@@ -255,7 +255,7 @@ fn words_inside_recursive_words() {
     assert!(compile(hung).is_ok());
     // a kept type is the same type the second time
     match compile(r#"\f [n -> \g [m -> if < m 1 ["s"] [g - m 1]]; if < n 1 [g 3] [+ 1 f - n 1]]; f 2"#) {
-        Err(Error::Type(message)) => assert_eq!(message, "Cannot unify num with str"),
+        Err(Error::Type(message)) => assert_eq!(message, "Cannot unify i64 with str"),
         _ => panic!("a string is not a number"),
     }
 }
@@ -282,11 +282,11 @@ fn type_error_messages() {
         ),
         // a failed check inside a failed check
         (
-            r#"\ap [f : (forall A . A (forall B . B num -> B num) -> A num) -> f [+ 1]]; ap [g : (forall B . B str -> B str) -> g "s"]"#,
+            r#"\ap [f : (forall A . A (forall B . B i64 -> B i64) -> A i64) -> f [+ 1]]; ap [g : (forall B . B str -> B str) -> g "s"]"#,
             "(forall R . R (forall S . S str -> S str) -> R str) is not as polymorphic as \
-             (forall T . T (forall U . U num -> U num) -> T num)\n  \
-             ((forall R . R num -> R num) is not as polymorphic as (forall S . S str -> S str)\n  \
-             (Cannot unify str with num))",
+             (forall T . T (forall U . U i64 -> U i64) -> T i64)\n  \
+             ((forall R . R i64 -> R i64) is not as polymorphic as (forall S . S str -> S str)\n  \
+             (Cannot unify str with i64))",
         ),
     ];
     for (src, message) in cases {
@@ -334,7 +334,7 @@ fn guessed_types_that_grow() {
 
 #[test]
 fn syntax_errors() {
-    for src in ["[1", "(1]", "\"abc", ": num", "\\ 1", "x : 5", ".print", "1 . 2",
+    for src in ["[1", "(1]", "\"abc", ": i64", "\\ 1", "x : 5", ".print", "1 . 2",
                 "\\f : (forall . A -> A) [1]", "{x x -> 1} 1 2", "a -> b", "[1 -> 2]",
                 "99999999999999999999", "1 ) 2", "]", "{1}}", "[1] ]; 2"] {
         match compile(src) {

@@ -40,8 +40,8 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r"\main [argv argc -> - 0 1]", Run("", -1)),
         (r"\main [7 drop drop]", Run("", 7)),
         (r"\main [drop]", Run("", 4)),
-        (r"\main [argv : (vec str) argc : num -> argc]", Run("", 4)),
-        (r"\main : (A num (vec str) -> A num) [argv argc -> 2]", Run("", 2)),
+        (r"\main [argv : (vec str) argc : i64 -> argc]", Run("", 4)),
+        (r"\main : (A i64 (vec str) -> A i64) [argv argc -> 2]", Run("", 2)),
         (r"\main : (A 'n 'v -> A 'n) [argv argc -> argc]", Run("", 4)),
         (r#"\main [argv argc -> print read; length read]"#, Run("the input\n", 0)),
         (r#"\say [print]; \main [argv argc -> say "from main"; [say "from a quote"] | call; 0]"#, Run("from main\nfrom a quote\n", 0)),
@@ -59,9 +59,9 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r"\main [argv argc -> ]", Run("", 0)),
         (r#"\main [argv argc -> "a string"]"#, Run("", 0)),
         (r"\main [a b c -> 0]", Run("", 0)),
-        (r"\main [argv : num argc -> 0]", Run("", 0)),
+        (r"\main [argv : i64 argc -> 0]", Run("", 0)),
         (r"\main [argv argc -> + argv 1]", Run("", 0)),
-        (r"\main : (A num (vec num) -> A num) [drop]", Run("", 0)),
+        (r"\main : (A i64 (vec i64) -> A i64) [drop]", Run("", 0)),
         (r#"\x {\main [argv argc -> print "inside a bracket"; 0]; 1}"#, Run("", 0)),
         // nor is a value called, though it holds such a function
         (r"\main 5", Run("", 0)),
@@ -75,9 +75,9 @@ fn cases() -> Vec<(&'static str, Want)> {
         // many, whether or not one takes the same as the other or is the
         // more specific
         (r#"\main [argv argc -> print "first"; 0]; \main [argv argc -> print "second"; 1]"#, Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
-        (r"\main [argv argc -> 1]; \main [argv : (vec str) argc : num -> 2]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
-        (r"\main [argv : (vec str) argc : num -> 2]; \main [argv argc -> 1]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
-        (r"\main [argv : (vec str) argc -> 1]; \main [argv argc : num -> 2]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
+        (r"\main [argv argc -> 1]; \main [argv : (vec str) argc : i64 -> 2]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
+        (r"\main [argv : (vec str) argc : i64 -> 2]; \main [argv argc -> 1]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
+        (r"\main [argv : (vec str) argc -> 1]; \main [argv argc : i64 -> 2]", Reject("A program has one main: 2 words called main can be called with the number of arguments and the arguments")),
         (r"\main [argv argc -> 1]; \main [argv argc -> 2]; \main [argv argc -> 3]", Reject("A program has one main: 3 words called main can be called with the number of arguments and the arguments")),
         // a value hides the words, as it does everywhere
         (r#"\main [argv argc -> print "word"; 0]; \main 5"#, Run("", 0)),
@@ -161,57 +161,57 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r#"\main [argv argc -> if > argc 0 [print "outer"; main argv 0] [print "inner"; 0]]"#, Run("outer\ninner\n", 0)),
 
         // ---- a type declared for a word, which can then be used before its definition
-        (r"#type even : (A num -> A bool); \odd [n -> if = n 0 [#f] [even - n 1]]; \limit 10; \even [n -> if = n 0 [#t] [odd - n 1]]; \main [argv argc -> if even limit [0] [1]]", Run("", 0)),
+        (r"#type even : (A i64 -> A bool); \odd [n -> if = n 0 [#f] [even - n 1]]; \limit 10; \even [n -> if = n 0 [#t] [odd - n 1]]; \main [argv argc -> if even limit [0] [1]]", Run("", 0)),
         (r"\odd [n -> if = n 0 [#f] [even - n 1]]; \limit 10; \even [n -> if = n 0 [#t] [odd - n 1]]; \main [argv argc -> 0]", Reject("Unbound word: even")),
-        (r"#type g : (A -> A num); \f [+ 1 g]; \x 2; \g [x]; \main [argv argc -> f]", Run("", 3)),
+        (r"#type g : (A -> A i64); \f [+ 1 g]; \x 2; \g [x]; \main [argv argc -> f]", Run("", 3)),
         // the declaration may come anywhere outside the brackets
-        (r"\f [+ 1 g]; \x 2; \g [x]; #type g : (A -> A num); \main [argv argc -> f]", Run("", 3)),
-        (r"\f [+ 1 g]; #type g : (A -> A num); \x 2; \g [x]; \main [argv argc -> f]", Run("", 3)),
+        (r"\f [+ 1 g]; \x 2; \g [x]; #type g : (A -> A i64); \main [argv argc -> f]", Run("", 3)),
+        (r"\f [+ 1 g]; #type g : (A -> A i64); \x 2; \g [x]; \main [argv argc -> f]", Run("", 3)),
         // and the word is used at its declared type, however general the definition
-        (r#"#type id : (A num -> A num); \a id 1; \id [x -> x]; \main [argv argc -> a]"#, Init(EARLY)),
-        (r#"#type id : (A num -> A num); \id [x -> x]; \a id "s""#, Reject("Cannot unify str with num")),
+        (r#"#type id : (A i64 -> A i64); \a id 1; \id [x -> x]; \main [argv argc -> a]"#, Init(EARLY)),
+        (r#"#type id : (A i64 -> A i64); \id [x -> x]; \a id "s""#, Reject("Cannot unify str with i64")),
         (r#"#type id : (forall A 'x . A 'x -> A 'x); \f [id 1 id "s"]; \k 0; \id [x -> x]; \main [argv argc -> drop swap f]"#, Run("", 1)),
         (r#"#type id : (A 'x -> A 'x); \f [id 1 id "s"]; \k 0; \id [x -> x]; \main [argv argc -> drop swap f]"#, Run("", 1)),
-        (r"#type len : (A (list 'a) -> A num); #type (list 'a) {nil | cons 'a (list 'a)}; \xs cons 1 cons 2 nil; \len [#match {nil [0] | cons [h t -> + 1 len t]}]; \main [argv argc -> len xs]", Run("", 2)),
+        (r"#type len : (A (list 'a) -> A i64); #type (list 'a) {nil | cons 'a (list 'a)}; \xs cons 1 cons 2 nil; \len [#match {nil [0] | cons [h t -> + 1 len t]}]; \main [argv argc -> len xs]", Run("", 2)),
         // three words, each defined after a value: no two are in one group
-        (r"#type a : (A num -> A num); #type b : (A num -> A num); #type c : (A num -> A num); \a [n -> if < n 1 [0] [+ 1 b - n 1]]; \x 1; \b [n -> if < n 1 [0] [+ 1 c - n 1]]; \y 2; \c [n -> if < n 1 [0] [+ 1 a - n 1]]; \main [argv argc -> a 10]", Run("", 10)),
+        (r"#type a : (A i64 -> A i64); #type b : (A i64 -> A i64); #type c : (A i64 -> A i64); \a [n -> if < n 1 [0] [+ 1 b - n 1]]; \x 1; \b [n -> if < n 1 [0] [+ 1 c - n 1]]; \y 2; \c [n -> if < n 1 [0] [+ 1 a - n 1]]; \main [argv argc -> a 10]", Run("", 10)),
         // a declared word in a group with words that are not declared
-        (r"#type g : (A num -> A num); \f [n -> if < n 1 [0] [g - n 1]]; \g [n -> + 1 f n]; \h [g]; \main [argv argc -> h 3]", Run("", 4)),
+        (r"#type g : (A i64 -> A i64); \f [n -> if < n 1 [0] [g - n 1]]; \g [n -> + 1 f n]; \h [g]; \main [argv argc -> h 3]", Run("", 4)),
         // the definition is checked against the declaration
-        (r#"#type g : (A -> A num); \g ["s"]"#, Reject("(forall R . R -> R str) is not as polymorphic as (forall S . S -> S num)\n  (Cannot unify str with num)")),
-        (r"#type g : (A 'x -> A 'x); \g [+ 1]", Reject("(forall R . R num -> R num) is not as polymorphic as (forall S 'a . S 'a -> S 'a)\n  (Cannot unify 'a with num: a quantified type variable cannot be given a particular type)")),
-        (r"#type g : (A -> A num); \g [x -> x]", Reject("(forall R 'a . R 'a -> R 'a) is not as polymorphic as (forall S . S -> S num)\n  (Stack depth mismatch: R against S 'a; a quantified row variable cannot be given a particular shape)")),
+        (r#"#type g : (A -> A i64); \g ["s"]"#, Reject("(forall R . R -> R str) is not as polymorphic as (forall S . S -> S i64)\n  (Cannot unify str with i64)")),
+        (r"#type g : (A 'x -> A 'x); \g [+ 1]", Reject("(forall R . R i64 -> R i64) is not as polymorphic as (forall S 'a . S 'a -> S 'a)\n  (Cannot unify 'a with i64: a quantified type variable cannot be given a particular type)")),
+        (r"#type g : (A -> A i64); \g [x -> x]", Reject("(forall R 'a . R 'a -> R 'a) is not as polymorphic as (forall S . S -> S i64)\n  (Stack depth mismatch: R against S 'a; a quantified row variable cannot be given a particular shape)")),
         // a value of the same name hides the word, as it hides any other
-        (r"#type g : (A -> A num); \g 5; \x g; \g [1]; \main [argv argc -> + x g]", Run("", 6)),
-        (r"#type g : (A -> A num); \f [x -> \g 7; g]; \g [1]; \main [argv argc -> + g f 0]", Run("", 8)),
+        (r"#type g : (A -> A i64); \g 5; \x g; \g [1]; \main [argv argc -> + x g]", Run("", 6)),
+        (r"#type g : (A -> A i64); \f [x -> \g 7; g]; \g [1]; \main [argv argc -> + g f 0]", Run("", 8)),
         // so does a word of the same name inside a bracket
-        (r"#type g : (A -> A num); \f [\g [2]; g]; \k 0; \g [1]; \main [argv argc -> + * 10 f g]", Run("", 21)),
+        (r"#type g : (A -> A i64); \f [\g [2]; g]; \k 0; \g [1]; \main [argv argc -> + * 10 f g]", Run("", 21)),
         // calling it before its definition has run is stopped
-        (r"#type g : (A -> A num); \f [g]; \x f; \g [1]", Init(EARLY)),
-        (r"#type g : (A -> A num); \x g; \g [1]", Init(EARLY)),
-        (r"#type g : (A -> A num); \f [g]; \q [f]; \x 1; \g [1]; \main [argv argc -> q]", Run("", 1)),
+        (r"#type g : (A -> A i64); \f [g]; \x f; \g [1]", Init(EARLY)),
+        (r"#type g : (A -> A i64); \x g; \g [1]", Init(EARLY)),
+        (r"#type g : (A -> A i64); \f [g]; \q [f]; \x 1; \g [1]; \main [argv argc -> q]", Run("", 1)),
         // what cannot be declared
-        (r"#type g : num; \g [1]", Reject("Invalid #type declaration: the type declared for the word g must be a function type")),
-        (r"#type g : (list num); \g [1]", Reject("Invalid #type declaration: the type declared for the word g must be a function type")),
+        (r"#type g : i64; \g [1]", Reject("Invalid #type declaration: the type declared for the word g must be a function type")),
+        (r"#type g : (list i64); \g [1]", Reject("Invalid #type declaration: the type declared for the word g must be a function type")),
         (r"#type #match : (A -> A)", Reject("#match is a reserved word and cannot be the name of a type")),
         (r"#type 'a : (A -> A)", Reject("'a is a type variable and cannot be the name of a type")),
-        (r"[#type g : (A -> A num)]; \g [1]", Reject("A #type declaration must be a statement of its own, outside all brackets")),
-        (r"1 #type g : (A -> A num)", Reject("A #type declaration must be a statement of its own, outside all brackets")),
-        (r"#type g : (A -> A num); \f [g]", Reject("The word g has a declared type but no definition outside all brackets")),
-        (r"#type g : (A -> A num)", Reject("The word g has a declared type but no definition outside all brackets")),
-        (r"#type g : (A -> A num); \g 5", Reject("The word g has a declared type but no definition outside all brackets")),
-        (r"#type g : (A -> A num); \x {\g [1]; g}", Reject("The word g has a declared type but no definition outside all brackets")),
-        (r"#type g : (A -> A num); \f [\g [1]; g]", Reject("The word g has a declared type but no definition outside all brackets")),
-        (r"#type g : (A -> A num); #type g : (A -> A num); \g [1]", Reject("The type of the word g is declared twice")),
-        (r"#type g : (A -> A num); #type g : (A num -> A num); \g [1]", Reject("The type of the word g is declared twice")),
-        (r"#type g : (A -> A num); \g [1]; \g [2]", Reject("The word g has a declared type and is defined more than once")),
-        (r"#type g : (A -> A num); \g : (A -> A num) [1]", Reject("The word g has a type declared with #type; its definition cannot declare another")),
+        (r"[#type g : (A -> A i64)]; \g [1]", Reject("A #type declaration must be a statement of its own, outside all brackets")),
+        (r"1 #type g : (A -> A i64)", Reject("A #type declaration must be a statement of its own, outside all brackets")),
+        (r"#type g : (A -> A i64); \f [g]", Reject("The word g has a declared type but no definition outside all brackets")),
+        (r"#type g : (A -> A i64)", Reject("The word g has a declared type but no definition outside all brackets")),
+        (r"#type g : (A -> A i64); \g 5", Reject("The word g has a declared type but no definition outside all brackets")),
+        (r"#type g : (A -> A i64); \x {\g [1]; g}", Reject("The word g has a declared type but no definition outside all brackets")),
+        (r"#type g : (A -> A i64); \f [\g [1]; g]", Reject("The word g has a declared type but no definition outside all brackets")),
+        (r"#type g : (A -> A i64); #type g : (A -> A i64); \g [1]", Reject("The type of the word g is declared twice")),
+        (r"#type g : (A -> A i64); #type g : (A i64 -> A i64); \g [1]", Reject("The type of the word g is declared twice")),
+        (r"#type g : (A -> A i64); \g [1]; \g [2]", Reject("The word g has a declared type and is defined more than once")),
+        (r"#type g : (A -> A i64); \g : (A -> A i64) [1]", Reject("The word g has a type declared with #type; its definition cannot declare another")),
         (r"#type g : (A -> A any); \g [1]", Reject("The type declared for the word g cannot leave anything open: write a variable where it has any")),
         (r"#type g : (A -> A nothing); \g [1]", Reject("Unknown type: nothing")),
         // a type and a word may have one name, and each its declaration
-        (r"#type pair {mk a : num b : num}; #type pair : (A num -> A pair); \pair [n -> mk n n]; \p pair 3; \main [argv argc -> + p.a p.b]", Run("", 6)),
+        (r"#type pair {mk a : i64 b : i64}; #type pair : (A i64 -> A pair); \pair [n -> mk n n]; \p pair 3; \main [argv argc -> + p.a p.b]", Run("", 6)),
         // comments
-        (r"#; #type g : (A -> A num) \g 5; \main [argv argc -> g]", Run("", 5)),
+        (r"#; #type g : (A -> A i64) \g 5; \main [argv argc -> g]", Run("", 5)),
         // ---- a main that fits where it is called, though its type is less general
         (r#"\greet [print "hello"]; \kept #[[greet]]; \main [argv argc -> call kept.at 0; argc]"#, Run("hello\n", 4)),
         (r"\step id [+ 1]; \id [x -> x]; \main [argv argc -> call step argc]", Reject("Unbound word: id")),
@@ -293,7 +293,7 @@ fn fragments_are_as_they_were() {
     assert_eq!(run(r#"\main [argv argc -> print "not called"; 0]; 1"#), (String::new(), "[1]".to_string()));
     // a declared type works in a fragment too
     assert_eq!(
-        run(r"#type g : (A -> A num); \f [+ 1 g]; \x 2; \g [x]; f"),
+        run(r"#type g : (A -> A i64); \f [+ 1 g]; \x 2; \g [x]; f"),
         (String::new(), "[3]".to_string())
     );
     // and the compiled text of a program without a main has nothing in it

@@ -40,7 +40,7 @@ pub enum Type {
     Var(Name),
     /// A rigid value type: equal only to itself (see the type checker).
     Skolem(Name),
-    /// A named type such as `num`.  In a parsed annotation this is also how
+    /// A named type such as `i64`.  In a parsed annotation this is also how
     /// `any` and the value type variables `'x` appear; the type checker,
     /// which knows their scope, gives them their meaning.
     Atom(Name),
@@ -48,7 +48,7 @@ pub enum Type {
     /// A polymorphic function type.
     Forall(Rc<Poly>),
     /// A declared type, with a type for each of its parameters: `point`,
-    /// `(list num)`.
+    /// `(list i64)`.
     App(Rc<TypeApp>),
 }
 

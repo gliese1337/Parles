@@ -11,7 +11,7 @@ for tdir in (os.path.join(top, 'tests'), os.path.join(top, 'rust', 'tests', 'fra
 tok = re.compile(r'"[^"]*"|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
 corpus = [tok.findall(s) for s in srcs]
 vocab = sorted({t for c in corpus for t in c}) + ['forall', "'x", "'y", 'any', ':', '->', '|', '.', ';',
-         '\\', '!', '[', ']', '{', '}', '(', ')', '0', '1', '-3', '7', '"s"', 'num', 'str', 'bool',
+         '\\', '!', '[', ']', '{', '}', '(', ')', '0', '1', '-3', '7', '"s"', 'i64', 'str', 'bool',
          'A', 'B', 'x', 'y', 'f', 'g', 'call', 'dup', 'swap', 'drop', 'if', 'not', '/%', 'print']
 rnd = random.Random(seed)
 for _ in range(count):

@@ -4,7 +4,7 @@
     is an argument of the ones that need it, and main, which is called when the definitions
     have run, reads it."
 #type (list 'a) {nil | cons 'a (list 'a)};
-#type token {keyword str | word str | number num | punct num};
+#type token {keyword str | word str | number i64 | punct i64};
 
 #; "and and or run both of their arguments, so the end of the input is tested for here, once"
 \at [src i -> if < i src.length [src.char-at i] [-1]];

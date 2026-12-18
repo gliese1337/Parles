@@ -1,7 +1,7 @@
 #; "Tuples, vectors and maps."
 
 #type (list 'a) {nil | cons 'a (list 'a)};
-#type point {x : num y : num};
+#type point {x : i64 y : i64};
 
 \origin [#(0 0)];
 \square [n -> #[n * n n]];
@@ -14,12 +14,12 @@ print yes = #{"one" 1 "two" 2} #{"two" 2 "one" 1};
 print yes = #{"one" 1} #{"one" 2};
 print yes = #[] #[1];
 
-\names : (map num str) #{
+\names : (map i64 str) #{
     3 "three"
     1 "one"
     2 "%s%s" "t" "wo"
 };
-\nothing : (vec (tuple num str)) #[];
+\nothing : (vec (tuple i64 str)) #[];
 \rows #[
     #(1 "a" point 1 2);
     #(2 "b" point 3 4)

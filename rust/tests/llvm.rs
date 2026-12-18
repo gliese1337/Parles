@@ -76,19 +76,19 @@ fn sources() -> Vec<(PathBuf, bool)> {
 }
 
 /// Programs about what the code is made of.
-const PROGRAMS: [&str; 16] = [
+const PROGRAMS: [&str; 17] = [
     "",
     r#"\main [argv argc -> print "%d" argc; 0]"#,
     // strings: the characters that are written as bytes
     r#"\main [argv argc -> print "a \"quoted\" \\ back\\slash\ttab\nline \0 nul"; print "λ→∀ é 你好 🎉 %d%%" 5; print ""; 0]"#,
     r#"\s "λ outside\n"; \t #["x\"y" "\\"]; \main [argv argc -> print s; print t.at 0; print t.at 1; 0]"#,
     // values made before main: every kind of line
-    r#"#type (list 'a) {nil | cons 'a (list 'a)}; #type pt {x : num y : str}; \l cons 1 cons 2 nil; \p #struct pt {x : 1 y : "é\"q"}; \m #{"k" #[1 2] "j" #[]}; \c iter #[4 5]; \u #(1 "s"); \f [n -> [+ n]]; \g f 3; \main [argv argc -> print "%d %s %d" (g 1) p.y m.size; 0]"#,
+    r#"#type (list 'a) {nil | cons 'a (list 'a)}; #type pt {x : i64 y : str}; \l cons 1 cons 2 nil; \p #struct pt {x : 1 y : "é\"q"}; \m #{"k" #[1 2] "j" #[]}; \c iter #[4 5]; \u #(1 "s"); \f [n -> [+ n]]; \g f 3; \main [argv argc -> print "%d %s %d" (g 1) p.y m.size; 0]"#,
     // a constructor whose name is not plain
-    r#"#type t {λ num | a\b | c%d}; \v λ 1; \main [argv argc -> #match {λ [n -> n] | a\b [1] | c%d [2]} v]"#,
+    r#"#type t {λ i64 | a\b | c%d}; \v λ 1; \main [argv argc -> #match {λ [n -> n] | a\b [1] | c%d [2]} v]"#,
     // jumps: if, #match with one arm and with many, #else
-    r#"#type t {a | b num | c | d str}; \f [#match {a [1] | b [n -> n] | #else [x -> 3]}]; \g [#match {d [s -> s] | #else [x -> "?"]}]; \main [argv argc -> print g d "s"; + f a + f b 5 f c]"#,
-    r#"#type one {one num}; \main [argv argc -> #match {one [n -> if < n 2 [0] [if = n 2 [1] [2]]]} one argc]"#,
+    r#"#type t {a | b i64 | c | d str}; \f [#match {a [1] | b [n -> n] | #else [x -> 3]}]; \g [#match {d [s -> s] | #else [x -> "?"]}]; \main [argv argc -> print g d "s"; + f a + f b 5 f c]"#,
+    r#"#type one {one i64}; \main [argv argc -> #match {one [n -> if < n 2 [0] [if = n 2 [1] [2]]]} one argc]"#,
     // calls that end a quotation and calls that do not
     r#"\count [n acc -> if = n 0 [acc] [count (- n 1) + acc 1]]; \sum [n -> if = n 0 [0] [+ n sum - n 1]]; \main [argv argc -> print "%d %d" (count 100000 0) sum 1000; 0]"#,
     r#"\even [n -> if = n 0 [#t] [odd - n 1]]; \odd [n -> if = n 0 [#f] [even - n 1]]; \main [argv argc -> if even 100001 [1] [0]]"#,
@@ -101,6 +101,8 @@ const PROGRAMS: [&str; 16] = [
     r#"\main [argv argc -> length read-file argv.at 0]"#,
     // rejected: the message is the same and no code is written
     r#"\main [argv argc -> + 1 "a"]"#,
+    // (what the type of numbers was called)
+    r"\main [argv argc -> \x 1 : num; x]",
 ];
 
 /// Fragments, likewise.
@@ -208,7 +210,7 @@ fn the_code_of_a_quotation() {
         code
     );
     // the lines of the constructors, each linked to the one before
-    let code = native("#type t {a | b num}; b 1", true, "-").unwrap();
+    let code = native("#type t {a | b i64}; b 1", true, "-").unwrap();
     assert!(code.contains(r#"@l0 = private constant { ptr, i64, [5 x i8] } { ptr null, i64 5, [5 x i8] c"d a 0" }"#));
     assert!(code.contains(r#"@l1 = private constant { ptr, i64, [7 x i8] } { ptr @l0, i64 7, [7 x i8] c"d b 1 -" }"#));
     assert!(code.contains("ptr @l1, ptr @parles_call, ptr @parles_payload }"));

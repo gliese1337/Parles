@@ -1,10 +1,10 @@
 #; "Several words of one name: each use is the one that fits."
 
 #type (list 'a) {nil | cons 'a (list 'a)};
-#type tree {leaf num | node (list tree)};
-#type point {x : num  y : num};
+#type tree {leaf i64 | node (list tree)};
+#type point {x : i64  y : i64};
 
-\show [n : num -> "%d" n];
+\show [n : i64 -> "%d" n];
 \show [s : str -> s];
 \show [p : point -> "(%s, %s)" (show p.x) show p.y];
 \show [b : bool -> if b ["yes"] ["no"]];
@@ -23,7 +23,7 @@
 
 #; "a word for anything, and the special case"
 \kind [x -> "something"];
-\kind [n : num -> "a number"];
+\kind [n : i64 -> "a number"];
 
 print show 5;
 print show "five";

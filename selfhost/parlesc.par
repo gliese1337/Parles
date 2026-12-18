@@ -123,7 +123,7 @@
     (parser.rs)"
 
 #type tok {
-    t-arrow | t-num num | t-word str | t-str str
+    t-arrow | t-num i64 | t-word str | t-str str
   | t-oq | t-cq | t-op | t-cp | t-ob | t-cb
   | t-ot | t-ov | t-om
   | t-seq | t-pipe | t-dot | t-lam | t-bind | t-colon | t-comment
@@ -430,9 +430,9 @@
     by name; and a module that can be named where a file is being read:
     what it is, whether the module that was open exports it, and the
     number of that module."
-#type mtarget {mt-node : num  mt-only : (opt (list str))};
+#type mtarget {mt-node : i64  mt-only : (opt (list str))};
 #type xmod {xmod str mtarget};
-#type mvis {mvis mtarget bool num};
+#type mvis {mvis mtarget bool i64};
 #; "A module that is being read: its number, name, whether it is exported
     and what the names of its declarations begin with; the modules that
     could be named when it began; the modules it exports, the tokens it has
@@ -441,7 +441,7 @@
     and those names in order, the last first; the words it declares types
     for, the last first."
 #type mopen {
-    mo-node : num  mo-name : str  mo-x : bool  mo-canon : str
+    mo-node : i64  mo-name : str  mo-x : bool  mo-canon : str
     mo-saved : (map str (list mvis))
     mo-xmods : (list xmod)
     mo-out : (list tok)
@@ -460,12 +460,12 @@
     the last first, and the prefixes given to modules"
 #type fst {
     fs-outer : (list sframe)
-    fs-nodes : (map num (list xmod))
-    fs-count : num
-    fs-files : (map str num)
+    fs-nodes : (map i64 (list xmod))
+    fs-count : i64
+    fs-files : (map str i64)
     fs-hoisted : (list tok)
     fs-imports : (list str)
-    fs-canons : (map str num)};
+    fs-canons : (map str i64)};
 
 \mo-new [k name x canon mods -> mopen k name x canon mods nil nil nil #{} nil nil];
 \mo-emit [t m -> mopen m.mo-node m.mo-name m.mo-x m.mo-canon m.mo-saved m.mo-xmods (cons t m.mo-out)
@@ -863,11 +863,11 @@
 #type bnd {bnd str (opt ty)};
 #type node {
     n-word str (opt ty)
-  | n-num num (opt ty)
+  | n-num i64 (opt ty)
   | n-str str (opt ty)
   | n-fmt str (opt ty)
-  | n-scope num (list bnd) (opt node)
-  | n-seq num node node
+  | n-scope i64 (list bnd) (opt node)
+  | n-seq i64 node node
   | n-match (list arm)
   | n-build str (list str)
   | n-typed node ty};
@@ -879,7 +879,7 @@
 #; "#type name : type: the type of a word that is defined elsewhere, and
     the number of the module that the declaration is a statement of (0
     without modules)"
-#type wdecl {wdecl str ty num};
+#type wdecl {wdecl str ty i64};
 
 \nothing [n-scope 2 nil none];
 \is-literal [kind -> > kind 3];
@@ -891,7 +891,7 @@
     What a string literal is: its text, if it has no directives, and the
     kind of argument each directive takes, 0 a number and 1 a string."
 
-#type fmt {fmt str (list num)};
+#type fmt {fmt str (list i64)};
 
 \at-is [c s n i -> if < i n [= c s.char-at i] [#f]];
 \fmt-flags [s n i ->
@@ -950,9 +950,9 @@
     p-seq (opt node) | p-lam (opt node) bnd (opt node) | p-pipe (opt node) (list pending)
   | p-stop | p-def};
 #type pst {ps-decls : (list decl)  ps-words : (list wdecl)  ps-prog : bool  ps-m : pmods};
-#type line {l-pend : (list pending)  l-stops : num  l-items : (list node)  l-fld : bool};
+#type line {l-pend : (list pending)  l-stops : i64  l-items : (list node)  l-fld : bool};
 #type wait {
-    w-scope num (opt (list node))
+    w-scope i64 (opt (list node))
   | w-lambda bnd
   | w-pipe
   | w-arm (list arm) (opt str) (opt (list node))
@@ -1038,14 +1038,14 @@
     module exports; and what imports have brought into each module, as
     the number of the module that is open, the number of the one imported
     and the name."
-#type ent {en-val : str  en-kind : num  en-x : bool  en-origin : num  en-via : num  en-scope : num};
+#type ent {en-val : str  en-kind : i64  en-x : bool  en-origin : i64  en-via : i64  en-scope : i64};
 #type kent {kent str ent};
 #type tab {
     tb-map : (map str (list ent))
     tb-saved : (list (map str (list ent)))
     tb-trail : (list (list kent))
-    tb-scope : (list num)
-    tb-kept : (map num (list kent))
+    tb-scope : (list i64)
+    tb-kept : (map i64 (list kent))
     tb-seen : (map str bool)};
 \tb-new [tab #{} nil (cons nil nil) (cons -1 nil) #{} #{}];
 \tb-bind [key e t ->
@@ -1184,14 +1184,14 @@
     names of types in scope, the open modules, the innermost first, each
     its number and what the names of its declarations begin with, and the
     imports as they were written."
-#type pmods {pm-on : bool  pm-tab : tab  pm-open : (list num)  pm-canon : (list str)  pm-imports : (list str)};
+#type pmods {pm-on : bool  pm-tab : tab  pm-open : (list i64)  pm-canon : (list str)  pm-imports : (list str)};
 \pm-prefix [pm -> #match {nil [""] | cons [c t -> c]} pm.pm-canon];
 \pm-module [pm -> #match {nil [0] | cons [k t -> k]} pm.pm-open];
 #; "the name that a type has for the rest of the compiler, given its name
     as written: without modules they are the same; a name that is not in
     scope becomes one that no type has"
 \type-name [tname pm ->
-    if or (is-value-var tname) or (= tname "any") or (= tname "num") or (= tname "str") or (= tname "bool")
+    if or (is-value-var tname) or (= tname "any") or (= tname "i64") or (= tname "str") or (= tname "bool")
        or (= tname "tuple") or (= tname "vec") or (= tname "map") = tname "cursor" [tname]
     [#match {some [e -> e.en-val] | none [cat tname "::"]} tb-get tname pm.pm-tab]];
 \canon-ty [pm -> #match {
@@ -1624,16 +1624,16 @@
     A constructor: its name, its number in the program, the number of its
     type, its place among the constructors of its type, and its fields."
 
-#type cinfo {cinfo str num num num (list fdecl)};
+#type cinfo {cinfo str i64 i64 i64 (list fdecl)};
 #type data {
-    d-types : (map str num)
-    d-ntypes : num
+    d-types : (map str i64)
+    d-ntypes : i64
     d-ctors : (map str cinfo)
     d-clist : (list cinfo)
-    d-fields : (map str num)
-    d-nfields : num
-    d-access : (map str (list num))
-    d-tctors : (map num (list cinfo))
+    d-fields : (map str i64)
+    d-nfields : i64
+    d-access : (map str (list i64))
+    d-tctors : (map i64 (list cinfo))
     d-decls : (list decl)};
 
 \ci-name [#match {cinfo [name id type tag fields -> name]}];
@@ -1690,7 +1690,7 @@
                               fmap fcount d.d-access d.d-tctors d.d-decls) t]
             } first-dup nil names]]} v]}];
 \data-decl [d -> #match {decl [name params variants ->
-    if or = name "num" or = name "str" or = name "bool" or = name "tuple" or = name "vec"
+    if or = name "i64" or = name "str" or = name "bool" or = name "tuple" or = name "vec"
        or = name "map" or = name "cursor" or = name "any" = name "forall"
         [type-error "%s cannot be declared as a type" name]
     [if d.d-types.has name [type-error "Type declared twice: %s" name]
@@ -1739,7 +1739,7 @@
     has the candidates under it (vs-over) for the type checker, which
     finds the one that is meant."
 
-#type vst {vs-counts : (map str num)  vs-over : (map str (list str))  vs-uses : num  vs-m : amods};
+#type vst {vs-counts : (map str i64)  vs-over : (map str (list str))  vs-uses : i64  vs-m : amods};
 \vs-with-m [am counts -> vst counts.vs-counts counts.vs-over counts.vs-uses am];
 \genvar [name counts ->
     \k get-or name 0 counts.vs-counts;
@@ -1882,7 +1882,7 @@
     first; for each module and name, whether each definition there declares
     a type, and the new name of the word; and how many words of each name
     have been given new names."
-#type tw {tw-ms : (list num)  tw-found : (map str (list bool))  tw-news : (map str str)  tw-cnt : (map str num)};
+#type tw {tw-ms : (list i64)  tw-found : (map str (list bool))  tw-news : (map str str)  tw-cnt : (map str i64)};
 \wd-key [k name -> "%d %s" k name];
 \tw-module [found -> #match {nil [0] | cons [k t -> k]} found.tw-ms];
 \tw-marked [w found ->
@@ -2088,18 +2088,18 @@
     fields in scope; am-canon what the names of the declarations of the
     open modules begin with; am-fwd the words with declared types, by the
     number of their module."
-#type alias {alias str bool num};
+#type alias {alias str bool i64};
 #type afr {afr (map str (list str)) (map str (list alias))};
 #type vkept {vkept str (list alias)};
 #type fwd {fwd str str};
 #type amods {
     am-on : bool
     am-frames : (list afr)
-    am-kept : (map num (list vkept))
-    am-origin : (map str num)
+    am-kept : (map i64 (list vkept))
+    am-origin : (map str i64)
     am-made : tab
     am-canon : (list str)
-    am-fwd : (map num (list fwd))
+    am-fwd : (map i64 (list fwd))
     am-imports : (list str)};
 \am-none [amods #f nil #{} #{} tb-new nil #{} nil];
 \gone [n-word ":gone" none];
@@ -2437,26 +2437,26 @@
     stack is its row and its items, the top first."
 
 #type typ {
-    c-var num
-  | c-rigid num
+    c-var i64
+  | c-rigid i64
   | c-atom str
   | c-func cstk cstk
-  | c-all (list num) cstk cstk
+  | c-all (list i64) cstk cstk
   | c-app str (list typ)};
-#type cstk {cstk num (list typ)};
+#type cstk {cstk i64 (list typ)};
 #; "the effect of code on the stack: what it takes and what it leaves"
 #type eff {eff cstk cstk};
 #; "what a word whose type depends on the value it is applied to takes
     from the value: the field of this name, which several declared types
     have; the number of its items (size); the item of a tuple at this
     position (#0, #1 and so on); a cursor at its start (iter)"
-#type taken {tk-field str | tk-size | tk-item num | tk-iter | tk-over over | tk-done};
+#type taken {tk-field str | tk-size | tk-item i64 | tk-iter | tk-over over | tk-done};
 #; "One of the words that an overloaded reference could mean: a
     definition, a constructor, a field that one type has or a built-in
     word; the field of a declared type that has a name; size or
     iter of a tuple (0), a vector (1) or a map (2).  With it goes the name
     the reference is given if it is that one."
-#type cand {cd-bound binding | cd-field dtype str | cd-size num | cd-iter num};
+#type cand {cd-bound binding | cd-field dtype str | cd-size i64 | cd-iter i64};
 #type centry {centry cand str};
 #; "A use of a name that several words have, which is not settled yet:
     its number, the name the reference was given, the word whose definition
@@ -2467,17 +2467,17 @@
     has that shape).  A use that has been settled stays on the list, as
     tk-done, until the list is gone through from before it."
 #type over {
-    o-id : num  o-name : str  o-within : (opt str)  o-cands : (list centry)
+    o-id : i64  o-name : str  o-within : (opt str)  o-cands : (list centry)
     o-eff : eff  o-closed : bool  o-shaped : bool};
 #; "what is known about which word an overloaded reference means: it is
     this candidate; it waits, and these could still fit; none fits; these
     fit and none of them will do; it would be the first of these but for
     the second, which another import brought in and which takes the same"
-#type verdict {v-pick num | v-wait (list num) | v-nofit | v-ambig (list num) | v-clash num num};
+#type verdict {v-pick i64 | v-wait (list i64) | v-nofit | v-ambig (list i64) | v-clash i64 i64};
 #; "the values that laying one stack on another tries, of variables and of
     row variables; the candidate's own variables are those above lo-from;
     and whether a variable of the context was given a value"
-#type loc {lo-vals : (map num typ)  lo-rows : (map num cstk)  lo-from : num  lo-bound : bool};
+#type loc {lo-vals : (map i64 typ)  lo-rows : (map i64 cstk)  lo-from : i64  lo-bound : bool};
 #; "What inference knows of overloaded words: the candidates of each
     reference, by the name it was given; the references that have each word
     as a candidate; the word that each reference turned out to mean; the
@@ -2488,31 +2488,31 @@
     whose definitions the code being inferred is in, the innermost first."
 #type ovs {
     ov-table : (map str (list str))  ov-by : (map str (list str))  ov-res : (map str str)
-    ov-unknown : (map str bool)  ov-blind : (map str bool)  ov-waiting : num
-    ov-floor : (list num)  ov-uses : num  ov-defining : (list str)};
+    ov-unknown : (map str bool)  ov-blind : (map str bool)  ov-waiting : i64
+    ov-floor : (list i64)  ov-uses : i64  ov-defining : (list str)};
 #; "a use of such a word: what is taken, the type it is taken from and the
     type of what is taken"
 #type pend {pend taken typ typ};
 #; "what a name stands for: its type (for a word, its effect), whether it
     is a word, the variables it is polymorphic in, whether its type may have
     free variables, and a number by which to tell whether it was used"
-#type binding {binding typ bool (list num) bool num};
+#type binding {binding typ bool (list i64) bool i64};
 #; "what inference knows: how many variables there are, what the value and
     the row variables stand for, the bindings that were used, the field uses
     not yet settled, the words whose types are found but whose binders
     have not been reached, and the bounds on the types worked out from a
     guess"
 #type tc {
-    tc-count : num  tc-vsub : (map num typ)  tc-rsub : (map num cstk)
-    tc-used : (map num bool)  tc-pending : (list pend)  tc-solved : (map str (opt binding))
+    tc-count : i64  tc-vsub : (map i64 typ)  tc-rsub : (map i64 cstk)
+    tc-used : (map i64 bool)  tc-pending : (list pend)  tc-solved : (map str (opt binding))
     tc-guess : guess  tc-age : age  tc-top : top  tc-ov : ovs};
 #; "The program's own line (see own-word): the stack that a program starts
     with (below zero before its first word has been met), the stack that
     each statement outside all brackets left with the names that the
     statement binds, the latest first, and the new name of main, if the
     program has one to call."
-#type top {tp-ground : num  tp-marks : (list mk)  tp-entry : (opt str)};
-#type mk {mk num str};
+#type top {tp-ground : i64  tp-marks : (list mk)  tp-entry : (opt str)};
+#type mk {mk i64 str};
 #; "The recursive words that are being inferred with a guess that a pass
     came up with (their names; none: the empty string), how many types one
     type may be made of meanwhile, and how many steps the matching of two
@@ -2526,7 +2526,7 @@
     be inferred, and a type too big is taken as the sign of it.  Most of
     such a type is in the values of its variables, so a type is measured
     (fits) before it is copied or looked through for its variables."
-#type guess {g-stuck : str  g-most : num  g-steps : num};
+#type guess {g-stuck : str  g-most : i64  g-steps : i64};
 #; "High stacks.  Code that leaves n values is n pieces of code, the effect
     of each joined to the effect of those before it: what is left of their
     stack becomes the value of the row variable of the piece.  Looking for
@@ -2538,7 +2538,7 @@
     a value in which a greater one is free, since it was last put back to
     never.  (typechecker.rs, High stacks; there the values of the old
     variables given since are looked through as well.)"
-#type age {a-oldest : num  a-since : num};
+#type age {a-oldest : i64  a-since : i64};
 \never [1000000000000000000];
 
 \tc-fresh [st ->
@@ -2571,7 +2571,7 @@
 
 #; "a copy of a type with the values of variables put in, and the
     variables in the two tables (of value variables, of rows) replaced"
-#type cmap {cmap (map num typ) (map num num)};
+#type cmap {cmap (map i64 typ) (map i64 i64)};
 \no-map [cmap #{} #{}];
 \copy [t m st -> #match {
     c-var [v -> #match {cmap [mv mr -> get-or v (c-var v) mv]} m]
@@ -2652,8 +2652,8 @@
     stack are gone through from the top down or, if up, from the bottom up,
     which is the order they are shown in"
 #; "(as they are met: the set of those met and the list of them)"
-#type qk {qk num bool};
-#type qord {qord (map num bool) (list qk)};
+#type qk {qk i64 bool};
+#type qord {qord (map i64 bool) (list qk)};
 \qk-num [#match {qk [n r -> n]}];
 \qk-row [#match {qk [n r -> r]}];
 \qo-note [n isrow vars o -> #match {qord [seen order ->
@@ -2687,7 +2687,7 @@
     In the syntax of the source, with the variables named in the order they
     are met: rows R S T, value types 'a 'b 'c."
 
-#type namer {namer (map num str) num num};
+#type namer {namer (map i64 str) i64 i64};
 \new-namer [namer #{} 0 0];
 \nm-name [k isrow nm -> #match {namer [names rows vals -> #match {
     some [s -> s nm]
@@ -2754,7 +2754,7 @@
   | j-top cstk cstk
   | j-rest-top cstk cstk
   | j-poly typ typ
-  | j-polyend typ typ (list num)};
+  | j-polyend typ typ (list i64)};
 #type sres {s-ok tc | s-err str tc};
 
 #; "one more step of a matching, while the type of a recursive word is a
@@ -2993,12 +2993,12 @@
     has.  Of a constructor: the number of its type and the types of its
     fields."
 
-#type dtype {dtype str (list num) (list str) (map str typ)};
-#type cfields {cfields num (list typ)};
-#type partial {partial str num};
+#type dtype {dtype str (list i64) (list str) (map str typ)};
+#type cfields {cfields i64 (list typ)};
+#type partial {partial str i64};
 #type dinfo {
-    di-types : (map num dtype)  di-numbers : (map str num)  di-ctors : (map str cfields)
-    di-shared : (map str (list num))  di-partial : (map str partial)};
+    di-types : (map i64 dtype)  di-numbers : (map str i64)  di-ctors : (map str cfields)
+    di-shared : (map str (list i64))  di-partial : (map str partial)};
 #; "the names in scope, the bindings among them whose types may have free
     variables, and the declared types"
 #type env {e-table : (map str binding)  e-open : (list binding)  e-di : dinfo};
@@ -3021,11 +3021,13 @@
     the foralls around it (a map)."
 
 \named [name nargs di ->
-    \builtin or = name "num" or = name "str" = name "bool";
+    \builtin or = name "i64" or = name "str" = name "bool";
     #; "(a tuple is of any number of types)"
     \params if builtin [0] [if = name "tuple" [nargs] [if = name "vec" [1] [if or = name "map" = name "cursor" [2] [#match {
         some [number -> len dt-params type-of number di]
-      | none [type-error "Unknown type: %s" written name]} find name di.di-numbers]]]];
+      | none [if = name "num"
+            [type-error "Unknown type: num (the type that was num is i64: tools/numtypes.py rewrites a program)"]
+            [type-error "Unknown type: %s" written name]]} find name di.di-numbers]]]];
     if = nargs params [not builtin] [
         type-error "The type %s takes %s, and is given %d" name
             (if = params 0 ["no arguments"] [if = params 1 ["1 argument"] ["%d arguments" params]])
@@ -3083,7 +3085,7 @@
 
 \b-word [inrow intop outrow outtop qs -> binding (c-func (cstk inrow intop) (cstk outrow outtop)) #t qs #f 0];
 \builtin-table [
-    \num c-atom "num";
+    \num c-atom "i64";
     \bool c-atom "bool";
     \string c-atom "str";
     \branch c-func (cstk 1 nil) (cstk 2 nil);
@@ -3266,7 +3268,7 @@
         (if = coll 2 [(c-app "map" cons (c-var k) cons (c-var v) nil) st2]
         [if = coll 1 [(c-app "vec" cons (c-var v) nil) st2]
         [fresh-vars (tuple-items top) st2; \items; \st3; (c-app "tuple" items) st3]]); \from; \st4;
-        cand-one from (c-atom "num") row st4]
+        cand-one from (c-atom "i64") row st4]
   | cd-iter [coll ->
         tc-fresh st; \k; \st1;
         tc-fresh st1; \v; \st2;
@@ -3274,7 +3276,7 @@
             [cand-one (c-app "map" cons (c-var k) cons (c-var v) nil)
                 (c-app "cursor" cons (c-var k) cons (c-var v) nil) row st2]
             [cand-one (c-app "vec" cons (c-var v) nil)
-                (c-app "cursor" cons (c-atom "num") cons (c-var v) nil) row st2]]} c];
+                (c-app "cursor" cons (c-atom "i64") cons (c-var v) nil) row st2]]} c];
 
 #; "Laying one stack on another: can two stacks be made the same, and does
     that take giving values to variables of the first, the context, or only
@@ -3550,7 +3552,7 @@
 \put-nth [i x -> #match {
     nil [nil]
   | cons [h t -> if = i 0 [cons x t] [cons h put-nth (- i 1) x t]]}];
-\done-pend [pend tk-done (c-atom "num") c-atom "num"];
+\done-pend [pend tk-done (c-atom "i64") c-atom "i64"];
 
 #; "the use o means its candidate k"
 \commit [o k st -> #match {centry [c name ->
@@ -3773,7 +3775,7 @@
             \o over st5.tc-ov.ov-uses w
                 (#match {nil [none] | cons [d t -> some d]} st5.tc-ov.ov-defining) cands e #f shaped;
             e ov-used set-pending
-                (append st5.tc-pending cons (pend (tk-over o) (c-func (cstk row ins) out) c-atom "num") nil) st5]
+                (append st5.tc-pending cons (pend (tk-over o) (c-func (cstk row ins) out) c-atom "i64") nil) st5]
     } type]];
 
 #; "The program's main, where several words are called main.  A program
@@ -3846,7 +3848,7 @@
 
 \kinds-to-types [#match {
     nil [nil]
-  | cons [k t -> cons (c-atom if = k 0 ["num"] ["str"]) kinds-to-types t]}];
+  | cons [k t -> cons (c-atom if = k 0 ["i64"] ["str"]) kinds-to-types t]}];
 \format-effect [s st -> #match {fmt [plain args ->
     tc-fresh st; \r; \st2;
     (eff (cstk r kinds-to-types args) (cstk r cons (c-atom "str") nil)) st2]} fmt-parse s];
@@ -3891,7 +3893,7 @@
     number on top of whatever else it leaves (rest: any stack)?  If so it
     is the program's main; if not it is a word like any other.  The call is
     inferred as any other call is, so
-    a main whose type is not as general as (U num (vec str) -> V num) but
+    a main whose type is not as general as (U i64 (vec str) -> V i64) but
     can be made to fit where it is called is called.  (When words of one
     name and different types can stand side by side, it is this call that
     will choose among the words called main.)"
@@ -3901,7 +3903,7 @@
             the empty stack)"
         if empty stack-items sprune (cstk ground nil) st2 [some st2] [none]]
   | s-err [msg st2 -> none]
-  } solve (cons (j-stacks out (cstk rest cons (c-atom "num") nil) #t) nil) first-step st];
+  } solve (cons (j-stacks out (cstk rest cons (c-atom "i64") nil) #t) nil) first-step st];
 \find-main [name en st -> #match {
     none [st]
   | some [b -> #match {binding [type word qs varies id ->
@@ -3911,7 +3913,7 @@
             tc-fresh st0; \rest; \st1;
             #match {
                 c-func [a b ->
-                    \given cstk ground cons (c-app "vec" cons (c-atom "str") nil) cons (c-atom "num") nil;
+                    \given cstk ground cons (c-app "vec" cons (c-atom "str") nil) cons (c-atom "i64") nil;
                     #match {
                         some [st3 -> \t st3.tc-top; set-top (top t.tp-ground t.tp-marks some name) st3]
                       | none [st1]
@@ -3991,7 +3993,7 @@
             if starts-with 58 w [own-word w en st] [
             #; "the built-in words that have no one type: a variable, a
                 constructor or a field of the same name is found first"
-            if = w "size" [takes tk-size (c-atom "num") st]
+            if = w "size" [takes tk-size (c-atom "i64") st]
             [if = w "iter" [
                 tc-fresh st; \k; \st1;
                 tc-fresh st1; \v; \st2;
@@ -4107,7 +4109,7 @@
             overloaded w type (st.tc-ov.ov-table.get w) en st; \e; \st2;
             declared-opt e type #t en st2
         ] [leaf-word w en st; \e; \runs; \st2; declared-opt e type runs en st2]]
-  | n-num [v type -> produce (c-atom "num") st; \e; \st2; declared-opt e type #f en st2]
+  | n-num [v type -> produce (c-atom "i64") st; \e; \st2; declared-opt e type #f en st2]
   | n-str [s type -> produce (c-atom "str") st; \e; \st2; declared-opt e type #f en st2]
   | n-fmt [s type -> format-effect s st; \e; \st2; declared-opt e type #t en st2]
   | n-seq [kind l r ->
@@ -4197,7 +4199,7 @@
   | tk-iter [#match {
         #; "(the keys of a vector are its positions)"
         c-app [name args ->
-            if = name "vec" [relate (c-app "cursor" cons (c-atom "num") args) to #t st]
+            if = name "vec" [relate (c-app "cursor" cons (c-atom "i64") args) to #t st]
             [if = name "map" [relate (c-app "cursor" args) to #t st]
                [type-error "iter: %s is not a vector or a map" show from st]]]
       | #else [x -> type-error "iter: %s is not a vector or a map" show from st]} vprune from st]
@@ -4390,8 +4392,8 @@
 
 #; "strongly connected components, each after the ones it leads to"
 #type scc {
-    sc-index : (map num num)  sc-low : (map num num)  sc-on : (map num bool)  sc-stack : (list num)
-    sc-count : num  sc-out : (list (list num))};
+    sc-index : (map i64 i64)  sc-low : (map i64 i64)  sc-on : (map i64 bool)  sc-stack : (list i64)
+    sc-count : i64  sc-out : (list (list i64))};
 \num-of [k m -> get-or k -1 m];
 \set-low [v x s -> scc s.sc-index (s.sc-low.put v x) s.sc-on s.sc-stack s.sc-count s.sc-out];
 \scc-visit [v deps s ->
@@ -4420,7 +4422,7 @@
 #; "What is assumed of a word while the quotes of its set are inferred: a
     declared type, which is a signature (the flag), or a guess; the
     variables it is polymorphic in and the effect."
-#type assume {assume bool (list num) cstk cstk};
+#type assume {assume bool (list i64) cstk cstk};
 \init-assumed [ms en st -> #match {
     nil [nil st]
   | cons [m t -> #match {member [name type qargs qbody ->
@@ -4638,16 +4640,16 @@
 
 #type var {var str bool};
 #type flat {
-    f-word str | f-num num | f-str str | f-fmt str
+    f-word str | f-num i64 | f-str str | f-fmt str
   | f-pop var
-  | f-func (list var) (list num) (opt num) (list flat)
+  | f-func (list var) (list i64) (opt i64) (list flat)
   | f-match (list farm)
-  | f-mark | f-collect num};
+  | f-mark | f-collect i64};
 #type farm {farm (opt str) (list flat)};
 
 #; "which function binds each variable, and the variables that their own
     function refers to and that a function inside it does"
-#type fstate {fs-owner : (map str num)  fs-loc : (map str bool)  fs-cap : (map str bool)};
+#type fstate {fs-owner : (map str i64)  fs-loc : (map str bool)  fs-cap : (map str bool)};
 
 \to-var [#match {bnd [name type -> var name is-some type]}];
 \var-name [#match {var [name w -> name]}];
@@ -4735,13 +4737,13 @@
 #; "---------------------------------------------------------------- instructions
     (program.rs)"
 
-#type dst {d-stack | d-reg num | d-var num | d-none};
+#type dst {d-stack | d-reg i64 | d-var i64 | d-none};
 #; "an argument: none, a number, a string, a register, a variable of an
     environment so many links up, or an object of the initialised values"
-#type arg {a-none | a-num num | a-str str | a-reg num | a-disp num num | a-obj num};
+#type arg {a-none | a-num i64 | a-str str | a-reg i64 | a-disp i64 i64 | a-obj i64};
 #type ins {ins dst str arg arg};
 #; "a quotation: registers, captured variables, links to skip, code"
-#type quot {quot num num num (list ins)};
+#type quot {quot i64 i64 i64 (list ins)};
 
 \b64-char [v -> "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".char-at v];
 \utf8 [s i acc ->
@@ -4827,19 +4829,19 @@
     it is captured, its index there or among the registers, whether it is a
     word, whether it is captured, and the function that binds it."
 
-#type rec {rec num num bool bool num};
+#type rec {rec i64 i64 bool bool i64};
 
 #; "what the whole program shares: the variables, the finished quotations
     (the last first) and how many there are, how many functions have been
     begun, and the code of the built-in words"
 #type cstate {
-    cs-sym : (map str rec)  cs-quots : (list quot)  cs-done : num  cs-begun : num
+    cs-sym : (map str rec)  cs-quots : (list quot)  cs-done : i64  cs-begun : i64
     cs-ops : (map str (list ins))};
 #; "the function whose code is being generated: the depth of the
     environment of its frame, the depth of the one that holds its captured
     variables, its number, and those depths for it and the functions around
     it, the innermost first"
-#type ctx {cx-depth : num  cx-level : num  cx-id : num  cx-levels : (list num)};
+#type ctx {cx-depth : i64  cx-level : i64  cx-id : i64  cx-levels : (list i64)};
 
 \var-arg [depth -> #match {rec [level index word captured owner ->
     if captured [
@@ -4971,7 +4973,7 @@
           | #else [x -> stop]} f]
       | nil [stop]} body] [stop]];
 #; "the code of each arm, the last instruction first, and its length"
-#type armcode {armcode (list ins) num};
+#type armcode {armcode (list ins) i64};
 \gen-arms [arms cx d popped st -> #match {
     nil [nil popped st]
   | cons [a t -> #match {farm [ctor body ->
@@ -5014,7 +5016,7 @@
 #; "A push that is popped straight away becomes a move.  A pop that a jump
     leads to is left alone, and the jumps over a place where two
     instructions became one or none are shortened to match."
-#type kept {kept num ins};
+#type kept {kept i64 ins};
 \jump-offset [#match {ins [d op a1 a2 ->
     if = op "jmp" [#match {a-num [n -> some n] | #else [x -> none]} a1]
     [if = op "jz" [#match {a-num [n -> some n] | #else [x -> none]} a2] [none]]]}];
@@ -5081,16 +5083,16 @@
     bare."
 
 #type val {
-    v-none | v-int num | v-str str | v-quot num | v-clos num num
-  | v-data num num (list val) num
-  | v-group num (map num val) num
-  | v-map (map val val) num
-  | v-cursor num val place};
-#type place {p-items (cursor num val) | p-pairs (cursor val val)};
+    v-none | v-int i64 | v-str str | v-quot i64 | v-clos i64 i64
+  | v-data i64 i64 (list val) i64
+  | v-group i64 (map i64 val) i64
+  | v-map (map val val) i64
+  | v-cursor i64 val place};
+#type place {p-items (cursor i64 val) | p-pairs (cursor val val)};
 #; "an environment: its access link, how many links it is from the global
     one (which is number 0 and holds the quotations), how many variables
     it has, and the ones that have been bound"
-#type xenv {xenv num num num (map num val)};
+#type xenv {xenv i64 i64 i64 (map i64 val)};
 #; "The instructions as the machine has them: what each does is one of
     these, so that it is found in one step and not by its name."
 #type xop {
@@ -5099,32 +5101,32 @@
   | o-len | o-char | o-fail | o-slice | o-mark | o-tup | o-vec | o-map | o-at | o-key | o-has | o-put
   | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file | o-keep | o-kept | o-native};
 #type xins {xins dst xop arg arg};
-#type xquot {xquot num num num (list xins)};
+#type xquot {xquot i64 i64 i64 (list xins)};
 #; "a call that is under way: the code still to run, the registers and
     the environment"
-#type xframe {xframe (list xins) (map num val) num};
+#type xframe {xframe (list xins) (map i64 val) i64};
 #; "the environments by number, and the number of the one made last; the
     calls under way; for each literal under way the stack that was there
     when it began; the mark given last; and how many environments there
     may be before those that nothing can reach any more are let go"
 #type mach {
-    x-envs : (map num xenv)  x-made : num  x-frames : (list xframe)  x-marks : (list (list val))
-    x-mark : num  x-limit : num};
+    x-envs : (map i64 xenv)  x-made : i64  x-frames : (list xframe)  x-marks : (list (list val))
+    x-mark : i64  x-limit : i64};
 #; "the closures found in values, and the marks of the values that have
     been gone through"
-#type xfind {f-found : (list val)  f-seen : (map num bool)};
+#type xfind {f-found : (list val)  f-seen : (map i64 bool)};
 #; "code that can still run when the initialisation is over: a
     quotation, how many environments that are not made yet it runs below
     one that is, and that one"
-#type xrun {xrun num num num};
+#type xrun {xrun i64 i64 i64};
 #; "the variables that such code refers to, by environment and place,
     with their values; the code that has been looked through; and the
     marks of the values that have been"
 #type xreach {
-    r-kept : (map num (map num val))  r-run : (map (tuple num num num) bool)  r-seen : (map num bool)};
+    r-kept : (map i64 (map i64 val))  r-run : (map (tuple i64 i64 i64) bool)  r-seen : (map i64 bool)};
 #; "the program: its quotations and constructors by number, and the
     numbers of the names of fields"
-#type xprog {x-quots : (map num xquot)  x-ctors : (map num cinfo)  x-names : (map str num)};
+#type xprog {x-quots : (map i64 xquot)  x-ctors : (map i64 cinfo)  x-names : (map str i64)};
 
 \x-stop [fail "Initialisation error: %s"];
 \x-bad [internal "the machine was given a value of the wrong kind"];
@@ -5603,15 +5605,15 @@
     An object: a closure, whose quotation will have another number when
     those that cannot be called are gone, or a line as it is printed."
 
-#type obj {w-clos num num | w-line str};
+#type obj {w-clos i64 i64 | w-line str};
 #; "the number of the object that the value with a mark became, the
     number of the object that is a line, how many objects there are, the
     objects (the last first), the line of each environment, the
     environments that have been begun, and the quotations that the
     closures are of"
 #type shot {
-    s-seen : (map num num)  s-lines : (map str num)  s-count : num  s-objs : (list obj)
-    s-envs : (map num str)  s-begun : (map num bool)  s-quots : (map num bool)};
+    s-seen : (map i64 i64)  s-lines : (map str i64)  s-count : i64  s-objs : (list obj)
+    s-envs : (map i64 str)  s-begun : (map i64 bool)  s-quots : (map i64 bool)};
 
 #; "one string of many, without making a longer one for each"
 \x-halved [#match {
@@ -6606,7 +6608,7 @@
 
     The name of the input is where the files that the program imports are
     looked for from (not if it is -, the standard input)."
-#type cli {cl-frag : bool  cl-ll : bool  cl-obj : bool  cl-level : num  cl-out : (opt str)};
+#type cli {cl-frag : bool  cl-ll : bool  cl-obj : bool  cl-level : i64  cl-out : (opt str)};
 \bad-usage [fail "usage: parlesc program.par [--fragment] [--llvm]\n       parlesc program.par [--fragment] [-O0|-O1|-O2|-O3] [-c] -o program"];
 \level-of [a -> if = a "-O0" [0] [if = a "-O1" [1] [if = a "-O2" [2] [if = a "-O3" [3] [-1]]]]];
 \options [argv i argc o ->

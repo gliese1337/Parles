@@ -2,8 +2,8 @@
 //! the passes that need it.
 //!
 //! ```text
-//! #type point {x : num  y : num};
-//! #type shape {circle r : num | rect w : num h : num | empty};
+//! #type point {x : i64  y : i64};
+//! #type shape {circle r : i64 | rect w : i64 h : i64 | empty};
 //! #type (list 'a) {nil | cons 'a (list 'a)};
 //! ```
 //!
@@ -27,11 +27,11 @@ use std::collections::HashMap;
 pub const RESERVED: [&str; 4] = ["#type", "#struct", "#match", "#else"];
 
 /// The types that are built in.
-pub const BUILTIN_TYPES: [&str; 3] = ["num", "str", "bool"];
+pub const BUILTIN_TYPES: [&str; 3] = ["i64", "str", "bool"];
 
 /// The built-in types that are written with types as arguments, as a
-/// declared type with parameters is, and how many each takes: `(vec num)`,
-/// `(map str num)`, `(cursor str num)`, and `(tuple num str ...)`, which
+/// declared type with parameters is, and how many each takes: `(vec i64)`,
+/// `(map str i64)`, `(cursor str i64)`, and `(tuple i64 str ...)`, which
 /// takes any number (and is written `tuple` with none).
 pub const BUILTIN_APPS: [(&str, Option<usize>); 4] =
     [("tuple", None), ("vec", Some(1)), ("map", Some(2)), ("cursor", Some(2))];

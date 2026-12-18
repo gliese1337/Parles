@@ -1,6 +1,6 @@
 #; "A word with a declared type can be used before its definition, but not called before it:
     step is called here while limit is being worked out, two statements before step exists."
-#type step : (A num -> A num);
+#type step : (A i64 -> A i64);
 \walk [n -> if > n 20 [n] [walk step n]];
 \limit walk 0;
 \step [+ 7];

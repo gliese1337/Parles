@@ -1,4 +1,4 @@
-\a : num + 1 2 "hi" 4;
+\a : i64 + 1 2 "hi" 4;
 { b : str -> print b};
 if < 1 a
 	[print "true"]

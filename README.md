@@ -13,12 +13,12 @@ Parentheses in Parles also delimit variable scopes. If you want to mark off scop
 
 Because of row type inference, there is never any need to declare the arguments to a function. Parles is very big on encouraging point-free style! Sometimes, though, you really need variable names for clarity, if nothing else; thus, all three block types (parens, curly braces, and square brackets) provide syntax for binding arguments to variables on entry to that scope. Observe the following two equivalent definitions of an anonymous function that adds together the quotient and modulus of two numbers:
 
-    [x : num y : num -> + /% x y]
+    [x : i64 y : i64 -> + /% x y]
     [+ /%]
 
-In the first case, the presence of the arrow keyword `->` indicates that everything before it should be interpreted as variable bindings ands type declarations. In the second case, the type system knows how many arguments the sum and divmod operators take, and will automatically construct the appropriate signature for the function. Declaring variables this way also allows you to break out of the absolutely-no-external-dependencies parenthesization rule. Because it requires arguments, `(+ /%)` will not typecheck. `(x : num y : num -> + /% x y)`, however, will. The reasoning here is that, while the language seems to be breaking its own rules by allowing you to make parens take arguments, it's not letting you take any _implicit_ arguments; any arguments to parens must be bound as variables, and we can actually desugar this to
+In the first case, the presence of the arrow keyword `->` indicates that everything before it should be interpreted as variable bindings ands type declarations. In the second case, the type system knows how many arguments the sum and divmod operators take, and will automatically construct the appropriate signature for the function. Declaring variables this way also allows you to break out of the absolutely-no-external-dependencies parenthesization rule. Because it requires arguments, `(+ /%)` will not typecheck. `(x : i64 y : i64 -> + /% x y)`, however, will. The reasoning here is that, while the language seems to be breaking its own rules by allowing you to make parens take arguments, it's not letting you take any _implicit_ arguments; any arguments to parens must be bound as variables, and we can actually desugar this to
 
-    {x : num y : num -> (+ /% x y)}
+    {x : i64 y : i64 -> (+ /% x y)}
 
 These simple examples also demonstrate the ease with which Parles handles multivalue return. There is no need to use destructuring assignment to temporary variables, or `call-with-values`, or any other special construct; the multiple return values of `/%` automatically fill in both argument slots for `+`.
 
@@ -118,7 +118,7 @@ Parles has no special syntax for named functions; named functions are just quote
     \swap : (A any any -> A any any)
     [a : any b : any -> b a]
 
-Function type signatures include an initial row type variable before the input and output types. These are necessary to include in order to indicate constraints on the types of related functions (like the arguments to `if`, described below). A stack is written from the bottom up: the row variable stands for whatever lies under the values that the function is concerned with, the type written next to it is that of the bottom-most of those values, and the type written last is that of the top of the stack. A signature therefore reads in the opposite order to a call and to an argument list, where the first thing written is the last to be pushed and so is on top: a function called as `label 5 "x"`, written `[n : num s : str -> ...]`, takes `(A str num -> ...)`. The type declaration is optional; `\swap [a b -> b a]` is given the same type by inference.
+Function type signatures include an initial row type variable before the input and output types. These are necessary to include in order to indicate constraints on the types of related functions (like the arguments to `if`, described below). A stack is written from the bottom up: the row variable stands for whatever lies under the values that the function is concerned with, the type written next to it is that of the bottom-most of those values, and the type written last is that of the top of the stack. A signature therefore reads in the opposite order to a call and to an argument list, where the first thing written is the last to be pushed and so is on top: a function called as `label 5 "x"`, written `[n : i64 s : str -> ...]`, takes `(A str i64 -> ...)`. The type declaration is optional; `\swap [a b -> b a]` is given the same type by inference.
 
 A name bound directly to a quote like this is a _word_, and behaves exactly like a built-in function such as `print`, `+`, or `/%`: it executes whenever it is referenced, and it is polymorphic, so each reference may use it at different types and at a different stack depth. Thus, passing functions as arguments uniformly requires the use of quoting square brackets (or referencing a function which itself returns a function). We can thus write
 
@@ -174,7 +174,7 @@ When the statements have all run, the program's `main` is called, if it has one.
         print "%d arguments, the first is %s" argc argv.at 0;
         0]
 
-Its type is `(U num (vec str) -> V num)`, or one that this is an instance of. As in C, the first of the arguments is the name the program was run by, and the number that `main` leaves on top is the exit status of the program. Whatever else it leaves, under the number, is not looked at: `\main [argv argc -> print "done"; [argc]; 0]` prints and ends with status 0, and the quotation is forgotten. A word called `main` that cannot be called like that, because it takes something else or does not leave a number on top, is a word like any other, and is not called; neither is a `main` that is a value and not a word, or one defined inside a bracket. A program without a `main` does nothing when it is run, and ends with status 0: its statements were run when it was compiled (see below). A program has one `main`. Other words can be called `main`: one that cannot be called like that is a word like any other, wherever it is defined. But if more than one of the words called `main` that are in scope where the program ends can be called like that, the program is rejected, whether or not one of them takes just what another takes or is the more specific. A value called `main` hides the words before it.
+Its type is `(U i64 (vec str) -> V i64)`, or one that this is an instance of. As in C, the first of the arguments is the name the program was run by, and the number that `main` leaves on top is the exit status of the program. Whatever else it leaves, under the number, is not looked at: `\main [argv argc -> print "done"; [argc]; 0]` prints and ends with status 0, and the quotation is forgotten. A word called `main` that cannot be called like that, because it takes something else or does not leave a number on top, is a word like any other, and is not called; neither is a `main` that is a value and not a word, or one defined inside a bracket. A program without a `main` does nothing when it is run, and ends with status 0: its statements were run when it was compiled (see below). A program has one `main`. Other words can be called `main`: one that cannot be called like that is a word like any other, wherever it is defined. But if more than one of the words called `main` that are in scope where the program ends can be called like that, the program is rejected, whether or not one of them takes just what another takes or is the more specific. A value called `main` hides the words before it.
 
 The statements outside the brackets are the program's _initialisation_, and it is the compiler that runs them. What it writes is not their code but what they made: the values of the names that they bind, and the words that `main` can still call. A compiled program starts at `main`.
 
@@ -199,7 +199,7 @@ Declaring the type of a word
 
 `#type name : type` declares the type of a word that is defined, with `\name [...]`, by one of the statements outside the brackets. Such a word is in scope in the whole program, before its definition as well as after it, whatever is written in between. So words that use each other need not be defined one straight after another:
 
-    #type even : (A num -> A bool);
+    #type even : (A i64 -> A bool);
 
     \odd [n -> if = n 0 [#f] [even - n 1]];
     \limit 10;
@@ -211,7 +211,7 @@ A name is declared once, and the word is defined exactly once outside the bracke
 
 Being in scope is not the same as having run. A declared word can be referred to anywhere, but like every variable it has no value until its definition has been reached, and calling it before then is an error, which the compiler finds when it runs the statements (`Initialisation error: a word was called before its definition was reached`):
 
-    #type step : (A num -> A num);
+    #type step : (A i64 -> A i64);
     \walk [n -> if > n 20 [n] [walk step n]];
     \limit walk 0;      _error: step is two statements further on_
     \step [+ 7];
@@ -232,10 +232,10 @@ A declaration on a word is a signature. The quote must really be as general as t
 
 A type can also be declared for a piece of code where it is used, by writing `: type` after it. The code is the one thing before the colon: a word, a number, a string, a bracketed scope or a method call. Such a declaration is checked, and an error if the code does not have the type:
 
-    + 1 (* 2 3) : num
-    "five" : num                    _error_
-    dup : (A num -> A num num) 1    dup _, used on a number_
-    [+ 1] : (A num -> A num)
+    + 1 (* 2 3) : i64
+    "five" : i64                    _error_
+    dup : (A i64 -> A i64 i64) 1    dup _, used on a number_
+    [+ 1] : (A i64 -> A i64)
 
 A type that is not a function type says what the code leaves: exactly one value of that type, with nothing taken from the stack. A function type is the type of the function, which for code that runs where it is written (a word like `dup`, a block, a method call) is its stack effect, and for a quote, or a variable that holds a function, is the type of that value. The variables of such a declaration stand for whatever fits, so it can say less than is known (`x : any`) but not something false.
 
@@ -249,7 +249,7 @@ Whether a variable is a word or a plain value is decided by how it is written, n
 
 An argument has one type throughout the body that receives it. That is enough for `twice`, but not for a function that uses its argument at two different stack depths or at two different types. For that, declare the argument with `forall`, which makes it a polymorphic word inside the body:
 
-    \ap [f : (forall A . A num -> A num) -> f 1 f 2 3]
+    \ap [f : (forall A . A i64 -> A i64) -> f 1 f 2 3]
     \each [f : (forall A 'x . A 'x -> A 'x 'x) -> f 1 f "one"]
 
     ap [+ 1]
@@ -257,14 +257,14 @@ An argument has one type throughout the body that receives it. That is enough fo
 
 The caller must then supply a function that is at least that polymorphic. `ap [+ 1]` and `each [x -> x x]` are accepted; `ap [print]` and `each [x -> x 1]` are not. The function has to be supplied as a quote, either a literal or a quote around a polymorphic word (`ap [inc]`), and passed directly: once a quote has been stored in a plain variable or moved by `swap` or `dup` it has a single type and is no longer accepted.
 
-The words `∀` and `→` are other ways to write `forall` and `->`, anywhere those can be written: `\ap [f : (∀ A . A num → A num) → f 1 f 2 3]`. Like `->`, each has to stand alone as a word; inside a longer word (`x→`) they are ordinary characters.
+The words `∀` and `→` are other ways to write `forall` and `->`, anywhere those can be written: `\ap [f : (∀ A . A i64 → A i64) → f 1 f 2 3]`. Like `->`, each has to stand alone as a word; inside a longer word (`x→`) they are ordinary characters.
 
 Control Structures
 =====
 
 Parles uses quotes (with `[`square brackets`]`) for all delayed or skipped computation, not just producing anonymous functions. The `if` structure, for example, is implemented as a polymorphic function of three arguments: a boolean, a "then" quote, and an "else" quote.
 
-    [hour : num ->
+    [hour : i64 ->
         if hour < 12 [
             print "Good Morning"
         ] [
@@ -299,7 +299,7 @@ String literals use `printf` syntax. A literal with no directives in it is a `st
     print "%d + %d = %d" 1 2 + 1 2;
     print "%-8s|%5d|" "total" 42
 
-The arguments are written after the string in the order of the directives, like the arguments of any other call. The type of `"%s has %d items"` is `(A num str -> A str)`. As far as the type system is concerned such a literal is a word, like `+`: it runs where it is written, and to pass the formatter itself as a function it has to be quoted.
+The arguments are written after the string in the order of the directives, like the arguments of any other call. The type of `"%s has %d items"` is `(A i64 str -> A str)`. As far as the type system is concerned such a literal is a word, like `+`: it runs where it is written, and to pass the formatter itself as a function it has to be quoted.
 
     \describe ["%s has %d items"];
     describe "list" 3
@@ -308,10 +308,10 @@ A directive is `%[flags][width][.precision]conversion`.
 
 | Conversion | Argument | Result |
 |------------|----------|--------|
-| `d`, `i`   | `num`    | decimal |
-| `x`, `X`   | `num`    | hexadecimal (two's complement, 64 bits) |
-| `o`        | `num`    | octal (likewise) |
-| `c`        | `num`    | the character with that code point |
+| `d`, `i`   | `i64`    | decimal |
+| `x`, `X`   | `i64`    | hexadecimal (two's complement, 64 bits) |
+| `o`        | `i64`    | octal (likewise) |
+| `c`        | `i64`    | the character with that code point |
 | `s`        | `str`    | the string |
 
 `%%` is a percent sign. The flags are `-` (pad on the right instead of the left), `0` (pad a number with zeros), `+` and space (the sign of a positive `%d`), and `#` (`0x`, `0X` or `0` in front of `%x`, `%X` or `%o`). The width is the least number of characters produced. The precision is the least number of digits of a number, or the greatest number of characters taken from a string. A width or precision of `*` is not supported, and anything else after a `%` is an error, so a literal percent sign must always be doubled.
@@ -324,11 +324,11 @@ Input, Parts of Strings, and Stopping
     \src read;
     print "%d characters, the first is %c" src.length src.char-at 0
 
-Their types are `(A -> A str)`, `(A str -> A num)` and `(A num str -> A num)`. A position that is not in the string stops the program. Since `and` and `or` run both of their arguments, the test for the end of a string has to be an `if`:
+Their types are `(A -> A str)`, `(A str -> A i64)` and `(A i64 str -> A i64)`. A position that is not in the string stops the program. Since `and` and `or` run both of their arguments, the test for the end of a string has to be an `if`:
 
     \at [i -> if < i src.length [src.char-at i] [-1]];
 
-`slice` is the part of a string from one position up to, and not including, another: `slice "hello, world" 7 12`, or `"hello, world".slice 7 12`, is `"world"`. Its type is `(A num num str -> A str)`. The second position may be the length of the string, and the two may be the same, which gives the empty string; any other positions that are not in the string, or are the wrong way round, stop the program.
+`slice` is the part of a string from one position up to, and not including, another: `slice "hello, world" 7 12`, or `"hello, world".slice 7 12`, is `"world"`. Its type is `(A i64 i64 str -> A str)`. The second position may be the length of the string, and the two may be the same, which gives the empty string; any other positions that are not in the string, or are the wrong way round, stop the program.
 
     \word [s from to -> if < to s.length [s.slice from to] [s.slice from s.length]]
 
@@ -343,22 +343,22 @@ Declared Types
 
 A program can declare types of its own. A declaration is a statement that begins with `#type`, and gives the type one or more _constructors_, each with its _fields_:
 
-    #type point {x : num  y : num};
-    #type shape {circle r : num | rect w : num h : num | empty};
+    #type point {x : i64  y : i64};
+    #type shape {circle r : i64 | rect w : i64 h : i64 | empty};
     #type (list 'a) {nil | cons 'a (list 'a)};
 
 The constructors are separated by `|`. The first word of each is its name, and after it come its fields, each a type, or a name and a type as in an argument list. If the braces hold named fields and no constructor name, as in `point`, the type is a struct: it has one constructor, called as the type is.
 
-A type can have parameters, written `'a`, `'b`, and so on; it is then written in brackets wherever it is used, with a type for each parameter: `(list num)`, `(list (list str))`. A declaration may refer to itself, and to types declared before or after it.
+A type can have parameters, written `'a`, `'b`, and so on; it is then written in brackets wherever it is used, with a type for each parameter: `(list i64)`, `(list (list str))`. A declaration may refer to itself, and to types declared before or after it.
 
 Declarations stand outside all brackets. They can be written anywhere in the program, between statements, and count for the whole of it. (`#type name : type`, with a colon after the name, declares not a type but the type of a word: see "Declaring the type of a word" above.) Declaring a type runs no code, so a declaration between two definitions does not keep them from being mutually recursive.
 
-Every name written as a type must be `num`, `str`, `bool` or a declared type; anything else is an error, in a declaration and in every other place a type can be written.
+Every name written as a type must be `i64`, `str`, `bool` or a declared type; anything else is an error, in a declaration and in every other place a type can be written.
 
 A constructor is a word, like `+`. It takes its fields as arguments, in the order they were declared, and leaves the value:
 
     rect 3 4            _a_ shape
-    cons 1 cons 2 nil   _a_ (list num)
+    cons 1 cons 2 nil   _a_ (list i64)
     [cons]              _a function:_ (A (list 'a) 'a -> A (list 'a))
 
 The values of declared types cannot be changed. The stack that a program leaves shows them as they would be written with brackets around each: `(cons 1 (cons 2 nil))`.
@@ -389,7 +389,7 @@ A field of only some constructors of its type, like `r` above, is not a word. To
 
 Several types may have a field of the same name. The word is then the field of whichever type the value has:
 
-    #type size {x : num  y : num};
+    #type size {x : i64  y : i64};
     + x point 1 2 x size 3 4
 
 Which type that is must follow from the rest of the program. Usually it does. Where it does not, as in a function that is never applied to anything, the compiler says so, and the argument needs a declared type:
@@ -438,9 +438,9 @@ Tuples, Vectors and Maps
 
 Three kinds of value are built in and have literals. Each literal is a bracket with a `#` straight before it, and holds code: the code is run, and everything it leaves on the stack is taken off again and made into one value.
 
-    #(1 "one" #t)           _a tuple:_ (tuple num str bool)
-    #[1 2 3]                _a vector:_ (vec num)
-    #{"one" 1 "two" 2}      _a map:_ (map str num)
+    #(1 "one" #t)           _a tuple:_ (tuple i64 str bool)
+    #[1 2 3]                _a vector:_ (vec i64)
+    #{"one" 1 "two" 2}      _a map:_ (map str i64)
 
 A _tuple_ holds what the code leaves, whatever it is: its type says how many values there are and the type of each. A _vector_ holds any number of values of one type. A _map_ holds keys and the values they stand for: the code leaves a key, its value, the next key, its value, and so on, all the keys of one type and all the values of one type.
 
@@ -449,22 +449,22 @@ The contents are code like any other, so the values can be worked out, and what 
     #[+ 1 2 * 3 4]                      _is_ #[3 12]
     #(/% 17 5)                          _is_ #(3 2)
     \k "key"; #{k 1 "%s2" k 2}          _is_ #{"key" 1 "key2" 2}
-    #[#(1 "a") #(2 "b")]                _a_ (vec (tuple num str))
+    #[#(1 "a") #(2 "b")]                _a_ (vec (tuple i64 str))
 
 The values are in the order in which they are written, which is the order of the stack from the top down: the first value of `#[1 2 3]` is 1. (As everywhere, a `;` inside the brackets moves what is before it to the end.)
 
 Like parentheses, the brackets of a literal keep the code inside from taking anything from the stack outside: `#(+ 1)` is an error. Unlike parentheses they cannot bind arguments: a `->` directly inside them is an error. And how many values the code leaves has to be known where the literal is written: it is part of the type of a tuple, and decides whether a map has a value for every key (`#{1 2 3}` is an error). It usually is known. Where it is not, the compiler says so and a type has to be declared for the code that leaves the values. That happens for a function whose type is not known (`[f -> #(call f)]`), and for a recursive word without a declared type that is called inside a literal in its own definition:
 
-    [f : (A -> A num num) -> #(f)]
+    [f : (A -> A i64 i64) -> #(f)]
     \f [n -> if = n 0 [0] [drop #(f - n 1) n]]             _error: how many does_ f _leave?_
-    \f : (A num -> A num) [n -> if = n 0 [0] [drop #(f - n 1) n]]
+    \f : (A i64 -> A i64) [n -> if = n 0 [0] [drop #(f - n 1) n]]
 
-The empty literals are `#()`, `#[]` and `#{}`. The last two fit any type of item, so a word can stand for them at several types: after `\none [#[]]`, `none` is a `(vec num)` in one place and a `(vec str)` in another.
+The empty literals are `#()`, `#[]` and `#{}`. The last two fit any type of item, so a word can stand for them at several types: after `\none [#[]]`, `none` is a `(vec i64)` in one place and a `(vec str)` in another.
 
-The types are written like declared types with parameters: `(vec num)`, `(map str (vec num))`, and `(tuple num str)` with a type for each value, or `tuple` alone for the empty tuple. `tuple`, `vec` and `map` cannot be declared as types with `#type` (as words they are free: `\map [...]` is fine).
+The types are written like declared types with parameters: `(vec i64)`, `(map str (vec i64))`, and `(tuple i64 str)` with a type for each value, or `tuple` alone for the empty tuple. `tuple`, `vec` and `map` cannot be declared as types with `#type` (as words they are free: `\map [...]` is fine).
 
-    \names : (map num str) #{1 "one" 2 "two"};
-    \first [p : (tuple num str) -> p]
+    \names : (map i64 str) #{1 "one" 2 "two"};
+    \first [p : (tuple i64 str) -> p]
 
 A value in a literal is a plain value, as it is in a variable: a quote in one has a single type (see "Function Arguments").
 
@@ -483,7 +483,7 @@ The value at a position of a vector is `at`, with the vector on top and the posi
 
     at #[10 20 30] 1        _is_ 20
     #[10 20 30].at 1        _the same_
-    at : (A num (vec 'a) -> A 'a)
+    at : (A i64 (vec 'a) -> A 'a)
 
 What a key stands for in a map is `get`, with the map on top and the key under it, and `has` says whether a map has a key:
 
@@ -529,9 +529,9 @@ The items of a tuple have types of their own, so a position in one cannot be wor
 `size` and the words `#0`, `#1`, ... work on values of more than one type, and what they leave depends on which. Like a field that several declared types have (see "Fields"), each use of one is for the one type that the value turns out to have, and which that is must follow from the rest of the program:
 
     [v -> size v]                           _error: a tuple, a vector or a map?_
-    [v : (vec num) -> size v]
+    [v : (vec i64) -> size v]
     [t -> #0 t]                             _error: which tuple?_
-    [t : (tuple str num) -> #0 t]
+    [t : (tuple str i64) -> #0 t]
     \last [v -> v.at - v.size 1]            _fine:_ at _takes a vector_
 
 So a word that only passes its argument to `size` or to `#0` works for the one type it is used with, unless a type is declared for the argument: after `\count [v : (vec 'a) -> size v]`, `count` takes a vector of anything.
@@ -549,7 +549,7 @@ A vector or a map is gone through with a _cursor_, a value that stands for a pla
     done : (A (cursor 'k 'v) -> A bool)
     next : (A (cursor 'k 'v) -> A (cursor 'k 'v) 'v 'k)
 
-The keys of a vector are its positions, so the cursor of a `(vec 'a)` is a `(cursor num 'a)`, and that of a `(map 'k 'v)` is a `(cursor 'k 'v)`. A map is gone through in the order of its keys, which is the order it is shown in. `cursor` is a built-in type, as `vec` and `map` are, and cannot be declared with `#type`.
+The keys of a vector are its positions, so the cursor of a `(vec 'a)` is a `(cursor i64 'a)`, and that of a `(map 'k 'v)` is a `(cursor 'k 'v)`. A map is gone through in the order of its keys, which is the order it is shown in. `cursor` is a built-in type, as `vec` and `map` are, and cannot be declared with `#type`.
 
 The three things that `next` leaves can be bound by a block after `|`, or one at a time:
 
@@ -571,7 +571,7 @@ Overloaded Words
 
 A name can be given to more than one word. Defining a name that is already a word, whether one of your own, a built-in word, a constructor or a field, does not hide that word. The name then stands for all of them, and each use of it means the one that fits what it is used on:
 
-    \show [n : num -> "%d" n];
+    \show [n : i64 -> "%d" n];
     \show [s : str -> s];
     print show 5;
     print show "five"
@@ -583,19 +583,19 @@ A name can be given to more than one word. Defining a name that is already a wor
 A word fits a use if what it takes is what is on the stack there. Where several fit, the most specific is meant: the one whose arguments are a special case of the arguments of each of the others.
 
     \show [x -> "?"];           _takes anything_
-    \show [n : num -> "%d" n];
+    \show [n : i64 -> "%d" n];
     show 5                      _the second_
     show #t                     _the first_
 
 If no word of the name fits, that is an error, and so is a use that several fit of which none is the most specific:
 
-    \f [a : num b -> 1];
-    \f [a b : num -> 2];
+    \f [a : i64 b -> 1];
+    \f [a b : i64 -> 2];
     f 1 "x"                     _the first_
     f "x" 1                     _the second_
     f 1 1                       _error: which_ f?
 
-Defining `\f [a : num b : num -> 3]` as well settles it: that one is a special case of both.
+Defining `\f [a : i64 b : i64 -> 3]` as well settles it: that one is a special case of both.
 
 A type written for the use chooses by what that type takes, and nothing else; its variables stand for themselves, so the general word can be asked for where a more specific one would fit:
 
@@ -621,11 +621,11 @@ Words of one name may take different numbers of arguments. The one that takes mo
     + (area 3) 4                _is_ 31
     + area 3 4                  _the area of 3 by 4, with nothing to add it to_
 
-Only what is known to be on the stack counts, and code in parentheses, in a literal or in a quote cannot count on anything outside it: `(area 3)` is the first word whatever is written after it, and so is the `area` in `\f [area 3]`. The `|` operator has to know how many values the code after it takes, so such a word there needs its type: `4 | area : (A num num -> A num) 3`.
+Only what is known to be on the stack counts, and code in parentheses, in a literal or in a quote cannot count on anything outside it: `(area 3)` is the first word whatever is written after it, and so is the `area` in `\f [area 3]`. The `|` operator has to know how many values the code after it takes, so such a word there needs its type: `4 | area : (A i64 i64 -> A i64) 3`.
 
 Words of one name can use each other and themselves, and need no declared types for it:
 
-    #type tree {leaf num | node (list tree)};
+    #type tree {leaf i64 | node (list tree)};
     \sum [#match {leaf [n -> n] | node [kids -> sum kids]}];
     \sum [#match {nil [0] | cons [h t -> + sum h sum t]}];
     sum node cons leaf 1 cons leaf 2 nil
@@ -642,7 +642,7 @@ Modules
 A module keeps the names that its statements bind to itself, except the ones it exports:
 
     #mod geom {
-        #export #type shape {circle r : num | rect w : num h : num};
+        #export #type shape {circle r : i64 | rect w : i64 h : i64};
         \pi100 314;
         #export \area [s -> #match {
             circle [r -> / (* pi100 * r r) 100]
@@ -656,7 +656,7 @@ A module keeps the names that its statements bind to itself, except the ones it 
 
 `#mod name { ... }` is a statement of its own, outside all brackets, like the declaration of a type. Between its braces are statements, which are held to what the statements of a program are held to (see "Programs"), and they run where they are written, among the statements around the module: a module is a matter of names and of nothing else. Inside the braces a binding is known by its name. After the closing brace the bindings whose statements begin with `#export` are known as `name::binding`, and the others are not known at all.
 
-`module::name` is one word: two colons with something written straight before and after them are part of a word, and every other colon declares a type, as before (`x : num`, and `x:num`). Such a name can be written wherever something is referred to: as a word, after a dot (`c.geom::area`), as a type (`s : geom::shape`), as the constructor of a `#struct` or of an arm of a `#match`. It cannot be bound: no variable, argument, type, constructor or field is called `a::b`, and so no variable can hide a name of that kind.
+`module::name` is one word: two colons with something written straight before and after them are part of a word, and every other colon declares a type, as before (`x : i64`, and `x:i64`). Such a name can be written wherever something is referred to: as a word, after a dot (`c.geom::area`), as a type (`s : geom::shape`), as the constructor of a `#struct` or of an arm of a `#match`. It cannot be bound: no variable, argument, type, constructor or field is called `a::b`, and so no variable can hide a name of that kind.
 
 What `#export` can be written before is
 
@@ -705,11 +705,11 @@ Importing
 
 An import does what binding the names where it stands would do. So an imported word is one more word of its name: with the program's own words of that name, and with a built-in one, a use means the one that takes what it is given, and a definition written after the import that takes the same hides the imported one. An imported value hides the words of its name before it. There is one thing an import does that a binding does not: two imports that both bring a word of one name which takes the same do not hide one another, and a use that would mean one of them is an error, which says which imports they are. Until the name is used, nothing is wrong, and `as` gives each a name of its own:
 
-    #mod a {#export \show [n : num -> "a%d" n]};
-    #mod b {#export \show [n : num -> "b%d" n]};
+    #mod a {#export \show [n : i64 -> "a%d" n]};
+    #mod b {#export \show [n : i64 -> "b%d" n]};
     #import a;
     #import b;
-    show 5          _error: #import a and #import b both bring in one of type (R num -> R str)_
+    show 5          _error: #import a and #import b both bring in one of type (R i64 -> R str)_
     a::show 5       _fine_
 
 An import that is repeated has no effect. What an import of a module has brought into a module (or into the program's own statements), another import of the same module there does not bring again under the same name, whatever was bound in between: after `#import geom; \area [...]; #import geom` the program's own `area` is still the one that hides `geom`'s, and after `#import geom; \pi 3; #import geom` `pi` is 3. The names are what counts: `#import geom {area}; #import geom` brings the rest with the second, and `#import geom as g; #import geom` brings each thing under two names. The one thing a repeated import can add is `#export`: after `#import geom; #export #import geom` the module exports what the first import brought, as far as the names still mean that. An import of the same module inside another module is another import.
@@ -740,7 +740,7 @@ A file sees nothing of the files that import it: only the built-in words and wha
 `#export` in the file that is compiled says nothing, since nothing imports it; so a file can be a program and something to import. Its `main` is then its own business: a program has one `main` (see "Programs"), which is found by that name where the file that is compiled ends, so the `main` of an imported file counts only if the file exports it and the import brings it in under that name.
 
     _geom.par_
-    #export #type shape {circle r : num | rect w : num h : num};
+    #export #type shape {circle r : i64 | rect w : i64 h : i64};
     #export \area [...];
     \main [argv argc -> print "%d" area circle 1; 0]       _when geom.par is the program_
 
@@ -759,7 +759,7 @@ Comments
     #;(foo bar) baz     _comments out_ (foo bar)
     + 1 #; 100 2        _is_ + 1 2
 
-A type declared for the node goes with it (`#; x : num`), and `#;` works inside argument lists and type declarations as well as in code. A module goes as a whole (`#; #mod m {...}`), and so does an import; `#;` before `#export` comments out the `#export` together with the module, the import or the declaration of a type that it is written before, and before a binding or a list of names the `#export` alone, so that `#; #export \x 1` binds an `x` that is not exported. Two in a row, `#; #; a b`, comment out the two things that follow.
+A type declared for the node goes with it (`#; x : i64`), and `#;` works inside argument lists and type declarations as well as in code. A module goes as a whole (`#; #mod m {...}`), and so does an import; `#;` before `#export` comments out the `#export` together with the module, the import or the declaration of a type that it is written before, and before a binding or a list of names the `#export` alone, so that `#; #export \x 1` binds an `x` that is not exported. Two in a row, `#; #; a b`, comment out the two things that follow.
 
 Before an operator (`;`, `|`, `.`, `\` or `λ`, `!`, `:`, `->` or `→`), `#;` comments out the operator alone, and what the operator applied to stays:
 
@@ -815,7 +815,7 @@ Or the compiler does all of it. Built with the feature `native` (`cargo build --
 
 `-O0` to `-O3` are as for `clang` (`-O1` if none is given), and `-c` writes the object file only. The code is the same either way: the object file is, to the byte, the one that `clang` writes. This is for Linux so far.
 
-A Parles program can do the same, and the compiler in Parles does. Three words are for it. `capture`, of type `(A -> A)`, has what the program prints from then on kept and not written; `captured`, of type `(A -> A str)`, is what was kept, every line with its end, and what is printed after it is written again. `native`, of type `(A bool num str str str -> A str)`, makes a program of LLVM code: `native file code name level linked` writes the program `file` of the code `code`, which goes by `name`, as fast as `level` says (0 to 3), or the object file if `linked` is false, and leaves the empty string, or why it could not. Like `print`, the three are for `main` and what it calls. A program that uses `native` is given what programs are made with when `parlesc -o` makes it, and is that much larger (49 megabytes); on the machine, and in a program that `clang` made, `native` says that there is nothing to make programs with. So:
+A Parles program can do the same, and the compiler in Parles does. Three words are for it. `capture`, of type `(A -> A)`, has what the program prints from then on kept and not written; `captured`, of type `(A -> A str)`, is what was kept, every line with its end, and what is printed after it is written again. `native`, of type `(A bool i64 str str str -> A str)`, makes a program of LLVM code: `native file code name level linked` writes the program `file` of the code `code`, which goes by `name`, as fast as `level` says (0 to 3), or the object file if `linked` is false, and leaves the empty string, or why it could not. Like `print`, the three are for `main` and what it calls. A program that uses `native` is given what programs are made with when `parlesc -o` makes it, and is that much larger (49 megabytes); on the machine, and in a program that `clang` made, `native` says that there is nothing to make programs with. So:
 
     target/release/parlesc -o parlesc-in-parles ../selfhost/parlesc.par
     ./parlesc-in-parles tests/programs/scan.par -o scan

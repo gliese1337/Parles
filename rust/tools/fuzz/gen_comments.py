@@ -8,7 +8,7 @@ import random, re, sys
 rnd = random.Random(int(sys.argv[2]))
 tok = re.compile(r'"[^"]*"|#;|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
 OPS = [';', '|', '.', '\\', '!', ':', '->']
-extra = ['#;', '#;', '#;', '#;'] + OPS + ['[', ']', '(', ')', '{', '}', 'x', '1', '"s"', 'num', '(A -> A)', '(A num -> A)']
+extra = ['#;', '#;', '#;', '#;'] + OPS + ['[', ']', '(', ')', '{', '}', 'x', '1', '"s"', 'i64', '(A -> A)', '(A i64 -> A)']
 for line in open(sys.argv[1]):
     t = tok.findall(line)
     if not t: continue

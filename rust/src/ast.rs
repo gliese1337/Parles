@@ -24,7 +24,7 @@ pub enum Lit {
 #[derive(Clone, Debug)]
 pub struct Literal {
     pub val: Lit,
-    /// the type declared for it (`5 : num`), if one was
+    /// the type declared for it (`5 : i64`), if one was
     pub ty: Option<Type>,
 }
 

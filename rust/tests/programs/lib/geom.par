@@ -1,8 +1,8 @@
 #; "A file is a module: what it exports is what a program that imports it
     can use.  (Imported by ../modules.par and by text.par.)"
 
-#export #type shape {circle r : num | rect w : num h : num};
-#type area : (A shape -> A num);
+#export #type shape {circle r : i64 | rect w : i64 h : i64};
+#type area : (A shape -> A i64);
 
 \pi100 314;
 

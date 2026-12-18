@@ -113,7 +113,7 @@ fn what_is_written() {
     assert_eq!(text(r"\x 5; \f [+ x]; \y f 1"), "0\nq 0 0 0\n");
     assert_eq!(text(""), "0\nq 0 0 0\n");
     // (the constructors are listed all the same)
-    assert_eq!(text(r"#type t {a | b num}; \x b 1"), "0\nd a 0\nd b 1 -\nq 0 0 0\n");
+    assert_eq!(text(r"#type t {a | b i64}; \x b 1"), "0\nd a 0\nd b 1 -\nq 0 0 0\n");
     // or of what main cannot reach
     assert_eq!(values(r"\big #[1 2 3]; \n size big; \main [argv argc -> n]"), ["e 1 0 #3", "o c 0 1"]);
     assert_eq!(values(r"\main [argv argc -> 0]"), ["o c 0 0"]);

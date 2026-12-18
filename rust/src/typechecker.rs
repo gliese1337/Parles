@@ -382,7 +382,7 @@ struct Held {
 // map and leaves a number, `#0`, `#1` and so on, which take a tuple and
 // leave the item at that position, whose type is the one at that position
 // in the tuple's type, and `iter`, which takes a vector or a map and leaves
-// a cursor: a `(cursor num 'a)` for a `(vec 'a)`, whose keys are its
+// a cursor: a `(cursor i64 'a)` for a `(vec 'a)`, whose keys are its
 // positions, and a `(cursor 'k 'v)` for a `(map 'k 'v)`.
 // They are built in, so a variable, a constructor or a field of the same
 // name is found first.
@@ -2221,6 +2221,11 @@ impl Checker {
         } else {
             match self.declared.numbers.get(name) {
                 Some(&number) => self.declared.types[number].params.len(),
+                // (what the one type of numbers was called)
+                None if name == "num" => {
+                    return Err("Unknown type: num (the type that was num is i64: tools/numtypes.py rewrites a program)"
+                        .to_string())
+                }
                 None => return Err(format!("Unknown type: {}", modules::written(name))),
             }
         };
@@ -2741,7 +2746,7 @@ impl Checker {
         match node {
             Node::Literal(l) => match &l.val {
                 Lit::Fmt(text) => Ok((self.format_effect(text)?, true)),
-                Lit::Num(_) => Ok((self.produce(Type::atom("num")), false)),
+                Lit::Num(_) => Ok((self.produce(Type::atom("i64")), false)),
                 Lit::Str(_) => Ok((self.produce(Type::atom("str")), false)),
             },
             Node::Word(w) if w.val.starts_with(':') => Ok((self.own_word(&w.val)?, true)),
@@ -2873,7 +2878,7 @@ impl Checker {
             Some(ground) => ground,
             None => return Ok(()),
         };
-        let given = vec![Type::atom("num"), Type::app("vec", vec![Type::atom("str")])];
+        let given = vec![Type::atom("i64"), Type::app("vec", vec![Type::atom("str")])];
         let names: Vec<&str> = names.split(' ').collect();
         let name = if names.len() == 1 {
             names[0].to_string()
@@ -2912,8 +2917,8 @@ impl Checker {
 
     /// Can the word `name` be called on the ground with `given` on it, to
     /// leave a number on top?  The call is inferred as any other call is,
-    /// so a `main` whose type is not as general as `(U num (vec str) -> V
-    /// num)` but can be made to fit where it is called (one that calls a
+    /// so a `main` whose type is not as general as `(U i64 (vec str) -> V
+    /// i64)` but can be made to fit where it is called (one that calls a
     /// function kept in a variable, say, which runs on one stack only) is
     /// called.  If it cannot, what was learnt on the way is forgotten.
     fn main_fits(&mut self, name: &str, ground: &Name, given: Vec<Type>) -> bool {
@@ -2932,7 +2937,7 @@ impl Checker {
         };
         // (what it leaves under the number is its own affair: any stack)
         let rest = self.fresh();
-        let wanted = StackType { row: rest, top: vec![Type::atom("num")] };
+        let wanted = StackType { row: rest, top: vec![Type::atom("i64")] };
         // (nothing else is done on the way: the overloaded uses that this
         // settles are looked at once the word is known to be the main)
         let fits = self.solve(Job::Stacks(given.output.clone(), effect.input.clone(), Relation::Subsume)).is_ok()
@@ -3020,7 +3025,7 @@ impl Checker {
     /// is one (see "Words for tuples, vectors and maps").
     fn collection_word(&mut self, name: &str) -> Option<FuncType> {
         let (taken, to) = if name == SIZE {
-            (Taken::Size, Type::atom("num"))
+            (Taken::Size, Type::atom("i64"))
         } else if name == ITER {
             let (key, value) = (Type::Var(self.fresh()), Type::Var(self.fresh()));
             (Taken::Iter, Type::app("cursor", vec![key, value]))
@@ -3165,9 +3170,9 @@ impl Checker {
                     }
                 };
                 let to = match (cand, coll) {
-                    (Cand::Size(_), _) => Type::atom("num"),
+                    (Cand::Size(_), _) => Type::atom("i64"),
                     (_, Coll::Map) => Type::app("cursor", vec![k, v]),
-                    _ => Type::app("cursor", vec![Type::atom("num"), v]),
+                    _ => Type::app("cursor", vec![Type::atom("i64"), v]),
                 };
                 one(self, from, to)
             }
@@ -4047,7 +4052,7 @@ impl Checker {
         self.pending.push(Pending {
             taken: Taken::Over,
             from: Type::func(effect.clone()),
-            to: Type::atom("num"),
+            to: Type::atom("i64"),
             over: Some(Box::new(over)),
         });
         self.over_at.insert(id, self.pending.len() - 1);
@@ -4168,7 +4173,7 @@ impl Checker {
                         // the keys of a vector are its positions
                         let over = match self.vprune(&from) {
                             Type::App(a) if &*a.name == "vec" => {
-                                Some(vec![Type::atom("num"), a.args[0].clone()])
+                                Some(vec![Type::atom("i64"), a.args[0].clone()])
                             }
                             Type::App(a) if &*a.name == "map" => Some(a.args.clone()),
                             _ => None,
@@ -5326,7 +5331,7 @@ impl Checker {
         let mut top: Vec<Type> = format::args(&pieces)
             .into_iter()
             .map(|arg| match arg {
-                ArgType::Num => Type::atom("num"),
+                ArgType::Num => Type::atom("i64"),
                 ArgType::Str => Type::atom("str"),
             })
             .collect();

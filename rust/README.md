@@ -401,8 +401,8 @@ cannot be written, and they are found only in the code outside all brackets.
   items is a statement that left values, fewer one with a name and no value
   for it.
 
-  `:main name` is the call of that word on the ground, with a `num` and a
-  `(vec str)` on it, to leave a `num` on top of any stack at all (a new
+  `:main name` is the call of that word on the ground, with a `i64` and a
+  `(vec str)` on it, to leave a `i64` on top of any stack at all (a new
   row variable, not the ground: what `main` leaves under its number is not
   looked at, and stays on the stack when `exit` ends the program), inferred
   as any call is. If it does not fit, or fits only by taking items from the
@@ -829,7 +829,7 @@ and a cursor at the place after. The type is `(cursor 'k 'v)`, a fourth
 built-in type that takes arguments (`BUILTIN_APPS` in `data.rs`).
 
 `done` and `next` have types like any other word. `iter` has none of its
-own: it leaves a `(cursor num 'a)` for a `(vec 'a)`, whose keys are its
+own: it leaves a `(cursor i64 'a)` for a `(vec 'a)`, whose keys are its
 positions, and a `(cursor 'k 'v)` for a `(map 'k 'v)`. It is a third kind of
 `Taken`, settled as `size` is: when the type of its value is known, the
 cursor type that goes with it is related to the type the use was given.
@@ -1530,7 +1530,7 @@ words (see "Running" in the top-level README):
   which what is printed is written again. (`capture` where printing is
   kept already changes nothing, and `captured` where nothing was kept is the
   empty string.) The instructions are `keep` and `kept`.
-* `native`, of type `(A bool num str str str -> A str)`: `native file code
+* `native`, of type `(A bool i64 str str str -> A str)`: `native file code
   name level linked` makes the program `file` of the LLVM code `code`, which
   goes by the name `name`, as fast as `level` says (0 to 3); or, if `linked`
   is false, the object file. What it leaves is the empty string, or why the
@@ -1751,6 +1751,16 @@ to the other; argument lists, the fields of a declared type and the final
 stack that `parlesvm` prints are in the order of a call, top first, as they
 always were.
 
+The type of numbers is `i64`: until the types of numbers were to be C's
+(`i8` to `u64`, `f32`, `f64`: see `ffi-design.md`; the others are not built
+yet) it was called `num`, and it is the same type, a signed integer of 64
+bits whose overflow stops the program. `tools/numtypes.py src` rewrites the
+types of a program (`num` becomes `i64` where a type is written, and a word
+or a variable called `num` is left alone); `msg` does it for a message, and
+`lines` for a file of programs, one to a line. A program that still says
+`num` is told so: `Unknown type: num (the type that was num is i64:
+tools/numtypes.py rewrites a program)`.
+
 ## The Python implementation
 
 Parles was first implemented in Python: a compiler and a machine for
@@ -1794,14 +1804,14 @@ an escape or a directive, and `#;` is now a comment (it used to be the word
 * The receiver of a method call is the one thing before the dot, so that
   `+ p.x p.y` is `+ (x p) (y p)`. In Python it is everything to the left,
   back to the last `;`, `|` or opening bracket, and so it was here.
-* A type declared for code where it is used (`5 : str`, `x : num`,
-  `(f 1) : num`) is checked against the code. Python takes the declared type
+* A type declared for code where it is used (`5 : str`, `x : i64`,
+  `(f 1) : i64`) is checked against the code. Python takes the declared type
   of a literal on trust, whatever it is, and ignores the others; so did this
   implementation.
-* A name written as a type must be `num`, `str`, `bool` or a declared type.
+* A name written as a type must be `i64`, `str`, `bool` or a declared type.
   Python takes any word for a type (`[x : foo -> x]`), and so did this
   implementation before it had declared types.
-* Brackets without an arrow in a type, `(A num)`, are a declared type and
+* Brackets without an arrow in a type, `(A i64)`, are a declared type and
   its arguments. They used to be the syntax error `expected '->'`; now what
   is wrong, if anything, is found later (`Unknown type: A`).
 * `#type`, `#struct`, `#match` and `#else` are syntax. They used to be

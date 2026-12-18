@@ -2,7 +2,7 @@
 
 #import geom as g;
 
-#export \show [n : num -> "the number %d" n];
+#export \show [n : i64 -> "the number %d" n];
 #export \describe [s -> "a shape with %s" g::fmt::show s];
 
 #; "the names listed are exported under their last parts: area, and the

@@ -39,16 +39,16 @@ def use(rnd, scope, prefix=''):
         return '(%s%s %d).%s%s' % (prefix, ctor, rnd.randrange(10), prefix, field)
     if scope.words:
         name, takes = pick(rnd, scope.words)
-        arg = {'num': str(rnd.randrange(10)), 'str': '"s"', 'none': ''}[takes]
-        if rnd.random() < 0.1: arg = '"s"' if takes == 'num' else '1'
+        arg = {'i64': str(rnd.randrange(10)), 'str': '"s"', 'none': ''}[takes]
+        if rnd.random() < 0.1: arg = '"s"' if takes == 'i64' else '1'
         return ('%s%s %s' % (prefix, name, arg)).strip()
     return str(rnd.randrange(10))
 
 def body(rnd, scope):
     """The quote of a word, and what the word takes."""
-    takes = rnd.choice(['num', 'num', 'str', 'none'])
+    takes = rnd.choice(['i64', 'i64', 'str', 'none'])
     inner = use(rnd, scope) if rnd.random() < 0.6 else str(rnd.randrange(10))
-    if takes == 'num': return '[n : num -> + n %s]' % inner, takes
+    if takes == 'i64': return '[n : i64 -> + n %s]' % inner, takes
     if takes == 'str': return '[s : str -> + length s %s]' % inner, takes
     return '[%s]' % inner, takes
 
@@ -76,15 +76,15 @@ def statements(rnd, scope, depth, count):
             name = rnd.choice(TYPES)
             ctor, field = 'mk' + name, 'n' + name
             if rnd.random() < 0.3: ctor = 'mk'
-            out.append('%s#type %s {%s %s : num}' % (ex, name, ctor, field))
+            out.append('%s#type %s {%s %s : i64}' % (ex, name, ctor, field))
             scope.ctors.append((ctor, field))
             if x: exported.ctors.append((ctor, field))
         elif r < 0.50 and declared is None:
             declared = rnd.choice(WORDS)
-            out.append('#type %s : (A num -> A num)' % declared)
+            out.append('#type %s : (A i64 -> A i64)' % declared)
             out.append('%s\\%s [n -> + n %s]' % (ex, declared, use(rnd, scope)))
-            scope.words.append((declared, 'num'))
-            if x: exported.words.append((declared, 'num'))
+            scope.words.append((declared, 'i64'))
+            if x: exported.words.append((declared, 'i64'))
         elif r < 0.68 and depth < 3:
             name = rnd.choice(MODS)
             inner = Scope()

@@ -3,7 +3,7 @@
     defined one straight after the other, and the declaration may come after the definition."
 
 #type (list 'a) {nil | cons 'a (list 'a)};
-#type even : (A num -> A bool);
+#type even : (A i64 -> A bool);
 
 \odd [n -> if = n 0 [#f] [even - n 1]];
 
@@ -18,7 +18,7 @@
 \show-all [xs -> print "%d numbers, which add up to %d" (count xs) total xs];
 \names #{1 "one" 2 "two" 3 "three"};
 \total [#match {nil [0] | cons [h t -> + h total t]}];
-#type total : (A (list num) -> A num);
+#type total : (A (list i64) -> A i64);
 
 #; "a polymorphic word, used at two types before its definition"
 #type twice : (forall A 'x . A 'x -> A 'x 'x);

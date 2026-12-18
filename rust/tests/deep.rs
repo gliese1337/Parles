@@ -171,13 +171,13 @@ fn nested_lines_parse() {
 
 #[test]
 fn nested_types_parse() {
-    let ty = nested("(A ", "num", " -> A num)");
+    let ty = nested("(A ", "i64", " -> A i64)");
     assert_eq!(parse_error(format!("x : {}", ty)), None);
     assert_eq!(parse_error(format!("\\f : {} [];", ty)), None);
     assert_eq!(parse_error(format!("[f : {} -> f]", ty)), None);
     // a declaration that the parser reads and throws away
     assert_eq!(parse_error(format!("[] : {}", ty)), None);
-    let forall = nested("(forall A . A ", "num", " -> A num)");
+    let forall = nested("(forall A . A ", "i64", " -> A i64)");
     assert_eq!(parse_error(format!("x : {}", forall)), None);
 }
 
@@ -191,7 +191,7 @@ fn errors_in_nested_brackets() {
     assert_eq!(message(nested("{", "1", "}") + " ]"), "Syntax error: Unmatched ']'");
     assert_eq!(message(nested("[", ".", "]")), "Syntax error: Missing method receiver");
     assert_eq!(message(nested("[1 ", "\"abc", "]")), "Syntax error: Unclosed String");
-    let ty = nested("(A ", "num", " -> A num)");
+    let ty = nested("(A ", "i64", " -> A i64)");
     assert_eq!(
         message(format!("x : {}", &ty[..ty.len() - 1])),
         "Syntax error: Invalid type declaration: expected ')'"
@@ -348,20 +348,20 @@ fn nested_types_check() {
 #[test]
 fn errors_at_the_bottom() {
     assert_eq!(compile_error(levels("call [", "nowhere", "]")), "Type error: Unbound word: nowhere");
-    assert_eq!(compile_error(levels("{", "+ 1 \"x\"", "}")), "Type error: Cannot unify str with num");
+    assert_eq!(compile_error(levels("{", "+ 1 \"x\"", "}")), "Type error: Cannot unify str with i64");
     assert_eq!(
         compile_error(levels("[", "{x x -> 1}", "]")),
         "Syntax error: Variable bound twice in one scope: x"
     );
     let message = compile_error(format!("+ 1 {}", levels("[", "7", "]")));
     assert!(message.starts_with("Type error: Cannot unify (forall R . R -> R (forall S . S -> S "));
-    assert!(message.ends_with(" with num"));
+    assert!(message.ends_with(" with i64"));
     assert!(message.len() > 10 * LEVELS);
 }
 
 // ---------------------------------------------------------------- declared types
 
-const TYPES: &str = "#type (opt 'a) {none | some 'a}; #type point {x : num y : num}; \
+const TYPES: &str = "#type (opt 'a) {none | some 'a}; #type point {x : i64 y : i64}; \
                      #type (list 'a) {nil | cons 'a (list 'a)};\n";
 
 /// Compiles and runs a program that declares types, on a small stack, and
@@ -402,10 +402,10 @@ fn nested_declared_types_check() {
     let value = format!("{}none", "some ".repeat(LEVELS));
     let shown = exec_types(format!("{}{}", TYPES, value), true);
     assert_eq!(shown, ("(some ".len() * LEVELS + "none".len() + LEVELS + 2).to_string());
-    let ty = levels("(opt ", "num", ")");
+    let ty = levels("(opt ", "i64", ")");
     assert_eq!(exec_types(format!("{}\\v : {} none; 1", TYPES, ty), false), "[1]");
     let src = format!("{}\\v : {} {}\"s\"; 1", TYPES, ty, "some ".repeat(LEVELS));
-    assert_eq!(compile_error(src), "Type error: Cannot unify str with num");
+    assert_eq!(compile_error(src), "Type error: Cannot unify str with i64");
     assert_eq!(exec_types(format!("#type deep {{mk {}}};\n{}1", ty, TYPES), false), "[1]");
 }
 
@@ -437,9 +437,9 @@ fn long_lists_are_compared() {
 /// and a call of a method of a method call's result.
 #[test]
 fn nested_declared_code_runs() {
-    assert_eq!(exec(format!("(1){}", " : num".repeat(LEVELS))), "[1]");
-    let message = compile_error(format!("(1){} : str", " : num".repeat(LEVELS)));
-    assert_eq!(message, "Type error: Cannot unify num with str");
+    assert_eq!(exec(format!("(1){}", " : i64".repeat(LEVELS))), "[1]");
+    let message = compile_error(format!("(1){} : str", " : i64".repeat(LEVELS)));
+    assert_eq!(message, "Type error: Cannot unify i64 with str");
     let src = format!("\\inc [+ 1]; + 1{} 1", ".inc".repeat(LEVELS));
     assert_eq!(exec(src), format!("[{}]", LEVELS + 2));
 }
@@ -447,7 +447,7 @@ fn nested_declared_code_runs() {
 /// Many declarations, every one with a field of the same name.
 #[test]
 fn many_types() {
-    let decls = lines(N, |i| format!("#type t{} {{c{} f{} : num g : num}}", i, i, i));
+    let decls = lines(N, |i| format!("#type t{} {{c{} f{} : i64 g : i64}}", i, i, i));
     assert_eq!(exec_types(format!("{};\ng c0 1 2; g c{} 3 4", decls, N - 1), false), "[4, 2]");
 }
 
@@ -462,10 +462,10 @@ fn nested_literals_run() {
         assert_eq!(shown, (LEVELS * (open.len() + close.len()) + "[7]".len()).to_string(), "{}", open);
     }
     // a type as deep, written out and checked against the value
-    let (ty, value) = (levels("(vec ", "num", ")"), levels("#[", "7", "]"));
+    let (ty, value) = (levels("(vec ", "i64", ")"), levels("#[", "7", "]"));
     assert_eq!(exec(format!("\\v : {} {}; 1", ty, value)), "[1]");
     let message = compile_error(format!("\\v : {} {}; 1", ty, levels("#[", "\"s\"", "]")));
-    assert_eq!(message, "Type error: Cannot unify str with num");
+    assert_eq!(message, "Type error: Cannot unify str with i64");
 }
 
 /// Values as deep are compared, and put in order as the keys of a map.
@@ -519,16 +519,16 @@ fn type_of(src: String) -> String {
 /// that take arguments, of brackets and of literals, quotes.
 #[test]
 fn high_stacks_of_values() {
-    assert_eq!(type_of(format!("#[{}]", times(HIGH, "{}"))), "(R -> R (vec num))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "{}"))), "(R -> R (vec i64))");
     assert_eq!(type_of(format!("#[{}]", times(HIGH, "\"s{}\""))), "(R -> R (vec str))");
-    assert_eq!(type_of(format!("#{{{}}}", times(HIGH, "{} \"v\""))), "(R -> R (map num str))");
-    assert_eq!(type_of(format!("#[{}]", times(HIGH, "+ {} 1"))), "(R -> R (vec num))");
-    assert_eq!(type_of(format!("#[{}]", times(HIGH, "(* {} 2)"))), "(R -> R (vec num))");
-    assert_eq!(type_of(format!("#[{}]", times(HIGH, "#({} \"a\")"))), "(R -> R (vec (tuple num str)))");
-    assert_eq!(type_of(format!("#[{}]", times(HIGH, "[{}]"))), "(R -> R (vec (S -> S num)))");
-    assert_eq!(type_of(format!("\\f [a -> + a 1]; #[{}]", times(HIGH, "f {}"))), "(R -> R (vec num))");
+    assert_eq!(type_of(format!("#{{{}}}", times(HIGH, "{} \"v\""))), "(R -> R (map i64 str))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "+ {} 1"))), "(R -> R (vec i64))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "(* {} 2)"))), "(R -> R (vec i64))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "#({} \"a\")"))), "(R -> R (vec (tuple i64 str)))");
+    assert_eq!(type_of(format!("#[{}]", times(HIGH, "[{}]"))), "(R -> R (vec (S -> S i64)))");
+    assert_eq!(type_of(format!("\\f [a -> + a 1]; #[{}]", times(HIGH, "f {}"))), "(R -> R (vec i64))");
     assert_eq!(
-        type_of(format!("#type p {{x : num y : num}}; #[{}]", times(HIGH, "#struct p {x : {} y : 2}"))),
+        type_of(format!("#type p {{x : i64 y : i64}}; #[{}]", times(HIGH, "#struct p {x : {} y : 2}"))),
         "(R -> R (vec p))"
     );
     assert_eq!(exec(format!("size #[{}]", times(HIGH, "{}"))), format!("[{}]", HIGH));
@@ -551,7 +551,7 @@ fn high_stacks_taken_down() {
 /// next (see "Short cuts").
 #[test]
 fn high_stacks_of_one_unknown() {
-    assert_eq!(type_of(format!("\\x 5; #[{}]", times(HIGH, "x"))), "(R -> R (vec num))");
+    assert_eq!(type_of(format!("\\x 5; #[{}]", times(HIGH, "x"))), "(R -> R (vec i64))");
     assert_eq!(
         type_of(format!("[x -> #[{}]]", times(HIGH, "x"))),
         "(R -> R (forall S 'a . S 'a -> S (vec 'a)))"
@@ -562,7 +562,7 @@ fn high_stacks_of_one_unknown() {
     );
     assert_eq!(
         type_of(format!("\\x 5; #[{}]", times(HIGH, "#(x 1)"))),
-        "(R -> R (vec (tuple num num)))"
+        "(R -> R (vec (tuple i64 i64)))"
     );
     assert_eq!(
         type_of(format!("#type (list 'a) {{nil | cons 'a (list 'a)}}; #[{}]", times(HIGH, "nil"))),
@@ -585,9 +585,9 @@ fn a_function_called_many_times() {
 #[test]
 fn errors_on_high_stacks() {
     let message = compile_error(format!("#[\"s\" {}]", times(HIGH, "{}")));
-    assert_eq!(message, "Type error: #[ ]: the values must all have the same type (Cannot unify num with str)");
+    assert_eq!(message, "Type error: #[ ]: the values must all have the same type (Cannot unify i64 with str)");
     let message = compile_error(format!("+ \"s\" {}", times(HIGH, "{}")));
-    assert_eq!(message, "Type error: Cannot unify str with num");
+    assert_eq!(message, "Type error: Cannot unify str with i64");
     // a stack that would have to contain itself, under many values
     let message = compile_error(format!("[c -> call c c {}]", times(HIGH, "{}")));
     assert!(message.starts_with("Type error: Stack depth mismatch: "), "{}", &message[..60.min(message.len())]);

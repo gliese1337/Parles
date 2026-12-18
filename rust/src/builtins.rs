@@ -135,7 +135,7 @@ fn func(inrow: &str, intop: Vec<Type>, outrow: &str, outtop: Vec<Type>) -> FuncT
 
 /// The types of the built-in words.  Stacks are bottom first.
 pub fn typetable() -> Vec<(&'static str, FuncType)> {
-    let num = || Type::atom("num");
+    let num = || Type::atom("i64");
     let boolean = || Type::atom("bool");
     let arith = || func("a", vec![num(), num()], "a", vec![num()]);
     let compare = || func("a", vec![num(), num()], "a", vec![boolean()]);

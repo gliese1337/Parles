@@ -1,14 +1,14 @@
 #; "Declared types: an expression tree, built, shown and evaluated."
 
 #type expr {
-    lit value : num
+    lit value : i64
   | add left : expr right : expr
   | mul left : expr right : expr
   | neg expr
 };
 #type (list 'a) {nil | cons 'a (list 'a)};
-#type point {x : num  y : num};
-#type size  {x : num  y : num};
+#type point {x : i64  y : i64};
+#type size  {x : i64  y : i64};
 
 \eval [#match {
     lit [n -> n]

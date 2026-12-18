@@ -270,7 +270,7 @@ pub(crate) fn tokenize(chars: &str) -> Vec<Tok> {
 //
 // `#;` comments out what follows it: a word, a number, a string, or a
 // bracketed scope with everything in it, together with the type declared for
-// it if there is one (`#; x : num`); a whole `#type name {...}`, `#struct
+// it if there is one (`#; x : i64`); a whole `#type name {...}`, `#struct
 // name {...}` or `#match {...}`; or an operator (`;`, `|`, `.`, `\`, `!`,
 // `:`, `->`), alone.  What follows `#; #;` is whatever follows the comment
 // made by the second `#;`, so that comments out two things.

@@ -18,15 +18,15 @@ R = random.Random(SEED)
 
 
 def typed():
-    DECLS = ("#type point {x : num y : num}; #type size {x : num y : num}; #type box {x : str}; "
-             "#type shape {circle r : num | rect w : num h : num | empty}; "
+    DECLS = ("#type point {x : i64 y : i64}; #type size {x : i64 y : i64}; #type box {x : str}; "
+             "#type shape {circle r : i64 | rect w : i64 h : i64 | empty}; "
              "#type (list 'a) {nil | cons 'a (list 'a)}; #type (opt 'a) {none | some 'a}; "
-             "#type (pair 'a 'b) {fst : 'a snd : 'b}; #type fn {run : (forall A . A num -> A num)}; ")
+             "#type (pair 'a 'b) {fst : 'a snd : 'b}; #type fn {run : (forall A . A i64 -> A i64)}; ")
     PRELUDE = ("\\len [#match {nil [0] | cons [h t -> + 1 len t]}]; "
                "\\sum [#match {nil [0] | cons [h t -> + h sum t]}]; "
                "\\map [f l -> #match {nil [nil] | cons [h t -> cons call f h map f t]} l]; "
                "\\orelse [d -> #match {none [d] | some []}]; ")
-    BASE = ['num', 'str', 'bool', 'point', 'size', 'box', 'shape']
+    BASE = ['i64', 'str', 'bool', 'point', 'size', 'box', 'shape']
     def rtype(d=2):
         r = R.random()
         if d > 0 and r < 0.15: return ('list', rtype(d-1))
@@ -51,8 +51,8 @@ def typed():
             return 'if %s [%s] [%s]' % (gen('bool', d-1, env), gen(t, d-1, env), gen(t, d-1, env))
         if r < 0.50:  # match on a shape
             return '#match {circle [r -> %s] | rect [%s] | empty [%s]} %s' % (
-                gen(t, d-1, env + [('r', 'num')]),
-                ('w h -> ' + gen(t, d-1, env + [('w', 'num'), ('h', 'num')])) if R.random() < 0.7 else gen(t, d-1, env) + ' drop drop',
+                gen(t, d-1, env + [('r', 'i64')]),
+                ('w h -> ' + gen(t, d-1, env + [('w', 'i64'), ('h', 'i64')])) if R.random() < 0.7 else gen(t, d-1, env) + ' drop drop',
                 gen(t, d-1, env), paren(gen('shape', d-1, env)))
         if r < 0.57:  # match with #else
             v = fresh()
@@ -72,7 +72,7 @@ def typed():
     def paren(e):
         return '(' + e + ')'
     def leaf(t, env):
-        if t == 'num': return str(R.randint(0, 9))
+        if t == 'i64': return str(R.randint(0, 9))
         if t == 'str': return R.choice(['"a"', '"b"', '"%d" 3'])
         if t == 'bool': return R.choice(['#t', '#f'])
         if t == 'point': return 'point %d %d' % (R.randint(0, 9), R.randint(0, 9))
@@ -85,45 +85,45 @@ def typed():
     def node(t, d, env):
         g = lambda u: paren(gen(u, d-1, env))
         r = R.random()
-        if t == 'num':
+        if t == 'i64':
             c = R.randint(0, 9)
-            if c == 0: return '+ %s %s' % (g('num'), g('num'))
-            if c == 1: return '* %s %s' % (g('num'), g('num'))
+            if c == 0: return '+ %s %s' % (g('i64'), g('i64'))
+            if c == 1: return '* %s %s' % (g('i64'), g('i64'))
             if c == 2: return '%s %s' % (R.choice(['x', 'y']), g(R.choice(['point', 'size'])))
             if c == 3: return 'r {s : shape -> #match {circle [r -> s] | #else []} s} %s' % g('shape') if False else 'len %s' % g(('list', rtype(1)))
-            if c == 4: return 'sum %s' % g(('list', 'num'))
+            if c == 4: return 'sum %s' % g(('list', 'i64'))
             if c == 5: return '%s.%s' % (gen(R.choice(['point', 'size']), d-1, env), R.choice(['x', 'y']))
-            if c == 6: return 'call run %s %s' % (g('fn') if False else '(fn [+ %d])' % R.randint(0, 5), g('num'))
-            if c == 7: return 'orelse %s %s' % (g('num'), g(('opt', 'num')))
+            if c == 6: return 'call run %s %s' % (g('fn') if False else '(fn [+ %d])' % R.randint(0, 5), g('i64'))
+            if c == 7: return 'orelse %s %s' % (g('i64'), g(('opt', 'i64')))
             return leaf(t, env)
         if t == 'str':
             if r < 0.3: return 'x %s' % g('box')
-            if r < 0.5: return '"%%d-%%s" %s %s' % (g('num'), g('str'))
+            if r < 0.5: return '"%%d-%%s" %s %s' % (g('i64'), g('str'))
             return leaf(t, env)
         if t == 'bool':
-            if r < 0.4: return '< %s %s' % (g('num'), g('num'))
+            if r < 0.4: return '< %s %s' % (g('i64'), g('i64'))
             if r < 0.6: return 'not %s' % g('bool')
             return leaf(t, env)
         if t == 'point':
-            if r < 0.4: return 'point %s %s' % (g('num'), g('num'))
+            if r < 0.4: return 'point %s %s' % (g('i64'), g('i64'))
             if r < 0.8:
-                fs = [('x', g('num')), ('y', g('num'))]; R.shuffle(fs)
+                fs = [('x', g('i64')), ('y', g('i64'))]; R.shuffle(fs)
                 return '#struct point {%s}' % ' '.join('%s : %s' % (n, v[1:-1]) for n, v in fs)
             return leaf(t, env)
         if t == 'size':
-            if r < 0.5: return 'size %s %s' % (g('num'), g('num'))
-            fs = [('x', g('num')), ('y', g('num'))]; R.shuffle(fs)
+            if r < 0.5: return 'size %s %s' % (g('i64'), g('i64'))
+            fs = [('x', g('i64')), ('y', g('i64'))]; R.shuffle(fs)
             return '#struct size {%s}' % ' '.join('%s : %s' % (n, v) for n, v in fs)
         if t == 'box':
             return 'box %s' % g('str') if r < 0.5 else '#struct box {x : %s}' % g('str')
         if t == 'shape':
-            if r < 0.3: return 'circle %s' % g('num')
-            if r < 0.6: return 'rect %s %s' % (g('num'), g('num'))
-            if r < 0.8: return '#struct rect {h : %s w : %s}' % (g('num'), g('num'))
+            if r < 0.3: return 'circle %s' % g('i64')
+            if r < 0.6: return 'rect %s %s' % (g('i64'), g('i64'))
+            if r < 0.8: return '#struct rect {h : %s w : %s}' % (g('i64'), g('i64'))
             return 'empty'
         if t[0] == 'list':
             if r < 0.6: return 'cons %s %s' % (g(t[1]), g(t))
-            if r < 0.75 and t[1] == 'num': return 'map [+ 1] %s' % g(t)
+            if r < 0.75 and t[1] == 'i64': return 'map [+ 1] %s' % g(t)
             if r < 0.85:
                 u = rtype(1); v = fresh()
                 return 'map [%s -> %s] %s' % (v, gen(t[1], d-1, env + [(v, u)]), g(('list', u)))
@@ -148,7 +148,7 @@ def typed():
         for _ in range(R.randint(1, 2)):
             parts.append(gen(rtype(2), R.randint(1, 4), []) + '; ')
         return ''.join(parts).rstrip('; ')
-    WORDS = ['x', 'y', 'r', 'fst', 'snd', 'point', 'size', 'cons', 'nil', 'some', 'none', '1', '"s"', 'drop', 'dup', 'swap', 'call', 'run', 'box', 'empty', 'len', 'map', 'sum', 'orelse', 'circle', 'rect', 'w', 'h', 'pair', 'fn', '#t', 'num', 'str', 'shape']
+    WORDS = ['x', 'y', 'r', 'fst', 'snd', 'point', 'size', 'cons', 'nil', 'some', 'none', '1', '"s"', 'drop', 'dup', 'swap', 'call', 'run', 'box', 'empty', 'len', 'map', 'sum', 'orelse', 'circle', 'rect', 'w', 'h', 'pair', 'fn', '#t', 'i64', 'str', 'shape']
     def mutate(src):
         """changes a few words of the code after the declarations; brackets stay matched"""
         head = len(DECLS + PRELUDE)
@@ -168,9 +168,9 @@ def typed():
 
 
 def fields():
-    DECLS = ("#type point {x : num y : num}; #type size {x : num y : num}; #type box {x : str}; "
-             "#type tag {x : str y : num}; #type (cell 'a) {x : 'a}; #type (opt 'a) {none | some 'a}; "
-             "#type (list 'a) {nil | cons 'a (list 'a)}; #type sh {ci x : num | sq x : num side : num}; ")
+    DECLS = ("#type point {x : i64 y : i64}; #type size {x : i64 y : i64}; #type box {x : str}; "
+             "#type tag {x : str y : i64}; #type (cell 'a) {x : 'a}; #type (opt 'a) {none | some 'a}; "
+             "#type (list 'a) {nil | cons 'a (list 'a)}; #type sh {ci x : i64 | sq x : i64 side : i64}; ")
     SEEDS = r'''
     \f [p -> x p]; f point 1 2
     \f [p -> x p]; f point 1 2; f size 3 4
@@ -188,9 +188,9 @@ def fields():
     \f [n p -> if = n 0 [y p] [g - n 1 p]]; \g [n p -> if = n 0 [x p] [f - n 1 p]]; f 2 point 1 2
     \ap [g v -> call g v]; ap [x] point 1 2
     \ap [g v -> call g v]; ap [x] box "s"; ap [y] size 1 2
-    \ap [g : (A point -> A num) v -> g v]; ap [x] point 1 2
+    \ap [g : (A point -> A i64) v -> g v]; ap [x] point 1 2
     \tw [g : (forall A 'q . A (cell 'q) -> A 'q) -> g cell 1 g cell "s"]; tw [x]
-    \tw [g : (forall A . A point -> A num) -> g point 1 2]; tw [p -> x p]
+    \tw [g : (forall A . A point -> A i64) -> g point 1 2]; tw [p -> x p]
     \outer [n -> \inner [p -> + n x p]; inner point 1 2]; outer 5
     \outer [n q -> \inner [p -> + x q x p]; inner point 1 2]; outer 5 size 1 2
     \outer [n -> if = n 0 [0] [\inner [p -> x p]; + inner point 1 2 outer - n 1]]; outer 3
@@ -209,15 +209,15 @@ def fields():
     \f [l -> #match {nil [nil] | cons [h t -> cons x h f t]} l]; f cons box "a" nil
     \get [x]; get point 1 2
     \get [x]; get point 1 2; get box "s"
-    \get : (A point -> A num) [x]; get point 1 2
-    \get : (A 'p -> A num) [x]; get point 1 2
+    \get : (A point -> A i64) [x]; get point 1 2
+    \get : (A 'p -> A i64) [x]; get point 1 2
     \mk [v -> #struct point {y : x v x : y v}]; mk size 1 2
     \mk [v -> #struct cell {x : x v}]; x mk box "q"
     \sw [p -> #struct tag {y : x p x : "s"}]; \p sw point 1 2; + y p x point 3 4
     '''.split('\n')
     SEEDS = [seed.strip() for seed in SEEDS if seed.strip()]
     TOK = r'"[^"]*"|[\[\](){}|;:.\\]|->|[^\s\[\](){}|;:.\\"]+'
-    VOCAB = ['x', 'y', 'side', 'point', 'size', 'box', 'tag', 'cell', 'some', 'none', 'cons', 'nil', 'ci', 'sq', 'p', 'q', 'v', 'h', 'n', 'f', 'g', '1', '"s"', '+', 'call', 'drop', 'dup', 'swap', 'num', 'str', 'A', "'q", 'if', '=', '#t']
+    VOCAB = ['x', 'y', 'side', 'point', 'size', 'box', 'tag', 'cell', 'some', 'none', 'cons', 'nil', 'ci', 'sq', 'p', 'q', 'v', 'h', 'n', 'f', 'g', '1', '"s"', '+', 'call', 'drop', 'dup', 'swap', 'i64', 'str', 'A', "'q", 'if', '=', '#t']
     def toks(s): return re.findall(TOK, s)
     def is_word(t): return not re.match(r'[\[\](){}|;:.\\]$|->$|#match$|#struct$|#else$', t)
     def mutate(src):

@@ -65,7 +65,7 @@ def recursive(env, level, pair=False):
     if pair:
         other = new('g'); inner.words.append((other, k, len(vals) + len(funs)))
     defs = body(inner, level + 1, [word] + ([(other, k, word[2])] if pair else []))
-    args = ' '.join(nums + vals + [w + ' : (A num -> A num)' for w in funs])
+    args = ' '.join(nums + vals + [w + ' : (A i64 -> A i64)' for w in funs])
     text = '\\' + f + ' [' + args + ' -> ' + defs + 'if < ' + nums[0] + ' 1 [' + E(inner, 2) + '] [' + (other or f) + again + ']]'
     if pair:
         defs = body(inner, level + 1, [word, (other, k, word[2])])

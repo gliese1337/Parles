@@ -15,7 +15,7 @@ count, rng = int(sys.argv[1]), random.Random(int(sys.argv[2]))
 # of it; EXPORTED INNER: the same with the import exported)
 POOL = ['#import a', '#export #import a', '#import a { v }', '#export #import a { v }', '#import c',
         '#export #import c', '\\v 0', '#export \\v 7', '\\v [b : bool -> 5]', '#export \\v [b : bool -> 5]',
-        '\\v [n : num -> 8]', '#export \\v [n : num -> 9]', '#export v', '#import a as q', '#export q::v',
+        '\\v [n : i64 -> 8]', '#export \\v [n : i64 -> 9]', '#export v', '#import a as q', '#export q::v',
         'INNER', 'EXPORTED INNER', '#import a', '#export v', '#import q', '#export #import q', '#import c',
         '#import a', '#export #import a']
 MAINS = ['b::v', 'b::v 1', 'b::v "s"', 'b::v #t', '0', '+ b::v 1 b::v "s"']
@@ -24,8 +24,8 @@ while len(out) < count:
     pre = []
     if rng.random() < 0.3: pre.append('\\v 9')
     a = '#mod a { #export \\v 3'
-    if rng.random() < 0.3: a += ' ; #export \\v [n : num -> 1]'
-    if rng.random() < 0.25: a = '#mod a { #export \\v [n : num -> 1]'
+    if rng.random() < 0.3: a += ' ; #export \\v [n : i64 -> 1]'
+    if rng.random() < 0.25: a = '#mod a { #export \\v [n : i64 -> 1]'
     pre.append(a + ' }')
     pre.append('#mod c { #export \\v [s : str -> 2] }')
     body, inner = [], 0

@@ -10,8 +10,8 @@ import random, sys
 rnd = random.Random(int(sys.argv[2])); ctr = [0]
 def new(p):
     ctr[0] += 1; return '%s%d' % (p, ctr[0] % 7)
-TY = ['num', 'str', 'bool', "'t", 'any', '(A -> A num)', '(A num -> A num)', '(forall A . A -> A num)',
-      "(forall A 't . A 't -> A 't 't)", '(A num num -> A num)', '(A (A -> A num) -> A num)', '(forall B . B (B -> B num) -> B)']
+TY = ['i64', 'str', 'bool', "'t", 'any', '(A -> A i64)', '(A i64 -> A i64)', '(forall A . A -> A i64)',
+      "(forall A 't . A 't -> A 't 't)", '(A i64 i64 -> A i64)', '(A (A -> A i64) -> A i64)', '(forall B . B (B -> B i64) -> B)']
 def val(d, vs, fs):
     r = rnd.random()
     if d > 5 or r < 0.22: return rnd.choice(['1', '2', '7', '"s"', '#t', '0'])

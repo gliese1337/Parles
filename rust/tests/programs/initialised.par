@@ -2,8 +2,8 @@
     compiled program has the values, not the code that made them."
 
 #type (list 'a) {nil | cons 'a (list 'a)};
-#type shape {circle r : num | rect w : num h : num};
-#type even : (A num -> A bool);
+#type shape {circle r : i64 | rect w : i64 h : i64};
+#type even : (A i64 -> A bool);
 
 \limit 12;
 \upto [n acc -> if < n 1 [acc] [upto - n 1 cons n acc]];
