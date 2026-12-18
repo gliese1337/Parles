@@ -11,6 +11,10 @@
 //! initialisation, and the same initialised values.  It names no processor
 //! and no system: `clang` compiles it for the one it runs on.
 //!
+//! A `parlesc` that is built with the feature `native` gives the text to
+//! the LLVM that is in it, and makes the program by itself (`parlesc -o`,
+//! `native.rs`): the code is the same.
+//!
 //! A quotation is a function, which is given the environment of the
 //! closure that is called:
 //!

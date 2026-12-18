@@ -79,7 +79,7 @@ nothing.
 | `sound.py TYPEOF PARLESVM FILE` | the accepted programs that go wrong when run: stopped by the VM for a reason that types should rule out (a number where a function was expected, a missing field, and so on) |
 | `typeof.rs` | an example program that prints the type and the compiled form of each program, for `sound.py` (instructions inside) |
 | `dump.rs` | an example program that prints syntax trees, for comparing two parsers on `gen_soup.py`'s output (instructions inside) |
-| `llvmdiff.py PARLESC PARLESVM LIBRARY [--fragment] FILE...` | the programs that do something else as a binary made of their LLVM code (`parlesc --llvm`, `clang`, the library `target/release/libparles.a`) than on the machine: in what they print, in what they say when they are stopped, or in their status. Needs a `clang` of LLVM 18 or later (`--clang` names it) |
+| `llvmdiff.py PARLESC PARLESVM LIBRARY [--fragment] FILE...` | the programs that do something else as a binary made of their LLVM code (`parlesc --llvm`, `clang`, the library `target/release/libparles.a`) than on the machine: in what they print, in what they say when they are stopped, or in their status. Needs a `clang` of LLVM 18 or later (`--clang` names it); or, with `-` for the library, neither: the binary is the one that a `parlesc` built with the feature `native` makes by itself (`parlesc -o`). `--opt -O0` is for the other ways the code is made |
 
 All of them exit with status 1 if they found something.
 

@@ -214,6 +214,32 @@ fn the_code_of_a_quotation() {
     assert!(code.contains("ptr @l1, ptr @parles_call }"));
 }
 
+/// A compiler that was built without LLVM in it (the feature `native`)
+/// makes no program by itself, and says so; `tests/native.rs` is about one
+/// that was built with it.
+#[cfg(not(feature = "native"))]
+#[test]
+fn a_compiler_without_llvm_makes_no_program() {
+    let dir = std::env::temp_dir().join(format!("parles-llvm-none-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("program");
+    // (it says so before it reads anything)
+    let source = dir.join("program.par");
+    std::fs::write(&source, r"\main [argv argc -> 0]").unwrap();
+    let mut parlesc = Command::new(env!("CARGO_BIN_EXE_parlesc"));
+    let (status, printed, errors) = piped(parlesc.arg("-o").arg(&exe).arg(&source), b"");
+    assert_eq!((status, printed.as_str()), (Some(1), ""));
+    assert!(errors.starts_with("This parlesc cannot make programs by itself: it was built without LLVM"), "{}", errors);
+    assert!(!exe.exists());
+    // the options that are for `-o` are for nothing else
+    for args in [&["-c"][..], &["-O1"][..], &["--llvm", "-o", "x"][..], &["-o"][..]] {
+        let (status, printed, errors) = piped(Command::new(env!("CARGO_BIN_EXE_parlesc")).args(args), b"");
+        assert_eq!((status, printed.as_str()), (Some(2), ""), "{:?}", args);
+        assert!(errors.starts_with("usage: parlesc "), "{:?}: {}", args, errors);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // --------------------------------------------------------------- with clang
 
 /// The clang to use, if there is one of LLVM 18 or later.

@@ -19,5 +19,12 @@ path = "src/bin/parlesc.rs"
 name = "parlesvm"
 path = "src/bin/parlesvm.rs"
 
+[features]
+# `parlesc -o program`: the compiler makes programs of the system by itself,
+# with LLVM and its linker inside it (see build.rs, which says what building
+# it needs, and src/native.rs).  Without the feature nothing of LLVM is
+# needed, and `parlesc --llvm` writes the code for clang.
+native = []
+
 [profile.release]
 opt-level = 3

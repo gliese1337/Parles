@@ -3,12 +3,15 @@ made of its LLVM code, and reports the programs that do not do the same: in what
 what they say when they are stopped (the machine begins that with `VM:` and a compiled program
 with `Run-time error:`) or in their status.
 
-    python3 llvmdiff.py PARLESC PARLESVM LIBRARY [--fragment] [--clang CLANG] [--limit SECONDS] FILE...
+    python3 llvmdiff.py PARLESC PARLESVM LIBRARY [--fragment] [--clang CLANG] [--opt -ON] [--limit SECONDS] FILE...
 
 LIBRARY is the library that the crate builds (target/release/libparles.a); CLANG is `clang` if
 it is not given, and must be of LLVM 18 or later.  The environment variable PARLES_LINK is what
-the linker is given after the library (`-lpthread -ldl -lm` if it is not set).  With --fragment
-the lines are fragments and not programs.  A program has no input and the arguments `a b`.
+the linker is given after the library (`-lpthread -ldl -lm` if it is not set).  If LIBRARY is
+`-`, no clang and no library is used: PARLESC makes the binary by itself (`parlesc -o`), and
+must have been built with the feature `native`.  --opt is how fast the code is to be (`-O1` if
+it is not given).  With --fragment the lines are fragments and not programs.  A program has no
+input and the arguments `a b`.
 
 Only the programs that compile are run.  A program that takes more than the limit (10 seconds)
 either way is counted as a timeout and not as a difference; so is one that either way is stopped
@@ -20,11 +23,12 @@ from concurrent.futures import ThreadPoolExecutor
 args = sys.argv[1:]
 fragment = '--fragment' in args
 if fragment: args.remove('--fragment')
-clang, seconds = 'clang', 10.0
-for option in ('--clang', '--limit'):
+clang, seconds, opt = 'clang', 10.0, '-O1'
+for option in ('--clang', '--limit', '--opt'):
     if option in args:
         at = args.index(option)
         if option == '--clang': clang = args[at + 1]
+        elif option == '--opt': opt = args[at + 1]
         else: seconds = float(args[at + 1])
         del args[at:at + 2]
 if len(args) < 4: sys.exit(__doc__)
@@ -51,13 +55,16 @@ def both(numbered):
     a = run([parlesc] + flag, src.encode(), 10)
     if a is None: return src, 'timeout', None, None
     if a[0] != 0: return src, 'rejected', None, None
-    b = run([parlesc] + flag + ['--llvm'], src.encode(), 10)
-    if b is None or b[0] != 0:
-        return src, 'no code', a, b
     name = os.path.join(work, 'p%d' % n)
-    with open(name + '.ll', 'wb') as f: f.write(b[1])
-    made = run([clang, '-O1', '-Wno-override-module', name + '.ll', library, '-o', name] + link)
-    os.unlink(name + '.ll')
+    if library == '-':
+        made = run([parlesc] + flag + [opt, '-o', name], src.encode())
+    else:
+        b = run([parlesc] + flag + ['--llvm'], src.encode(), 10)
+        if b is None or b[0] != 0:
+            return src, 'no code', a, b
+        with open(name + '.ll', 'wb') as f: f.write(b[1])
+        made = run([clang, opt, '-Wno-override-module', name + '.ll', library, '-o', name] + link)
+        os.unlink(name + '.ll')
     if made is None or made[0] != 0:
         return src, 'no binary', a, made
     given = [] if fragment else ['-', 'a', 'b']
