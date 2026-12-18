@@ -148,15 +148,18 @@ extern "C" int parles_native_object(const char *ir, size_t length, int level, co
 }
 
 // Links, as the linker `ld.lld` would with the `count` arguments `arguments`
-// (the first is the linker's name).  Answers 0, or 1 with what the linker
-// said.
+// (the first is the linker's name).  Answers 0, with what the linker
+// printed if it was asked to print something, or 1 with what it said.
 extern "C" int parles_native_link(const char *const *arguments, size_t count, char **message) {
   std::vector<const char *> given(arguments, arguments + count);
   std::string printed, complaints;
   raw_string_ostream out(printed), err(complaints);
   const lld::DriverDef drivers[] = {{lld::Gnu, &lld::elf::link}};
   lld::Result result = lld::lldMain(given, out, err, drivers);
-  if (result.retCode == 0)
+  if (result.retCode == 0) {
+    if (!out.str().empty())
+      said(message, out.str());
     return 0;
+  }
   return said(message, err.str());
 }

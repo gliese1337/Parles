@@ -7,7 +7,8 @@
 //! Both are here as bytes, which whoever can make programs carries: the
 //! *load* (`carry`).  It is two files one after the other,
 //!
-//! * the library, `libparles.a`, and
+//! * the library, `libparles.a`, cut down to what a compiled program can
+//!   come to and made one object file of (`build.rs`), and
 //! * LLVM and LLD as one shared library, whose functions are those of
 //!   `native/shim.cpp`,
 //!
@@ -265,10 +266,12 @@ mod imp {
             let pointers: Vec<*const c_char> = owned.iter().map(|argument| argument.as_ptr()).collect();
             let mut message = std::ptr::null_mut();
             let failed = unsafe { (self.link)(pointers.as_ptr(), pointers.len(), &mut message) };
+            // (what the linker printed, if it was asked to, or what it said)
+            let said = unsafe { self.taken(message) };
             if failed == 0 {
                 Ok(())
             } else {
-                Err(unsafe { self.taken(message) })
+                Err(said)
             }
         }
     }
@@ -475,7 +478,9 @@ mod imp {
         let system = Linux::find(&llvm.target())?;
         let scratch = Scratch::new()?;
         let object_file = scratch.0.join("program.o");
-        let library = scratch.0.join("libparles.a");
+        // (an object file, or the library as `cargo` built it: the linker
+        // can tell)
+        let library = scratch.0.join("library");
         llvm.object(code, level, name, &object_file)?;
         pass("object");
         std::fs::write(&library, library_bytes).map_err(|e| format!("{}: {}", library.display(), e))?;

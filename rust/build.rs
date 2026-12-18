@@ -10,7 +10,8 @@
 //!   library of this crate: it is built here, by a `cargo` of its own, in
 //!   the release profile and without the feature (`PARLES_RUNTIME` names a
 //!   library to take in its place), and then relieved of what no program
-//!   is linked with (`trim`), which is two thirds of it, and
+//!   is linked with (`trim`, `cut`), which is all but a tenth of it,
+//!   and
 //! * LLVM and its linker LLD as one shared library, by way of
 //!   `native/shim.cpp`, which is compiled and linked here with the C++
 //!   compiler (`CXX`, or `c++`) as `llvm-config` says (`LLVM_CONFIG`, or
@@ -46,6 +47,7 @@ fn main() {
     runtime(&out, &target);
     trim(&out.join("libparles.a"));
     llvm(&out);
+    cut(&out, &out.join("libparles.a"));
     // the load: how long it is, how long the two files are, and the files
     let read = |name: &str| -> Vec<u8> {
         let path = out.join(name);
@@ -150,6 +152,171 @@ fn trim(library: &Path) {
         "cargo:warning=no llvm-objcopy and no objcopy: the library that the compiler carries is 20 megabytes \
          larger than it has to be"
     );
+}
+
+/// Cuts the library down to what a compiled program can come to: the
+/// functions and the variables that LLVM code names, which are the ones
+/// called `parles_...` (`vm::rt`), and what those need.  The rest is the
+/// compiler, which is the same crate, and the parts of Rust's library that
+/// only the compiler uses.
+///
+/// LLD does it, the one that was just linked into the shared library, in
+/// two steps.  First it links a program of the library and those names and
+/// says which sections it left out because nothing reaches them
+/// (`--gc-sections --print-gc-sections`); the program is thrown away.  Then
+/// it links the library into one object file (`-r`) without those sections
+/// (a linker script that discards them, each by the object it is in and
+/// its name).  What is carried is then that object file, 2.6 megabytes
+/// where the library was 8, and it is linked into a program as the library
+/// was.
+///
+/// (Asked to do both at once, `-r --gc-sections`, a linker leaves out what
+/// says how a function is unwound, or keeps it for the functions that are
+/// gone: only when it links a program does it go through that function by
+/// function.  This way the object file has all of it, and the linker of the
+/// program drops what is of functions that are gone, as it does for any
+/// object file.)
+///
+/// The names are read from the library itself, which begins with a list of
+/// what its objects define.  If it has none, or a section has a name that
+/// cannot be written in a linker script, the library is carried as it is,
+/// and cargo says so.
+fn cut(out: &Path, library: &Path) {
+    let names = match std::fs::read(library) {
+        Ok(bytes) => defined(&bytes),
+        Err(e) => stop(&format!("{}: {}", library.display(), e)),
+    };
+    let mut names: Vec<String> = names.into_iter().filter(|name| name.starts_with("parles_")).collect();
+    names.sort();
+    names.dedup();
+    if !names.iter().any(|name| name == "parles_run") {
+        println!("cargo:warning=the library of compiled programs has no list of what it defines: it is carried whole");
+        return;
+    }
+    // the linker as a program: a `main` that hands its arguments to the
+    // shared library, under the name that says which linker it is to be
+    let source = out.join("lld.cpp");
+    let text = "#include <cstdio>\n\
+                extern \"C\" int parles_native_link(const char *const *, unsigned long, char **);\n\
+                int main(int argc, char **argv) {\n\
+                \x20 char *said = nullptr;\n\
+                \x20 int failed = parles_native_link(argv, argc, &said);\n\
+                \x20 if (said) std::fputs(said, failed ? stderr : stdout);\n\
+                \x20 return failed;\n\
+                }\n";
+    std::fs::write(&source, text).expect("the file is written");
+    let compiler = std::env::var("CXX").unwrap_or_else(|_| "c++".to_string());
+    let linker = out.join("ld.lld");
+    let built = Command::new(&compiler)
+        .arg(&source)
+        .arg("-o")
+        .arg(&linker)
+        .arg(out.join("libparlesllvm.so"))
+        .arg(format!("-Wl,-rpath,{}", out.display()))
+        .status();
+    if !matches!(built, Ok(status) if status.success()) {
+        stop(&format!("{} could not compile {}", compiler, source.display()));
+    }
+    // what a program of these names does not reach
+    let unused = out.join("unused");
+    let listed = Command::new(&linker)
+        .args(["-pie", "--gc-sections", "--print-gc-sections", "--unresolved-symbols=ignore-all", "-e", "parles_run", "-o"])
+        .arg(&unused)
+        .args(names.iter().flat_map(|name| ["-u", name.as_str()]))
+        .arg("--whole-archive")
+        .arg(library)
+        .output();
+    let _ = std::fs::remove_file(&unused);
+    let listed = match listed {
+        Ok(listed) if listed.status.success() => String::from_utf8_lossy(&listed.stdout).into_owned(),
+        Ok(listed) => stop(&format!(
+            "the library of compiled programs could not be linked: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        )),
+        Err(e) => stop(&format!("{}: {}", linker.display(), e)),
+    };
+    // a line is `removing unused section LIBRARY(OBJECT):(SECTION)`
+    let mut gone: Vec<(&str, Vec<&str>)> = Vec::new();
+    let plain = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$-".contains(&b));
+    for line in listed.lines() {
+        let found = line
+            .strip_prefix("removing unused section ")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|rest| rest.rsplit_once("):("))
+            .and_then(|(file, section)| Some((file.rsplit_once('(')?.1, section)));
+        let Some((object, section)) = found else { continue };
+        if !plain(object) || !plain(section) {
+            println!("cargo:warning=the section {} of {} cannot be named in a linker script: the library of compiled programs is carried whole", section, object);
+            return;
+        }
+        match gone.last_mut() {
+            Some((last, sections)) if *last == object => sections.push(section),
+            _ => gone.push((object, vec![section])),
+        }
+    }
+    let mut script = String::from("SECTIONS {\n  /DISCARD/ : {\n");
+    for (object, sections) in &gone {
+        script.push_str(&format!("    *:{}({})\n", object, sections.join(" ")));
+    }
+    script.push_str("  }\n}\n");
+    let script_file = out.join("cut.lds");
+    std::fs::write(&script_file, script).expect("the file is written");
+    // the library without them; every one of the names must still be there
+    let object = library.with_extension("o");
+    let status = Command::new(&linker)
+        .args(["-r", "-o"])
+        .arg(&object)
+        .arg("-T")
+        .arg(&script_file)
+        .arg("--whole-archive")
+        .arg(library)
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(_) => stop("the library of compiled programs could not be cut down"),
+        Err(e) => stop(&format!("{}: {}", linker.display(), e)),
+    }
+    // (the linker has checked that nothing which is left refers to what is
+    // gone; the names themselves nothing refers to, so they are looked for:
+    // a program of the object file, which is thrown away, must have each)
+    let mut check = String::from("SECTIONS {\n");
+    for name in &names {
+        check.push_str(&format!("  ASSERT(DEFINED({}), \"{} is gone\")\n", name, name));
+    }
+    check.push_str("}\n");
+    let check_file = out.join("check.lds");
+    std::fs::write(&check_file, check).expect("the file is written");
+    let checked = Command::new(&linker)
+        .args(["-pie", "--unresolved-symbols=ignore-all", "-e", "parles_run", "-o"])
+        .arg(&unused)
+        .arg("-T")
+        .arg(&check_file)
+        .arg(&object)
+        .status();
+    let _ = std::fs::remove_file(&unused);
+    if !matches!(checked, Ok(status) if status.success()) {
+        stop("the library of compiled programs, cut down, has lost what programs are linked with");
+    }
+    if let Err(e) = std::fs::rename(&object, library) {
+        stop(&format!("{}: {}", library.display(), e));
+    }
+}
+
+/// The names that the objects of a library define, as the list at its
+/// start has them (the member `/` of an `ar` file: how many names there
+/// are, as many places, and the names, each ended by a 0), or none.
+fn defined(library: &[u8]) -> Vec<String> {
+    let listed = || -> Option<Vec<String>> {
+        if library.get(..8)? != b"!<arch>\n" || library.get(8..10)? != b"/ " {
+            return None;
+        }
+        let size: usize = std::str::from_utf8(library.get(56..66)?).ok()?.trim().parse().ok()?;
+        let list = library.get(68..68 + size)?;
+        let count = u32::from_be_bytes(list.get(..4)?.try_into().ok()?) as usize;
+        let names = list.get(4 + 4 * count..)?;
+        Some(names.split(|byte| *byte == 0).take(count).map(|name| String::from_utf8_lossy(name).into_owned()).collect())
+    };
+    listed().unwrap_or_default()
 }
 
 /// The `llvm-config` to ask, and the version it is of.

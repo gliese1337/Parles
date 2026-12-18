@@ -1490,13 +1490,24 @@ To build such a compiler (`build.rs`), there must be
   load: this crate without the feature, in the release profile
   (`PARLES_RUNTIME` names a `libparles.a` to take in its place).
 
-The load is 54 megabytes (the library 8, LLVM 46), and `parlesc` with it is
-one file of 56 (2 without the feature). The library is 28 megabytes as
-`cargo` builds it: what is for a debugger, and the LLVM code that the
-objects of Rust's own library have beside their code, are taken out of the
-one that is carried (`llvm-objcopy`, which is where `llvm-config` is, or
-the system's `objcopy`; `trim` in `build.rs`), and the programs made with
-it are the same in everything that is loaded. Only the part of LLVM for the
+The load is 48 megabytes (the library 2.6, LLVM 46), and `parlesc` with it
+is one file of 51 (2 without the feature). The library is 28 megabytes as
+`cargo` builds it, and what is carried is what a compiled program can come
+to of it, made in two steps (`build.rs`). What is for a debugger, and the
+LLVM code that the objects of Rust's own library have beside their code,
+are taken out (`trim`: `llvm-objcopy`, which is where `llvm-config` is, or
+the system's `objcopy`), which leaves 8 megabytes. Then the compiler goes,
+which is the same crate, with the parts of Rust's library that only it
+uses (`cut`): the LLD of the load, run as a program, links a program of the
+library and of the names that LLVM code can call (`parles_...`), says which
+sections it left out as unreached, and then links the library into one
+object file without them. (It is not asked to do the two at once, `-r
+--gc-sections`: a linker then drops what says how functions are unwound, or
+keeps it for functions that are gone. As it is, the object file has all of
+that, and the linker of a program drops what belongs to functions that are
+not there, as it does of any object file.) `build.rs` has the linker check
+that nothing which is left refers to what is gone, and that each of the
+names is still there. Only the part of LLVM for the
 processor it runs on is there: LLD would have all of them prepared, in case
 it is given LLVM code to link, and `build.rs` gives it functions that do
 nothing for the others, without which LLVM is twice the size. `parlesvm`,
@@ -1540,7 +1551,7 @@ code of every program has that name for eight bytes of 0, weakly, so that
 the linker takes the other when it is given one; the description of the
 program (`@parles_program`, whose form is now 3) says where it is, and the
 library takes it for its load when the program starts. So such a program
-is some 55 megabytes larger than another, and makes programs as `parlesc`
+is some 49 megabytes larger than another, and makes programs as `parlesc`
 does, of the same bytes; among them programs that use `native`, which it
 gives the load it has. On the machine, and in a program that `clang` made,
 there is no load: `native` leaves `there is nothing here to make programs
@@ -1694,7 +1705,7 @@ compiler in Parles is one that does:
 * How long: a test program is made in 0.2 s by `parlesc -o` and by the
   compiler in Parles (itself made with `-O0`) alike; a quarter of that is
   loading LLVM. The compiler in Parles makes itself in 10 s with `-O0`, of
-  which LLVM takes 5. It is one file of 58 megabytes.
+  which LLVM takes 5. It is one file of 53 megabytes.
 * The library that is carried, 8 megabytes where it was 28: the load is 54
   megabytes and was 74, `parlesc` 56 and 76, the compiler in Parles 58 and
   78. A program made with the one is the program made with the other but
@@ -1702,6 +1713,19 @@ compiler in Parles is one that does:
   sections that are loaded are the same bytes); the compiler in Parles
   still makes itself to the byte. The time to make a program is the same
   (five runs of each in turns: 0.17 to 0.23 s either way).
+* The library cut down to what a compiled program can come to, 2.6
+  megabytes where it was 8: the load is 48 megabytes, `parlesc` 51, the
+  compiler in Parles 53. A program made with it has what says how its
+  functions are unwound, as before (the test program: 896 descriptions
+  where there were 890, none that `readelf` objects to), and is 6 kilobytes
+  larger (0.8%), since sections of one name are one section in the object
+  file, and are kept or left out together. The compiler in Parles still
+  makes itself to the byte, and the time to make a program is the same.
+  With `-r --gc-sections` the object file is 1.6 megabytes and the test
+  program has 22 descriptions: that was tried, and left.
+  Programs linked with it do what the machine does (`llvmdiff.py` with `-`
+  on 5,015 generated programs and fragments, 1,313 compile and run, some of
+  them with `-O0`), and the two compilers make the same bytes (50 programs).
 
 ### What it does not do
 
