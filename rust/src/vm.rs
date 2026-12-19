@@ -579,6 +579,8 @@ pub enum Value {
     Nat(u64),
     /// an `f64`, or an `f32` as the `f64` that it is
     Float(f64),
+    /// a pointer: an address of C's
+    Ptr(usize),
 }
 
 /// A number with a fraction as the machine shows it: with the fewest
@@ -612,6 +614,8 @@ impl fmt::Display for Value {
             Value::Int(n) => write!(f, "{}", n),
             Value::Nat(n) => write!(f, "{}", n),
             Value::Float(x) => write!(f, "{}", shortest(*x)),
+            Value::Ptr(0) => write!(f, "<null>"),
+            Value::Ptr(at) => write!(f, "<ptr {:#x}>", at),
             Value::Str(s) => write!(f, "{}", &***s),
             Value::Quot(_) => write!(f, "<quotation>"),
             Value::Clos(..) => write!(f, "<closure>"),
@@ -844,6 +848,7 @@ fn equal(a: &Value, b: &Value) -> bool {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Nat(a), Value::Nat(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Ptr(a), Value::Ptr(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a.text == b.text,
             (Value::Data(a), Value::Data(b)) => {
                 if Rc::ptr_eq(a, b) {
@@ -940,6 +945,7 @@ fn order(a: &Value, b: &Value) -> Ordering {
             Value::Cursor(_) => 8,
             Value::Nat(_) => 9,
             Value::Float(_) => 10,
+            Value::Ptr(_) => 11,
         }
     }
     // (the keys of most maps)
@@ -955,6 +961,7 @@ fn order(a: &Value, b: &Value) -> Ordering {
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
             (Value::Nat(a), Value::Nat(b)) => a.cmp(b),
             (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+            (Value::Ptr(a), Value::Ptr(b)) => a.cmp(b),
             (Value::Str(a), Value::Str(b)) => a.text.cmp(&b.text),
             (Value::Data(a), Value::Data(b)) => {
                 if Rc::ptr_eq(a, b) {
@@ -1045,10 +1052,12 @@ fn native(file: &Value, code: &Value, name: &Value, level: &Value, linked: &Valu
 /// fraction.  Two more codes are for the bits of an `f64` (`types::BITS`,
 /// `types::UNBITS`).
 fn fit(v: &Value, code: i64, converted: bool) -> Result<Value, String> {
-    use crate::types::{coded, range_of, BITS, UNBITS};
+    use crate::types::{coded, range_of, ADDRESS, AT_ADDRESS, BITS, UNBITS};
     match (code, v) {
         (BITS, Value::Float(x)) => return Ok(Value::Nat(x.to_bits())),
         (UNBITS, Value::Nat(n)) => return Ok(Value::Float(f64::from_bits(*n))),
+        (ADDRESS, Value::Ptr(at)) => return Ok(Value::Nat(*at as u64)),
+        (AT_ADDRESS, Value::Nat(n)) => return Ok(Value::Ptr(*n as usize)),
         _ => {}
     }
     let ty = coded(code).ok_or_else(|| format!("no number type {}", code))?;
@@ -1742,7 +1751,44 @@ fn execute<W: Write>(
             }
             Op::Exit => return Ok(End::Exit(int(&v1)?)),
             Op::Fit => fit(&v1, int(&v2)?, false)?,
-            Op::To => fit(&v1, int(&v2)?, true)?,
+            Op::To => {
+                // (an address is of when the program runs, not of before)
+                if init && int(&v2)? >= crate::types::ADDRESS {
+                    let word = if int(&v2)? == crate::types::ADDRESS { "address" } else { "pointer" };
+                    return Err(initialising(word, mode));
+                }
+                fit(&v1, int(&v2)?, true)?
+            }
+            Op::Null => Value::Ptr(0),
+            Op::Alloc | Op::Free | Op::Load | Op::Store | Op::Offset | Op::Pstr | Op::Pstrn | Op::Strp if init => {
+                let word = match op {
+                    Op::Alloc => "alloc",
+                    Op::Free => "free",
+                    Op::Load => "load",
+                    Op::Store => "store",
+                    Op::Offset => "offset",
+                    Op::Pstr => "ptr-str",
+                    Op::Pstrn => "ptr-str-n",
+                    _ => "str-ptr",
+                };
+                return Err(initialising(word, mode));
+            }
+            Op::Alloc => ffi::alloc(&v1, int(&v2)?)?,
+            Op::Free => {
+                ffi::release(&v1)?;
+                Value::None
+            }
+            Op::Load => ffi::load(&v1, int(&v2)?)?,
+            Op::Store => {
+                let value = stack.pop().ok_or("stack underflow")?;
+                ffi::store(&v1, int(&v2)?, &value)?;
+                Value::None
+            }
+            Op::Offset => ffi::offset(&v1, &v2)?,
+            Op::Pstr => ffi::text(&v1)?,
+            Op::Pstrn => ffi::text_of(&v1, &v2)?,
+            Op::Strp => ffi::copy(text(&v1)?)?,
+            Op::Blen => Value::Int(text(&v1)?.len() as i64),
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;
                 if at > stack.len() {
@@ -1807,6 +1853,7 @@ fn restore(
             Ref::Num(n) => Value::Int(n),
             Ref::Nat(n) => Value::Nat(n),
             Ref::Float(bits) => Value::Float(f64::from_bits(bits)),
+            Ref::Null => Value::Ptr(0),
             Ref::Str(s) => Value::Str(Text::new(s)),
             Ref::Obj(n) => objects.get(n).ok_or_else(|| format!("no object @{} yet", n))?.clone(),
         })
@@ -1913,7 +1960,8 @@ fn reached(prog: &[Quotation], main: &Value) -> Result<HashSet<(u64, usize)>, St
                 Value::Group(group) => values.extend(group.items.iter().cloned()),
                 Value::Map(tree) => values.extend(pairs(tree).into_iter().cloned()),
                 Value::Cursor(cursor) => values.push(cursor.over.clone()),
-                Value::None | Value::Int(_) | Value::Nat(_) | Value::Float(_) | Value::Str(_) | Value::Quot(_) => {}
+                Value::None | Value::Int(_) | Value::Nat(_) | Value::Float(_) | Value::Ptr(_) | Value::Str(_)
+                | Value::Quot(_) => {}
             }
         } else if let Some((quot, below, env)) = code.pop() {
             for instr in &prog[quot].instrs {
@@ -2098,6 +2146,8 @@ impl Shot {
             Value::Int(n) => left.push(Ref::Num(*n)),
             Value::Nat(n) => left.push(Ref::Nat(*n)),
             Value::Float(x) => left.push(Ref::Float(x.to_bits())),
+            Value::Ptr(0) => left.push(Ref::Null),
+            Value::Ptr(_) => return Err("a pointer cannot be among the values that a program starts with".to_string()),
             Value::Str(text) => left.push(Ref::Str(text.to_string())),
             Value::Quot(_) => return Err("a quotation that is not a closure".to_string()),
             Value::Clos(quot, env) => {
@@ -2227,6 +2277,7 @@ fn parse_ref(item: &str) -> Result<Ref, String> {
     let rest = item.get(1..).ok_or("empty item")?;
     Ok(match item.as_bytes()[0] {
         b'-' if rest.is_empty() => Ref::None,
+        b'#' if rest == "0p" => Ref::Null,
         b'#' => match (rest.strip_suffix('u'), rest.strip_prefix('f')) {
             (Some(n), _) => Ref::Nat(number(n)?),
             (_, Some(bits)) if bits.len() == 16 => {

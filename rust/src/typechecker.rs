@@ -34,7 +34,7 @@ use crate::ast::{
     flat, islet, letchain, node_id, Arm, Lit, Literal, Match, Node, Scope, ScopeKind, SeqKind, ARGS, ENTRY,
     EXIT, START, TOP,
 };
-use crate::builtins::{item_word, ARITHMETIC, ITER, SIZE};
+use crate::builtins::{item_word, ARITHMETIC, ITER, POINTED, SIZE};
 use crate::data::{builtin_app, Data, BUILTIN_TYPES};
 use crate::format::{self, ArgType};
 use crate::types::{
@@ -2932,6 +2932,10 @@ impl Checker {
                         self.note_number(node, result.clone());
                     }
                 }
+                // (or the word on a pointer)
+                if let Some(carrier) = pointed(Checker::source_name(&w.val), &effect) {
+                    self.note_number(node, carrier);
+                }
                 Ok((effect, true))
             }
             Node::Word(w) => {
@@ -2969,6 +2973,15 @@ impl Checker {
                     if let Type::Func(f) = &t {
                         if let Some(result) = f.output.top.last() {
                             self.note_number(node, result.clone());
+                        }
+                    }
+                }
+                // the type of the pointer that a word on a pointer is given
+                // or leaves, for what it points to
+                if place == 0 && POINTED.contains(&w.val.as_str()) && !self.forward.contains_key(&w.val) {
+                    if let Type::Func(f) = &t {
+                        if let Some(carrier) = pointed(&w.val, f) {
+                            self.note_number(node, carrier);
                         }
                     }
                 }
@@ -3015,7 +3028,7 @@ impl Checker {
         // a C function: the word says its type; a library: nothing happens
         if word.starts_with(crate::foreign::WORD) {
             let row = self.fresh();
-            return crate::foreign::effect(word, &row)
+            return crate::foreign::effect(word, &row, &mut || self.fresh())
                 .ok_or_else(|| format!("Internal compiler error: no C function in {}", word));
         }
         if word.starts_with(crate::foreign::LIBRARY) {
@@ -6207,6 +6220,50 @@ fn narrow(w: &mut crate::ast::Word, number: Option<&str>) {
     }
 }
 
+/// For a word on a pointer that needs to know what the pointer points to
+/// (`builtins::POINTED`): the type among those of its effect that says so,
+/// which is noted as the type of a number is (`note_number`).  It is what
+/// `load` leaves, or the pointer that the word leaves or is given.
+fn pointed(word: &str, effect: &FuncType) -> Option<Type> {
+    match word {
+        "load" | "alloc" | "offset" => effect.output.top.last().cloned(),
+        "store" | "item-size" => effect.input.top.last().cloned(),
+        _ => None,
+    }
+}
+
+/// A word on a pointer says what the pointer points to (`load:u8`,
+/// `store:ptr`), from the type that was noted for it; or what is wrong.
+fn point(w: &mut crate::ast::Word, noted: Option<&Option<Type>>) -> Result<(), String> {
+    if !POINTED.contains(&w.val.as_str()) {
+        return Ok(());
+    }
+    // (what `load` leaves is what is pointed to; the others have a pointer)
+    let to = match (w.val.as_str(), noted) {
+        ("load", Some(Some(ty))) => Some(ty),
+        (_, Some(Some(Type::App(a)))) if &*a.name == "ptr" => a.args.first(),
+        _ => None,
+    };
+    let name = match to {
+        Some(Type::Atom(name)) if NUMBERS.contains(&&**name) => name.to_string(),
+        Some(Type::App(a)) if &*a.name == "ptr" => "ptr".to_string(),
+        None | Some(Type::Var(_)) => {
+            return Err(format!(
+                "{}: the type of what the pointer points to is not known here; say it, as in (alloc 16) : (ptr u8)",
+                w.val
+            ))
+        }
+        Some(_) => {
+            return Err(format!(
+                "{}: what a pointer points to is a number or a pointer, for the words that read, write and measure it",
+                w.val
+            ))
+        }
+    };
+    w.val = format!("{}:{}", w.val, name);
+    Ok(())
+}
+
 /// Is this the type of a number, or a variable for one?
 fn numberish(t: &Type) -> bool {
     match t {
@@ -6223,9 +6280,16 @@ fn set_types(
     entry: Option<&str>,
 ) -> Result<(), String> {
     let mut bad: Option<(i128, i64)> = None;
+    // what is wrong with a word on a pointer: of several, the one whose
+    // message is first as strings are ordered
+    let mut lost: Option<String> = None;
     let mut work = vec![node];
     while let Some(node) = work.pop() {
         // the number types that were found (see `Checker::note_number`)
+        let noted = match &*node {
+            Node::Word(_) => types.get(&number_key(node)),
+            _ => None,
+        };
         let number = match &*node {
             Node::Literal(Literal { val: Lit::Num(_) | Lit::Nat(_) | Lit::Float(_), .. }) | Node::Word(_) => {
                 match types.get(&number_key(node)) {
@@ -6304,6 +6368,9 @@ fn set_types(
                 Some(name) => {
                     w.val = name.clone();
                     narrow(w, number.as_deref());
+                    if let Err(message) = point(w, noted) {
+                        lost = Some(lost.map_or(message.clone(), |other| other.min(message)));
+                    }
                 }
                 None => {
                     return Err(format!(
@@ -6312,7 +6379,12 @@ fn set_types(
                     ))
                 }
             },
-            Node::Word(w) => narrow(w, number.as_deref()),
+            Node::Word(w) => {
+                narrow(w, number.as_deref());
+                if let Err(message) = point(w, noted) {
+                    lost = Some(lost.map_or(message.clone(), |other| other.min(message)));
+                }
+            }
             Node::Literal(_) | Node::Build(_) => {}
         }
     }
@@ -6320,6 +6392,9 @@ fn set_types(
         let ty = crate::types::coded(code).unwrap_or(DEFAULT_NUMBER);
         let (least, most) = range_of(ty).unwrap_or((0, 0));
         return Err(format!("The number {} is not {}: {} to {}", n, article(ty), least, most));
+    }
+    if let Some(message) = lost {
+        return Err(message);
     }
     Ok(())
 }

@@ -116,6 +116,29 @@ pub fn narrow(name: &str) -> bool {
     matches!(name, "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "f32")
 }
 
+/// What a pointer can point to, as far as the machine reads, writes and
+/// measures it: a number, or another pointer (`ptr`).  The number that the
+/// machine knows it by (a number type's own, or `POINTER`), and how many
+/// bytes it is.
+pub const POINTER: i64 = 11;
+
+pub fn pointee(name: &str) -> Option<(i64, i64)> {
+    let size = match name {
+        "i8" | "u8" => 1,
+        "i16" | "u16" => 2,
+        "i32" | "u32" | "f32" => 4,
+        "i64" | "u64" | "f64" => 8,
+        "ptr" => return Some((POINTER, 8)),
+        _ => return None,
+    };
+    Some((code_of(name)?, size))
+}
+
+/// What `to` is given for the two words that are the number of an address
+/// and the address of a number.
+pub const ADDRESS: i64 = 13;
+pub const AT_ADDRESS: i64 = 14;
+
 /// A number type with its article.
 pub fn article(ty: &str) -> String {
     format!("{} {}", if ty.starts_with(['i', 'f']) { "an" } else { "a" }, ty)

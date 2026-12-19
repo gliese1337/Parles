@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 int8_t t_i8(int8_t);
 int16_t t_i16(int16_t);
@@ -31,6 +32,13 @@ double t_sumf(int32_t, ...);
 const char *t_join(const char *, ...);
 int32_t t_fail(int32_t);
 void t_say(const char *);
+int64_t t_total(const int32_t *, int32_t);
+void t_fill(double *, int32_t, double);
+char *t_upper(const char *);
+void t_swap(int16_t *, int16_t *);
+const char **t_words(void);
+void *t_same(void *);
+int64_t t_deref(int32_t, ...);
 
 int main(void) {
     printf("%d %d %d %d\n", t_i8(5), t_i8(127), t_i8(-128), t_i8(-1));
@@ -62,5 +70,30 @@ int main(void) {
     printf("before\n");
     t_say("hello");
     printf("after\n");
+    int32_t *xs = calloc(5, sizeof *xs);
+    for (int i = 0; i < 5; i++) xs[i] = (i + 1) * -1000000;
+    printf("%" PRId64 " %" PRId64 "\n", t_total(xs, 5), t_total(xs + 3, 2));
+    double *ds = calloc(4, sizeof *ds);
+    t_fill(ds, 4, 0.5);
+    printf("%g %g %g %g\n", ds[0], ds[1], ds[2], ds[3]);
+    char *shout = t_upper("made by c");
+    printf("%s %c\n", shout, shout[1]);
+    free(shout);
+    int16_t *pair = calloc(2, sizeof *pair);
+    pair[0] = -3;
+    pair[1] = 30000;
+    t_swap(pair, pair + 1);
+    printf("%d %d\n", pair[0], pair[1]);
+    const char **words = t_words();
+    printf("%s %s %s %d\n", words[0], words[1], words[2], words[3] == 0);
+    printf("%d %d\n", t_same(0) == 0, t_same(xs) == (void *)xs);
+    int64_t *wide = calloc(2, sizeof *wide);
+    wide[0] = INT64_MAX;
+    wide[1] = -7;
+    printf("%" PRId64 " %" PRId64 "\n", t_deref(0), t_deref(2, wide, wide + 1));
+    free(xs);
+    free(ds);
+    free(pair);
+    free(wide);
     return 3;
 }

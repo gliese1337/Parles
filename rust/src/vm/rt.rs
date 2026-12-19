@@ -880,6 +880,45 @@ op!(parles_op_exit, |rt, a, b| finish(int(a)? as i32));
 op!(parles_op_fit, |rt, a, b| fit(a, int(b)?, false)?);
 op!(parles_op_to, |rt, a, b| fit(a, int(b)?, true)?);
 op!(parles_op_errno, |rt, a, b| Value::Int(rt.c.errno as i64));
+op!(parles_op_null, |rt, a, b| Value::Ptr(0));
+op!(parles_op_alloc, |rt, a, b| super::ffi::alloc(a, int(b)?)?);
+op!(parles_op_free, |rt, a, b| {
+    super::ffi::release(a)?;
+    Value::None
+});
+op!(parles_op_load, |rt, a, b| super::ffi::load(a, int(b)?)?);
+op!(parles_op_store, |rt, a, b| {
+    let value = pop()?;
+    super::ffi::store(a, int(b)?, &value)?;
+    Value::None
+});
+op!(parles_op_offset, |rt, a, b| super::ffi::offset(a, b)?);
+op!(parles_op_pstr, |rt, a, b| super::ffi::text(a)?);
+op!(parles_op_pstrn, |rt, a, b| super::ffi::text_of(a, b)?);
+op!(parles_op_strp, |rt, a, b| super::ffi::copy(text(a)?)?);
+op!(parles_op_blen, |rt, a, b| Value::Int(text(a)?.len() as i64));
+
+/// The pointer on top of the stack.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_ptr() -> usize {
+    match pop() {
+        Ok(Value::Ptr(at)) => at,
+        Ok(v) => fault(&format!("expected a pointer to give to a C function, found {}", v)),
+        Err(message) => fault(&message),
+    }
+}
+
+/// The pointer that C gave goes on the stack.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_push_ptr(at: usize) {
+    push(Value::Ptr(at));
+}
 // (a compiled program calls C by itself: see below)
 op!(parles_op_ccall, |rt, a, b| return Err("a call of no C function".to_string()));
 

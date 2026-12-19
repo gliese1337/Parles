@@ -89,7 +89,8 @@
 //!
 //! The objects are numbered from 0 in the order of their lines, and each
 //! refers only to objects before it.  What an object or a variable holds is
-//! written `#N`, `#Nu` or `#fX` (a number, as in an instruction), `"...` (a
+//! written `#N`, `#Nu` or `#fX` (a number, as in an instruction), `#0p` (the
+//! null pointer), `"...` (a
 //! string, base64), `@N` (an object) or
 //! `-` (nothing: a variable that was never bound).  The objects are
 //!
@@ -115,6 +116,15 @@
 //! and `n = ccall #N` calls function N: it pops the arguments, C's first
 //! parameter first, and pushes the result if there is one.  `s = errno` is
 //! C's `errno` as the last such call left it.
+//!
+//! Pointers (addresses of C's) have instructions of their own: `null`;
+//! `alloc rN #S` (room for as many items as the register says, of S bytes
+//! each); `free rN`; `load rN #T` and `store rN #T` (what is at the
+//! pointer, read or written as a number of the type whose number is T, 11
+//! for a pointer; `store` pops what it writes); `offset rN rM` (so many
+//! bytes on); `pstr rN`, `pstrn rN rM` and `strp rN` (a string of C's read,
+//! so many bytes read, a string copied for C); `blen rN` (the bytes of a
+//! string).  `to` with 13 and 14 is the address as a number, and back.
 //!
 //! An environment is the variables that a call left for the closures made
 //! during it.  Its number says when it was made: the machine numbers
@@ -281,6 +291,32 @@ pub enum Op {
     Ccall,
     /// C's `errno` as the last `ccall` left it.
     Errno,
+    /// The null pointer.
+    Null,
+    /// A pointer to room for as many items as the first argument says, of
+    /// as many bytes each as the second, all zero: from C's `malloc`.
+    Alloc,
+    /// C's `free` of the pointer in the argument.
+    Free,
+    /// What is at the pointer in the first argument: a number of the type
+    /// whose number is the second (`types::pointee`), or a pointer.
+    Load,
+    /// Pops a value and writes it at the pointer in the first argument, as
+    /// one of the type whose number is the second.
+    Store,
+    /// The pointer in the first argument moved on by as many bytes as the
+    /// second says.
+    Offset,
+    /// The string of C's at the pointer in the argument, up to its 0 byte,
+    /// copied.
+    Pstr,
+    /// The same, for as many bytes as the second argument says.
+    Pstrn,
+    /// A pointer to a copy of the string in the argument as C has strings
+    /// (with a 0 byte after it), from C's `malloc`.
+    Strp,
+    /// How many bytes the string in the argument is.
+    Blen,
     /// Makes a program of the system, or an object file: the first argument
     /// is the name of the file to write and the second the LLVM code.
     /// Popped from the stack are the name that the code goes by, how fast
@@ -290,7 +326,7 @@ pub enum Op {
     Native,
 }
 
-const OPS: [(Op, &str); 52] = [
+const OPS: [(Op, &str); 62] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -343,6 +379,16 @@ const OPS: [(Op, &str); 52] = [
     (Op::Flt, "flt"),
     (Op::Ccall, "ccall"),
     (Op::Errno, "errno"),
+    (Op::Null, "null"),
+    (Op::Alloc, "alloc"),
+    (Op::Free, "free"),
+    (Op::Load, "load"),
+    (Op::Store, "store"),
+    (Op::Offset, "offset"),
+    (Op::Pstr, "pstr"),
+    (Op::Pstrn, "pstrn"),
+    (Op::Strp, "strp"),
+    (Op::Blen, "blen"),
 ];
 
 impl Op {
@@ -463,6 +509,8 @@ pub enum Ref {
     Nat(u64),
     /// an `f32` or an `f64`, as the 64 bits of the second
     Float(u64),
+    /// the null pointer (no other pointer is there before `main`)
+    Null,
     Str(String),
     /// an object, by number
     Obj(usize),
@@ -475,6 +523,7 @@ impl fmt::Display for Ref {
             Ref::Num(n) => write!(f, "#{}", n),
             Ref::Nat(n) => write!(f, "#{}u", n),
             Ref::Float(bits) => write!(f, "#f{:016x}", bits),
+            Ref::Null => write!(f, "#0p"),
             Ref::Str(s) => write!(f, "\"{}", base64::encode(s.as_bytes())),
             Ref::Obj(n) => write!(f, "@{}", n),
         }

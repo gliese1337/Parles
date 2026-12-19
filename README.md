@@ -809,9 +809,10 @@ The type is written as every type is, the top of the stack last, and C's first p
 | `bool` | `bool` |
 | `str`, given | `const char *`: a copy that ends in a 0, there until the function returns; a string with a 0 character in it stops the program |
 | `str`, given back | `char *` that C keeps: it is copied; a null pointer, or bytes that are not UTF-8, stop the program |
+| `(ptr u8)`, `(ptr (ptr i32))`, `(ptr 'a)` | any pointer: the address (see "Pointers" below) |
 | no result | `void` |
 
-`...` stands where C's own `...` is: after it (nearer the top) are the parameters that C names, before it one shape of what follows, of the types `i32 i64 u32 u64 f64 str` (C would make anything smaller one of these). Another shape is another foreign word of the same C function, which can have the same name, as any two words of different types can (see "Overloaded Words"):
+`...` stands where C's own `...` is: after it (nearer the top) are the parameters that C names, before it one shape of what follows, of the types `i32 i64 u32 u64 f64 str` and pointers (C would make anything smaller one of these). Another shape is another foreign word of the same C function, which can have the same name, as any two words of different types can (see "Overloaded Words"):
 
     #foreign printf : (A ... str -> A i32);
     #foreign printf : (A i64 str ... str -> A i32);
@@ -824,7 +825,43 @@ A foreign word is a definition like any other: it is in scope from its statement
 
 Where a library is looked for: `parlesvm` loads the shared library when the program first calls a C function, from the directories that the environment variable `PARLES_LIBRARY_PATH` names (separated by colons) and then from the system's; `parlesc -o` links the program with it, looking in the same places; and with `parlesc --llvm` the libraries are named to `clang` as for a C program (`-lname`). `parlesvm` calls C on x86-64 Linux only, for now.
 
-Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. Pointers, C structs and functions given to C are not there yet. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
+Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. C structs and functions given to C are not there yet. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
+
+Pointers
+-----
+
+`(ptr u8)` is the type of a pointer to a `u8`: an address of C's. What a pointer points to is a number of any type or another pointer. The words on pointers are as unsafe as C is: nothing knows what is at an address, or whether anything is.
+
+    #foreign frexp : (A (ptr i32) f64 -> A f64);
+
+    \main [argv argc ->
+        \e (alloc 1) : (ptr i32);       _room for one i32, from C's malloc, all zero_
+        \m frexp 40.0 e;
+        print "%g %d" m e.load;         _0.625 6_
+        free e;
+        0]
+
+| Word | Type | |
+|---|---|---|
+| `null` | `(A -> A (ptr 'a))` | the null pointer; `= p null` asks whether `p` is |
+| `alloc` | `(A i64 -> A (ptr 'a))` | room for so many items, all zero, from C's `malloc` |
+| `free` | `(A (ptr 'a) -> A)` | C's `free`; what C allocated is freed with it too |
+| `load` | `(A (ptr 'a) -> A 'a)` | what is at the pointer: `p.load` |
+| `store` | `(A 'a (ptr 'a) -> A)` | writes it: `p.store 5` |
+| `offset` | `(A i64 (ptr 'a) -> A (ptr 'a))` | `p.offset n` is C's `p + n`: so many items on |
+| `cast` | `(A (ptr 'a) -> A (ptr 'b))` | the same address, as a pointer to something else |
+| `address`, `pointer` | `(A (ptr 'a) -> A u64)`, `(A u64 -> A (ptr 'a))` | the address as a number, and back |
+| `item-size` | `(A (ptr 'a) -> A i64)` | how many bytes what it points to is: C's `sizeof *p` |
+| `ptr-str` | `(A (ptr u8) -> A str)` | the string of C's that is there, up to its 0 byte, copied |
+| `ptr-str-n` | `(A i64 (ptr u8) -> A str)` | the same for so many bytes: `p.ptr-str-n 5` |
+| `str-ptr` | `(A str -> A (ptr u8))` | a copy of the string as C has strings, from `malloc`: to be freed |
+| `byte-length` | `(A str -> A i64)` | how many bytes the string is as UTF-8 (`length` counts characters) |
+
+`load`, `store`, `alloc`, `offset` and `item-size` need to know what the pointer points to, and that has to be known from the code where the word is used: `\get [p -> load p]` is refused (`load: the type of what the pointer points to is not known here; say it, as in (alloc 16) : (ptr u8)`), and `\get [p : (ptr u8) -> load p]` is not; `\b alloc 4; b.store 5u8` says it by what is stored. A number that nothing else settles is an `i64`, there as anywhere.
+
+`load`, `store`, `ptr-str` and `ptr-str-n` stop the program at a null pointer; any other address they take on trust. A `str` that a foreign word gives back is copied and never freed; where C says who frees, or may give a null pointer, declare the result `(ptr u8)` and read it with `ptr-str`.
+
+Before `main` is called there are no pointers but `null`: `cast`, `item-size` and `byte-length` can be used there, and each of the other words is an error (`Initialisation error: only main, and what it calls, can alloc`).
 
 Comments
 =====

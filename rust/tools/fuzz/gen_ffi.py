@@ -6,7 +6,7 @@ makes the same calls: what the three print must be the same.
                                                                         and builds and runs them
 
 COUNT functions are made.  Each takes up to 22 arguments of the types that a foreign word can
-have, in any order (so more than the registers hold, of either kind, by turns), some after `...`,
+have, pointers among them, in any order (so more than the registers hold, of either kind, by turns), some after `...`,
 and gives back a number worked out from all of them, as one of those types.  Each is called
 with what the edges of its types are, and with numbers taken at random.
 
@@ -20,9 +20,12 @@ import os, random, struct, subprocess, sys
 INTS = {'i8': (-2**7, 2**7 - 1), 'i16': (-2**15, 2**15 - 1), 'i32': (-2**31, 2**31 - 1), 'i64': (-2**63, 2**63 - 1),
         'u8': (0, 2**8 - 1), 'u16': (0, 2**16 - 1), 'u32': (0, 2**32 - 1), 'u64': (0, 2**64 - 1)}
 C = {'i8': 'int8_t', 'i16': 'int16_t', 'i32': 'int32_t', 'i64': 'int64_t', 'u8': 'uint8_t', 'u16': 'uint16_t',
-     'u32': 'uint32_t', 'u64': 'uint64_t', 'f32': 'float', 'f64': 'double', 'bool': 'bool', 'str': 'const char *'}
+     'u32': 'uint32_t', 'u64': 'uint64_t', 'f32': 'float', 'f64': 'double', 'bool': 'bool', 'str': 'const char *',
+     'ptr': 'int64_t *'}
+# (a pointer is one to an i64: what is given is a pointer to room with a number in it, which the
+# function reads, and what is given back is a pointer to the number that was worked out)
 TYPES = list(C)
-WIDE = ['i32', 'i64', 'u32', 'u64', 'f64', 'str']
+WIDE = ['i32', 'i64', 'u32', 'u64', 'f64', 'str', 'ptr']
 WORDS = ['', 'a', 'hello', 'two words', 'x-y_z', 'longer than the others, by far']
 
 def single(x): return struct.unpack('f', struct.pack('f', x))[0]
@@ -34,6 +37,7 @@ def value(rnd, t):
         return rnd.choice([lo, hi, 0, 1, hi - 1, lo + 1, rnd.randint(lo, hi), rnd.randint(max(lo, -99), min(hi, 99))])
     if t == 'bool': return rnd.random() < 0.5
     if t == 'str': return rnd.choice(WORDS)
+    if t == 'ptr': return rnd.randint(-10**6, 10**6)
     x = rnd.choice([0.0, 1.5, -2.25, 1e10, -1e-10, 0.1, rnd.uniform(-1000, 1000), float(rnd.randint(-50, 50))])
     return single(x) if t == 'f32' else x
 
@@ -45,12 +49,14 @@ def in_c(t, v):
         return '(-2147483647 - 1)' if v == -2**31 else '%d' % v
     if t == 'bool': return 'true' if v else 'false'
     if t == 'str': return '"%s"' % v
+    if t == 'ptr': return 'boxed(%d)' % v
     return ('(float)%r' if t == 'f32' else '%r') % v
 
 def in_parles(t, v):
     if t in INTS: return '%d' % v
     if t == 'bool': return '#t' if v else '#f'
     if t == 'str': return '"%s"' % v
+    if t == 'ptr': return '(boxed %d)' % v
     return repr(v) if any(c in repr(v) for c in '.e') else repr(v) + '.0'
 
 def function(rnd, n):
@@ -80,13 +86,17 @@ def c_function(name, args, fixed, result):
             lines.append('    %s a%d = va_arg(rest, %s);' % (C[args[i]], i, C[args[i]]))
         lines.append('    va_end(rest);')
     for i, t in enumerate(args):
-        term = 'strlen(a%d)' % i if t == 'str' else '(a%d ? 1 : 0)' % i if t == 'bool' else 'a%d' % i
+        term = 'strlen(a%d)' % i if t == 'str' else '(a%d ? 1 : 0)' % i if t == 'bool' else '*a%d' % i if t == 'ptr' else 'a%d' % i
         lines.append('    acc += %d * (double)%s;' % (i + 1, term))
     if result is None: lines.append('    noted = acc;')
     elif result == 'str':
         lines.append('    static char made[64];')
         lines.append('    snprintf(made, sizeof made, "<%.9g>", acc);')
         lines.append('    return made;')
+    elif result == 'ptr':
+        lines.append('    static int64_t cell;')
+        lines.append('    cell = (int64_t)fmod(acc, 100000);')
+        lines.append('    return &cell;')
     elif result == 'bool': lines.append('    return ((int64_t)fmod(fabs(acc), 1000)) & 1;')
     elif result == 'f64': lines.append('    return acc / 3;')
     elif result == 'f32': lines.append('    return (float)(acc / 3);')
@@ -101,7 +111,8 @@ def prototype(name, args, fixed, result):
     return '%s %s(%s);' % (C[result] if result else 'void', name, params)
 
 def foreign(name, args, fixed, result):
-    listed = list(reversed(args))
+    listed = ['(ptr i64)' if t == 'ptr' else t for t in reversed(args)]
+    if result == 'ptr': result = '(ptr i64)'
     if fixed is not None: listed.insert(len(args) - fixed, '...')
     return '#foreign %s : (%s -> A%s);' % (name, ' '.join(['A'] + listed), ' ' + result if result else '')
 
@@ -114,6 +125,7 @@ def calls(rnd, name, args, fixed, result):
     p = ' '.join([name] + [in_parles(t, v) for t, v in zip(args, values)])
     if result is None: return '%s; printf("%%.17g\\n", noted_now());' % c, '%s; print "%%.17g" noted_now' % p
     if result == 'str': return 'printf("%%s\\n", %s);' % c, 'print %s' % p
+    if result == 'ptr': return 'printf("%%lld\\n", (long long)*%s);' % c, 'print "%%d" load %s' % p
     if result == 'bool': return 'printf("%%d\\n", %s);' % c, 'print if (%s) ["1"] ["0"]' % p
     if result == 'f64': return 'printf("%%.17g\\n", %s);' % c, 'print "%%.17g" %s' % p
     if result == 'f32': return 'printf("%%.9g\\n", %s);' % c, 'print "%%.9g" %s' % p
@@ -125,8 +137,10 @@ def write(dir, count, seed):
     funcs = [function(rnd, n) for n in range(count)]
     head = '#include <math.h>\n#include <stdarg.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n'
     lib = [head, 'static double noted;', 'double noted_now(void) { return noted; }'] + [c_function(*f) for f in funcs]
-    main = [head, 'double noted_now(void);'] + [prototype(*f) for f in funcs] + ['int main(void) {']
-    prog = ['#library "gen";', '#foreign noted_now : (A -> A f64);'] + [foreign(*f) for f in funcs] + ['\\main [argv argc ->']
+    box = '#include <stdlib.h>\nstatic int64_t *boxed(int64_t v) { int64_t *p = malloc(sizeof *p); *p = v; return p; }'
+    main = [head, box, 'double noted_now(void);'] + [prototype(*f) for f in funcs] + ['int main(void) {']
+    prog = ['#library "gen";', '#foreign noted_now : (A -> A f64);'] + [foreign(*f) for f in funcs]
+    prog += ['\\boxed [v -> \\p (alloc 1) : (ptr i64); p.store v; p];', '\\main [argv argc ->']
     for f in funcs:
         for _ in range(4):
             c, p = calls(rnd, *f)

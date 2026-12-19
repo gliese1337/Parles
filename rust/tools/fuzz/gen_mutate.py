@@ -643,6 +643,21 @@ str-f64 "1.5" ; f64-bits 1.5 ; bits-f64 4609434218613702656
 #foreign sum "t_sum" : (A ... i32 -> A i64) ; #foreign sum "t_sum" : (A i64 i64 ... i32 -> A i64) ; sum 0 ; sum 2 5 6
 \use [#foreign time : (A i64 -> A i64) ; time 0] ; errno
 """,
+    # pointers: the words on them, what they point to, and pointers given to C (for the
+    # compilers only, as the group before)
+    'pointers': r"""
+\b (alloc 4) : (ptr i32) ; b.store 7 ; (b.offset 1).store -2 ; + b.load (b.offset 1).load
+\b alloc 1 ; b.store 5u8 ; b.load ; item-size b ; free b
+\get [p -> + 1 load p] ; \b alloc 2 ; get b
+\get [p : (ptr u8) -> load p] ; get str-ptr "A"
+null : (ptr f64) ; = null null ; address null ; pointer 0
+\s str-ptr "abc" ; ptr-str s ; s.ptr-str-n 2 ; byte-length "abc" ; (s.offset 1).load
+\pp (alloc 1) : (ptr (ptr i16)) ; pp.store null ; pp.load ; ((cast pp) : (ptr u64)).load
+\load [x : str -> x] ; \b (alloc 1) : (ptr u8) ; load "s" ; load b
+#foreign malloc : (A u64 -> A (ptr u8)) ; #foreign memset : (A u64 i32 (ptr 'a) -> A (ptr 'a)) ; memset (malloc 8) 0 8
+#foreign f : (A (ptr i64) ... i32 -> A (ptr (ptr u8))) ; \w f 1 null ; w.load
+\m #{null 1} ; m.get null : (ptr u8) ; #[null (alloc 1) : (ptr u8)]
+""",
 }
 
 # the groups whose seeds are programs and not fragments

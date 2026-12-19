@@ -1,0 +1,32 @@
+#; "Pointers: room from C's malloc, read and written as numbers of every width and as pointers,
+    strings as C has them; the null pointer is the one pointer there is before main."
+\nowhere null : (ptr i32);
+\sizes [-> "%d %d %d %d" (item-size null : (ptr u8)) (item-size null : (ptr i16)) (item-size null : (ptr f32))
+    item-size null : (ptr (ptr u8))];
+\fill [p i n -> if < i n [(p.offset i).store * i i; fill p (+ i 1) n] []];
+\sum [p i n acc -> if < i n [sum p (+ i 1) n + acc (p.offset i).load] [acc]];
+\main [argv argc ->
+    print "%s %d" sizes if = nowhere null [1] [0];
+    \squares alloc 10;
+    fill squares 0 10;
+    print "%d %d" (sum squares 0 10 0) (squares.offset 9).load;
+    \small (alloc 4) : (ptr i8);
+    small.store -128; (small.offset 1).store 127; (small.offset 3).store -1;
+    print "%d %d %d %d" small.load (small.offset 1).load (small.offset 2).load (small.offset 3).load;
+    \seen (cast small) : (ptr u32);
+    print "%x %d" seen.load - (address seen.offset 1) address seen;
+    \wide (alloc 2) : (ptr u64);
+    wide.store 18446744073709551615;
+    print "%d %d" wide.load ((cast wide) : (ptr i64)).load;
+    \reals (alloc 2) : (ptr f32);
+    reals.store 0.1; (reals.offset 1).store -2.5;
+    print "%.9g %g %.17g" reals.load (reals.offset 1).load ((cast reals) : (ptr f64)).load;
+    \table (alloc 2) : (ptr (ptr i8));
+    table.store small; (table.offset 1).store small.offset 1;
+    print "%d %d" table.load.load (table.offset 1).load.load;
+    \text str-ptr "héllo, C";
+    print "%s|%s|%d|%d" (ptr-str text) (text.ptr-str-n 3) (byte-length "héllo, C") (text.offset 9).load;
+    (text.offset 6).store 0;
+    print "%s %d" (ptr-str text) if = text (pointer address text) [1] [0];
+    free squares; free small; free wide; free reals; free table; free text; free null;
+    + 5 sum squares 0 0 0]

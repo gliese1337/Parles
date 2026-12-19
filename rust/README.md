@@ -1943,7 +1943,8 @@ x86-64 and AArch64).
 [static] "name";` names a library that the program needs (Part 2 of
 `ffi-design.md`; the language is described in "Calling C" in the README at
 the top). The types a foreign word can take and give are the ten number
-types, `bool` and `str`; pointers and structs are the next steps.
+types, `bool`, `str` and pointers (see "Pointers" below); structs are the
+next step.
 
 **In the compilers** (`src/foreign.rs`; the section "foreign words" of
 `parlesc.par`). Both statements are dealt with in the tokens of a file,
@@ -2060,8 +2061,124 @@ Not built, and said in `ffi-design.md`: the options of "Static linking"
 (`-L`, `--static-library`, `-static`, `--shared-library`: with clang a
 whole static program was made and ran, see above, and `PARLES_LIBRARY_PATH`
 does what `-L` would); the machine calling C on AArch64 and on Windows;
-pointers, structs and callbacks. Not measured: anything on another system
+structs and callbacks. Not measured: anything on another system
 than x86-64 Linux.
+
+## Pointers
+
+`(ptr 'a)` is the address of something of C's, and there are words to make
+room, to read and write what a pointer points to, and to move strings to
+and from C (Part 3 of `ffi-design.md`; the table of the words is in
+"Pointers" in the README at the top). A foreign word can take and give
+pointers: `(ptr u8)`, `(ptr (ptr i32))`, `(ptr 'a)`.
+
+**The type** is a built-in type with one argument, like `vec` (`data.rs`,
+`BUILTIN_APPS`), and the words have ordinary types in the table of
+built-in words (`builtins::typetable`): so a pointer is passed about, kept
+in a tuple, compared with `=` and used as the key of a map like any value
+(two pointers are equal if they are one address, and are in the order of
+their addresses), and a definition called `load` or `offset` is another
+word of that name, as for every built-in word.
+
+**What a pointer points to.** Five words need to know it when the code is
+made: `load` and `store` what kind of number is there, `alloc`, `offset`
+and `item-size` how many bytes it is. They are dealt with as arithmetic on
+a narrow type is (see "Number types"): where the word is used, the type
+checker notes the type that says it (what `load` leaves; the pointer that
+`store` and `item-size` are given and that `alloc` and `offset` leave:
+`pointed`), and when all types are known the word is given the name of
+what the pointer points to, `load:u8`, `store:f32`, `alloc:ptr` (`point`,
+in `set_types`; in Parles `number-uses`, `note-word`, `pointee-of` and
+`narrowed`), which is what the code generator looks up (`builtins::ops`).
+If the type is still not known then, or is no number and no pointer, the
+program is refused: `load: the type of what the pointer points to is not
+known here; say it, as in (alloc 16) : (ptr u8)`; `alloc: what a pointer
+points to is a number or a pointer, for the words that read, write and
+measure it`. (Of several such errors the one whose message is first as
+strings are ordered is said, after a number that its type does not have,
+so that both compilers say the same.)
+
+That is the rule of `ffi-design.md`, "its type must be settled at the
+use", and it is stricter than what arithmetic does: a word such as `\get
+[p -> load p]` has the type `(A (ptr 'a) -> A 'a)` for any `'a`, so nothing
+ever says what its `load` reads, and it is refused; with a number, as in
+`[p -> + 1 load p]`, it is a word of one number type, which its uses
+settle. A use of an overloaded `load` whose candidates do not all take and
+leave as many values is refused in the same way, since there is nothing to
+note the type by.
+
+**In the machine** a pointer is a value of its own (`Value::Ptr`, after the
+others, as `u64` and the numbers with a fraction are), and the words are
+instructions (see `src/program.rs`): `load` and `store` have the number of
+the type in them (a number type's own, or 11 for a pointer), `alloc` the
+size of an item; `offset` is the machine's multiplication by the size and
+then `offset` in bytes; `item-size` is the size itself, and `cast` is no
+code at all. `address` and `pointer` are `to` with 13 and 14. What the
+instructions do is in `src/vm/ffi.rs`, for the machine and for the library
+of a compiled program alike: `calloc` (of at least one byte, so that room
+for nothing is still a pointer of its own), `free`, reads and writes that
+do not ask for the address to be aligned, and a null pointer refused by
+`load`, `store`, `ptr-str` and `ptr-str-n` (`load: a null pointer`). In
+a compiled program each is a call of the library, as every instruction
+that is not arithmetic on `i64` is.
+
+**Before `main`** the only pointer is `null`, which is written into the
+program as `#0p`; `alloc`, `free`, `load`, `store`, `offset`, `ptr-str`,
+`ptr-str-n`, `str-ptr`, `address` and `pointer` are errors there (`only
+main, and what it calls, can alloc`), in both compilers. `cast`,
+`item-size` and `byte-length` are not, though `ffi-design.md` has every
+word but `null` an error: the first two are no instruction of their own,
+and the third has nothing to do with addresses.
+
+**In a foreign word** a type in brackets that begins with `ptr` is a
+pointer, whatever follows (`foreign::items`, `fx-items`): the type written
+is the word's type, and C is given the address. After `...` a pointer is
+allowed. The word that says the function has `ptr` for it (`f frexp - f64
+f64 ptr`), the machine passes it as an integer, and the code of a compiled
+program takes it from the stack with `parles_c_ptr` and gives a result
+back with `parles_c_push_ptr`.
+
+What was measured (against 3f005d6, "FFI"):
+
+* `tools/fuzz/gen_mem.py` writes programs that write numbers of every type
+  into 64 bytes at any place, read them back as other types, move pointers
+  by items, keep pointers in the memory and ask for sizes, and works out
+  what each should print with a `bytearray` and Python's `struct`: 2,000
+  programs through `parlesc` and 1,500 through the compiler in Parles, none
+  different; 300 more do the same as programs made of the LLVM code.
+* `tools/fuzz/gen_ffi.py`, with pointers among the types of the C
+  functions (given, given back, and after `...`): 1,580 functions, 6,320
+  calls; the machine and the programs made at `-O0` and `-O2` print what C
+  prints, with none different.
+* `tests/ffi/` has C functions that read an array, fill one, give back
+  memory to be freed, swap through two pointers, give a pointer to
+  pointers, and take pointers after `...`: the program prints what the C
+  program prints on the machine and compiled, as before; and
+  `tests/programs/pointers.par` is run every way the other test programs
+  are.
+* The two compilers write the same program and the same LLVM code for
+  those, and the same program or message for all but 6 of 9,593 mutations
+  of seeds about pointers (`gen_mutate.py`, group `pointers`, alone and
+  mixed with the groups about foreign words, overloaded words, numbers and
+  declared types). The 6 are refused by both with different `No ... fits`
+  messages; 4 of them have no pointer in them and differ in the same way
+  at 3f005d6, and the other 2 differ in how a number that is not settled
+  is shown there, as before.
+* The compiler of before and this one write the same code and say the same
+  of 38,008 fragments of the collections of before; of 8,692 mutations
+  about foreign words they differ on 960, all of them syntax errors of
+  `#foreign` whose wording changed with pointers.
+* A debug build on the 9,593 mutations: no panic.
+* How long: a `store` and a `load` together take about 40 ns on the
+  machine and 25 ns in a compiled program (a loop of 2,000,000 against the
+  same loop without); the compiler in Parles compiling itself takes 5%
+  longer (13.4 s against 12.7 s).
+
+Not built: C structs (Part 4), and with them a pointer to anything but a
+number or a pointer being read, written or measured; words that do
+arithmetic without stopping or work on bits, which code that reads C's
+memory soon wants. Not measured: a machine whose bytes are in the other
+order, or whose pointers are not 64 bits.
 
 ## The Python implementation
 

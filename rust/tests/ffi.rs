@@ -263,7 +263,7 @@ fn rust(src: &str, as_llvm: bool) -> Result<String, String> {
     }
 }
 
-const FITS: &str = "(the types are i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool str)";
+const FITS: &str = "(the types are i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool str, and pointers)";
 
 /// What is said of a program that is refused, and programs that are not.
 fn cases() -> Vec<(&'static str, Option<String>)> {
@@ -283,11 +283,17 @@ fn cases() -> Vec<(&'static str, Option<String>)> {
         ("#foreign f : (A -> A i32 i32)", no("Syntax error: #foreign f: a foreign word leaves the stack that it takes from, and at most one result on it")),
         ("#foreign f : (A num -> A)", Some(format!("Syntax error: #foreign f: C has no type num {}", FITS))),
         ("#foreign f : (A -> A 'a)", Some(format!("Syntax error: #foreign f: C has no type 'a {}", FITS))),
-        ("#foreign f : (A (vec u8) -> A)", no("Syntax error: #foreign f: a type in brackets cannot be given to C yet (pointers and callbacks are to come)")),
+        ("#foreign f : (A (vec u8) -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C (callbacks are to come)")),
+        ("#foreign f : (A [u8] -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C (callbacks are to come)")),
+        ("#foreign f : (A (A -> A) -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C (callbacks are to come)")),
+        ("#foreign f : (A ptr -> A)", Some(format!("Syntax error: #foreign f: C has no type ptr {}", FITS))),
+        ("#foreign f : (A (ptr) -> A); \\main [argv argc -> 0]", no("Type error: The type ptr takes 1 argument, and is given 0")),
+        ("#foreign f : (A (ptr u8) -> A); \\main [argv argc -> f (null : (ptr i32)); 0]", no("Type error: Cannot unify i32 with u8")),
+        ("#foreign f : (A -> A (ptr u8) (ptr u8))", no("Syntax error: #foreign f: a foreign word leaves the stack that it takes from, and at most one result on it")),
         ("#foreign f : (A ... i32 ... -> A)", no("Syntax error: #foreign f: ... is written once, among what the word takes")),
         ("#foreign f : (A . i32 -> A)", no("Syntax error: #foreign f: ... is written once, among what the word takes")),
         ("#foreign f : (A i32 -> A .)", no("Syntax error: #foreign f: ... is written once, among what the word takes")),
-        ("#foreign f : (A str f32 ... i32 -> A)", no("Syntax error: #foreign f: where C names no parameter it takes no f32 (the types there are i32 i64 u32 u64 f64 str)")),
+        ("#foreign f : (A str f32 ... i32 -> A)", no("Syntax error: #foreign f: where C names no parameter it takes no f32 (the types there are i32 i64 u32 u64 f64 str, and pointers)")),
         ("#foreign f \"a-b\" : (A -> A)", no("Syntax error: #foreign f: a-b is not the name of a C function")),
         ("#foreign f \"9a\" : (A -> A)", no("Syntax error: #foreign f: 9a is not the name of a C function")),
         ("#library 5", no("Syntax error: #library: expected the name of a library in quotes, saw '5'")),
@@ -314,6 +320,8 @@ fn cases() -> Vec<(&'static str, Option<String>)> {
         ("#foreign printf : (A ... str -> A i32); #foreign printf : (A i64 ... str -> A i32); #foreign printf : (A f64 str ... str -> A i32); \\main [argv argc -> drop printf \"a\\n\"; drop printf \"%%ld\\n\" 5; drop printf \"%%s %%g\\n\" \"x\" 2.5; 0]", None),
         ("#foreign f : (A bool i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 str -> A bool); #foreign g \"f\" : (A -> A str); #foreign h : (A -> A); \\main [argv argc -> h; print g; if f \"s\" 2.5 1.5 8 7 6 5 4 3 2 1 #t [1] [0]]", None),
         ("\\e errno; \\main [argv argc -> i64 e]", None),
+        // pointers, to anything and to pointers, and after the dots
+        ("#foreign f : (A (ptr u8) -> A (ptr (ptr i32))); #foreign g : (A (ptr 'a) (ptr (A -> A)) ... i32 -> A (ptr 'a)); \\main [argv argc -> \\p f null; \\q g 1 null p; 0]", None),
         ("#foreign time : (A i64 -> A i64); \\unused [time 0]; \\main [argv argc -> 0]", None),
     ]
 }

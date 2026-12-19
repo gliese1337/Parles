@@ -175,11 +175,12 @@ declare i32 @parles_run(ptr, i32, ptr)
 
 /// The operations that are functions of the library, in the order of
 /// `program::Op`.
-const OPS: [&str; 48] = [
+const OPS: [&str; 58] = [
     "mov", "add", "sub", "mul", "div", "mod", "lt", "gt", "eq", "not", "dmod", "clos", "print", "pop",
     "and", "or", "fmt", "new", "get", "fld", "read", "file", "len", "char", "fail", "slice", "mark",
     "tup", "vec", "map", "at", "key", "has", "put", "size", "iter", "done", "next", "args", "exit",
-    "keep", "kept", "native", "fit", "to", "flt", "ccall", "errno",
+    "keep", "kept", "native", "fit", "to", "flt", "ccall", "errno", "null", "alloc", "free", "load",
+    "store", "offset", "pstr", "pstrn", "strp", "blen",
 ];
 
 /// The operations that the code does by itself, each a function that
@@ -775,6 +776,8 @@ declare void @parles_c_push(i64, i64)
 declare void @parles_c_push_f64(double)
 declare void @parles_c_push_f32(float)
 declare void @parles_c_push_str(ptr)
+declare ptr @parles_c_ptr()
+declare void @parles_c_push_ptr(ptr)
 ";
 
 /// The type of the code that C has for a type of the language, and what is
@@ -791,7 +794,7 @@ fn c_type(ty: &str) -> (&'static str, &'static str) {
         "bool" => ("i1", "zeroext "),
         "f32" => ("float", ""),
         "f64" => ("double", ""),
-        "str" => ("ptr", ""),
+        "str" | "ptr" => ("ptr", ""),
         _ => ("i64", ""),
     }
 }
@@ -824,6 +827,7 @@ fn foreign(funcs: &[crate::foreign::Func], out: &mut Vec<String>) {
             match c {
                 "double" => out.push(format!("  %a{} = call double @parles_c_f64()", k)),
                 "float" => out.push(format!("  %a{} = call float @parles_c_f32()", k)),
+                "ptr" if ty == "ptr" => out.push(format!("  %a{} = call ptr @parles_c_ptr()", k)),
                 "ptr" => out.push(format!("  %a{} = call ptr @parles_c_str()", k)),
                 "i64" => out.push(format!("  %a{} = call i64 @parles_c_int()", k)),
                 _ => {
@@ -859,6 +863,7 @@ fn foreign(funcs: &[crate::foreign::Func], out: &mut Vec<String>) {
                 match c {
                     "double" => out.push("  call void @parles_c_push_f64(double %r)".to_string()),
                     "float" => out.push("  call void @parles_c_push_f32(float %r)".to_string()),
+                    "ptr" if ty == "ptr" => out.push("  call void @parles_c_push_ptr(ptr %r)".to_string()),
                     "ptr" => out.push("  call void @parles_c_push_str(ptr %r)".to_string()),
                     _ => {
                         let code = if ty == "bool" { 0 } else { crate::types::code_of(ty).unwrap_or(4) };

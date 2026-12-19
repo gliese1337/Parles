@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int8_t t_i8(int8_t x) { return x + 1; }
@@ -83,3 +84,38 @@ int32_t t_fail(int32_t code) {
     return -1;
 }
 void t_say(const char *s) { printf("C says %s\n", s); }
+
+/* pointers: read, written, given back, pointed at by pointers, after ... */
+int64_t t_total(const int32_t *xs, int32_t n) {
+    int64_t sum = 0;
+    while (n-- > 0) sum += *xs++;
+    return sum;
+}
+void t_fill(double *out, int32_t n, double start) {
+    for (int32_t i = 0; i < n; i++) out[i] = start + i / 4.0;
+}
+char *t_upper(const char *s) {
+    char *made = malloc(strlen(s) + 1);
+    char *to = made;
+    for (; *s; s++) *to++ = (*s >= 'a' && *s <= 'z') ? *s - 32 : *s;
+    *to = 0;
+    return made;
+}
+void t_swap(int16_t *a, int16_t *b) {
+    int16_t was = *a;
+    *a = *b;
+    *b = was;
+}
+const char **t_words(void) {
+    static const char *words[] = {"one", "two", "three", 0};
+    return words;
+}
+void *t_same(void *p) { return p; }
+int64_t t_deref(int32_t n, ...) {
+    va_list rest;
+    int64_t sum = 0;
+    va_start(rest, n);
+    while (n-- > 0) sum += *va_arg(rest, int64_t *);
+    va_end(rest);
+    return sum;
+}

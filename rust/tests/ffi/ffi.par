@@ -30,6 +30,16 @@
 #foreign join "t_join" : (A u32 f64 str i32 ... str -> A str);
 #foreign t_fail : (A i32 -> A i32);
 #foreign t_say : (A str -> A);
+#; "pointers"
+#foreign t_total : (A i32 (ptr i32) -> A i64);
+#foreign t_fill : (A f64 i32 (ptr f64) -> A);
+#foreign t_upper : (A str -> A (ptr u8));
+#foreign t_swap : (A (ptr i16) (ptr i16) -> A);
+#foreign t_words : (A -> A (ptr (ptr u8)));
+#foreign t_same : (A (ptr 'a) -> A (ptr 'a));
+#foreign deref "t_deref" : (A ... i32 -> A i64);
+#foreign deref "t_deref" : (A (ptr i64) (ptr i64) ... i32 -> A i64);
+\fill [p i n -> if < i n [(p.offset i).store i32 * (+ i 1) -1000000; fill p (+ i 1) n] []];
 \b [x -> if x [1] [0]];
 \main [argv argc ->
     print "%d %d %d %d" (t_i8 5) (t_i8 127) (t_i8 -128) t_i8 -1;
@@ -58,4 +68,27 @@
     print "before";
     t_say "hello";
     print "after";
+    \xs (alloc 5) : (ptr i32);
+    fill xs 0 5;
+    print "%d %d" (t_total xs 5) t_total (xs.offset 3) 2;
+    \ds alloc 4;
+    t_fill ds 4 0.5;
+    print "%g %g %g %g" ds.load (ds.offset 1).load (ds.offset 2).load (ds.offset 3).load;
+    \shout t_upper "made by c";
+    print "%s %c" (ptr-str shout) (shout.offset 1).load;
+    free shout;
+    \pair (alloc 2) : (ptr i16);
+    pair.store -3;
+    (pair.offset 1).store 30000;
+    t_swap pair pair.offset 1;
+    print "%d %d" pair.load (pair.offset 1).load;
+    \words t_words;
+    print "%s %s %s %d" (ptr-str words.load) (ptr-str (words.offset 1).load) (ptr-str (words.offset 2).load)
+        b = null (words.offset 3).load;
+    print "%d %d" (b = null t_same null : (ptr u8)) b = xs t_same xs;
+    \wide (alloc 2) : (ptr i64);
+    wide.store 9223372036854775807;
+    (wide.offset 1).store -7;
+    print "%d %d" (deref 0) deref 2 wide wide.offset 1;
+    free xs; free ds; free pair; free wide;
     3]
