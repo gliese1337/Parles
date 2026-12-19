@@ -190,7 +190,11 @@
     knows what is pointed to, a number type by its number and a pointer by
     11, and how many bytes it is (types.rs, pointee)"
 \is-pointed [w -> or = w "load" or = w "store" or = w "alloc" or = w "offset" = w "item-size"];
-\is-noted [w -> or (is-arith w) is-pointed w];
+#; "the word of a field of a struct of C's (:f and the number of the field)
+    is noted too, for the struct; when that is laid out the word is :f= and
+    how many bytes in the field is (foreign.rs)"
+\is-field [w -> if > w.length 2 [and (= 58 w.char-at 0) and (= 102 w.char-at 1) = 32 w.char-at 2] [#f]];
+\is-noted [w -> or (is-arith w) or (is-pointed w) is-field w];
 \ptr-code [a -> if = a "ptr" [11] [int-code a]];
 \ptr-size [a ->
     if or = a "i8" = a "u8" [1] [if or = a "i16" = a "u16" [2] [if or = a "i32" or = a "u32" = a "f32" [4] [8]]]];
@@ -618,10 +622,99 @@
                     fx-go (if head-is t-seq rest [tail rest] [rest]) pth (cons t-seq cons (t-word word) libs) out]]
           | #else [x -> syntax "#library: expected the name of a library in quotes, saw '%s'" tok-show t]} t]
     } if fixed [tail toks] [toks]];
+#; "A struct of C's, from the token after #foreign #struct (foreign.rs,
+    structure): the declaration of a type that has no values, whose one
+    constructor has a name that make-data knows it by and whose fields have
+    no names; and for each field the definition of a word that takes a
+    pointer to the struct and leaves a pointer to the field (to the first
+    item, of a field that is an array):
+
+        #foreign #struct timeval {tv_sec : i64  tv_usec : i64};
+
+        #type timeval {:s.timeval i64 i64};
+        \tv_sec [:f 0 : (A (ptr timeval) -> A (ptr i64))];
+        \tv_usec [:f 1 : (A (ptr timeval) -> A (ptr i64))]
+
+    If the statement is exported, all of them are."
+\fx-field-bad [name toks -> syntax "#foreign #struct %s: expected a field, as name : type, saw '%s'" name fx-show-next toks];
+#; "the tokens of a type in brackets, the last first, and those after it"
+\fx-bracket [name toks depth acc -> #match {
+    nil [fx-field-bad name toks]
+  | cons [t rest ->
+        \ok #match {t-op [#t] | t-cp [#t] | t-word [w -> #t] | t-num [n -> #t] | t-arrow [#t] | #else [x -> #f]} t;
+        if not ok [fx-field-bad name toks] [
+            \d if = t t-op [+ depth 1] [if = t t-cp [- depth 1] [depth]];
+            if = d 0 [(cons t acc) rest] [fx-bracket name rest d cons t acc]]]} toks];
+\fx-last [#match {nil [t-eof] | cons [h t -> if empty t [h] [fx-last t]]}];
+\fx-but-last [#match {nil [nil] | cons [h t -> if empty t [nil] [cons h fx-but-last t]]}];
+#; "The type of a field as the declaration of the type has it, and the
+    type that the word of the field points to: for an array, (array type
+    count), as many of the type one after another, and the first of them."
+\fx-array-bad [name -> syntax
+    "#foreign #struct %s: an array is written with the type of its items and how many there are, as (array u8 16)" name];
+\fx-field-type [name ty ->
+    if (if > (len ty) 3 [head-is (t-word "array") tail ty] [#f]) [
+        \inner fx-but-last tail tail ty;
+        \count #match {t-num [n -> n] | #else [x -> -1]} fx-last inner;
+        \item fx-but-last inner;
+        \nested if head-is t-op item [head-is (t-word "array") tail item] [#f];
+        if or (< count 0) or (empty item) or nested not = 1 len fx-items item [fx-array-bad name] [
+            (cons t-op cons (t-word "array") append item cons (t-word ":%d" count) cons t-cp nil) item]
+    ] [ty ty]];
+#; "fields: the name of each with the tokens of its two types, the last
+    first; the fields, the first first, and the tokens after the struct"
+\fx-fields [name toks fields -> #match {
+    nil [fx-field-bad name toks]
+  | cons [t rest ->
+        if = t t-cb [(rev fields) rest] [#match {
+            t-word [word ->
+                if starts-with 35 word [fx-field-bad name toks]
+                [if not head-is t-colon rest [fx-field-bad name rest]
+                [if fx-has-field word fields [syntax "#foreign #struct %s: the field %s is there twice" name word] [
+                    \after tail rest;
+                    #match {
+                        nil [fx-field-bad name after]
+                      | cons [t2 rest2 -> #match {
+                            t-word [w ->
+                                fx-field-type name cons t2 nil; \stored; \pointed;
+                                fx-fields name rest2 cons #(word stored pointed) fields]
+                          | t-op [
+                                fx-bracket name after 0 nil; \ty; \more;
+                                fx-field-type name rev ty; \stored; \pointed;
+                                fx-fields name more cons #(word stored pointed) fields]
+                          | #else [x -> fx-field-bad name after]} t2]} after]]]]
+          | #else [x -> fx-field-bad name toks]} t]]} toks];
+\fx-has-field [word -> #match {nil [#f] | cons [f t -> if = word #0 f [#t] [fx-has-field word t]]}];
+\fx-stored [#match {nil [nil] | cons [f t -> append (#1 f) fx-stored t]}];
+#; "the definitions of the words of the fields, each after a semicolon"
+\fx-field-words [name exported at -> #match {
+    nil [nil]
+  | cons [f t ->
+        cons t-seq append (if exported [cons (t-word "#export") nil] [nil])
+            cons t-lam cons (t-word #0 f) cons t-oq cons (t-word ":f %d" at) cons t-colon
+            cons t-op cons (t-word "A") cons t-op cons (t-word "ptr") cons (t-word name) cons t-cp cons t-arrow
+            cons (t-word "A") cons t-op cons (t-word "ptr") append (#2 f)
+            cons t-cp cons t-cp cons t-cq fx-field-words name exported (+ at 1) t]}];
+\fx-struct [toks pth libs out ->
+    \exported head-is (t-word "#export") out;
+    #match {
+        nil [syntax "#foreign #struct: expected the name of the struct, saw 'EOF'"]
+      | cons [t rest -> #match {
+            t-word [name ->
+                if starts-with 35 name [syntax "#foreign #struct: expected the name of the struct, saw '%s'" name]
+                [if not head-is t-ob rest [
+                    syntax "#foreign #struct %s: expected '{' and the fields, saw '%s'" name fx-show-next rest
+                ] [
+                    fx-fields name (tail rest) nil; \fields; \more;
+                    fx-go more pth libs rev-onto out
+                        cons (t-word "#type") cons (t-word name) cons t-ob cons (t-word cat ":s." name)
+                        append (fx-stored fields) cons t-cb fx-field-words name exported 0 fields]]]
+          | #else [x -> syntax "#foreign #struct: expected the name of the struct, saw '%s'" tok-show t]} t]} toks];
 \fx-go [toks pth libs out -> #match {
     nil [libs out]
   | cons [t rest ->
         if = t t-word "#library" [fx-library rest pth libs out]
+        [if (if = t t-word "#foreign" [head-is (t-word "#struct") rest] [#f]) [fx-struct (tail rest) pth libs out]
         [if = t t-word "#foreign" [#match {
             nil [syntax "#foreign: expected the name of a word, saw 'EOF'"]
           | cons [t2 rest2 -> #match {
@@ -634,7 +727,7 @@
                       | nil [fx-foreign name name rest2 pth libs out]} rest2]]
               | #else [x -> syntax "#foreign: expected the name of a word, saw '%s'" tok-show t2]} t2]
         } rest]
-        [fx-go rest pth libs cons t out]]]} toks];
+        [fx-go rest pth libs cons t out]]]]} toks];
 \fx-expand [toks pth ->
     if or (among (t-word "#foreign") toks) among (t-word "#library") toks [
         fx-go toks pth nil nil; \libs; \out;
@@ -1499,7 +1592,7 @@
     scope becomes one that no type has"
 \type-name [tname pm ->
     if or (is-value-var tname) or (= tname "any") or (is-num-type tname) or (= tname "str") or (= tname "bool")
-       or (= tname "tuple") or (= tname "vec") or (= tname "map") or (= tname "cursor") = tname "ptr" [tname]
+       or (= tname "tuple") or (= tname "vec") or (= tname "map") or (= tname "cursor") or (= tname "ptr") = tname "array" [tname]
     [#match {some [e -> e.en-val] | none [cat tname "::"]} tb-get tname pm.pm-tab]];
 \canon-ty [pm -> #match {
     ty-atom [tname -> ty-atom type-name tname pm]
@@ -2002,25 +2095,99 @@
                         (data d.d-types d.d-ntypes (d.d-ctors.put name info) (cons info d.d-clist)
                               fmap fcount d.d-access d.d-tctors d.d-decls) t]
             } first-dup nil names]]} v]}];
+#; "A struct of C's (#foreign #struct, which fx-expand makes the declaration
+    of a type): its one constructor is called :s. and the name of the
+    struct, with whatever a module puts before it.  Such a type has no
+    constructor and no values; the types of its fields, which have no
+    names here, are what is laid out."
+\struct-mark [s i ->
+    if < (+ i 2) s.length
+        [if and (= 58 s.char-at i) and (= 115 s.char-at + i 1) = 46 s.char-at + i 2 [#t] [struct-mark s + i 1]] [#f]];
+\struct-types [#match {nil [nil] | cons [f t -> cons (fd-type f) struct-types t]}];
+\struct-of [variants -> #match {
+    cons [v t -> #match {variant [vn fields ->
+        if and (empty t) struct-mark vn 0 [some struct-types fields] [none]]} v]
+  | nil [none]} variants];
+#; "the types of the fields of the struct of C's called name, if it is one"
+\struct-fields [name -> #match {
+    nil [none]
+  | cons [x t -> #match {decl [n params variants ->
+        if = n name [struct-of variants] [struct-fields name t]]} x]}];
+\written-name [s -> if ends-with s "::" [s.slice 0 - s.length 2] [s]];
+#; "How many bytes something that a pointer of C's can point to is, and
+    what its address is a multiple of; -1 if it is none of that.  inside:
+    the structs that this is in, however deep."
+\ty-size [t d inside -> #match {
+    ty-app [n args ->
+        if = n "ptr" [8 8] [if empty args [named-size n d inside] [-1 -1]]]
+  | ty-atom [a -> if is-num-type a [named-size-num a] [named-size a d inside]]
+  | #else [x -> -1 -1]} t];
+\named-size-num [a -> \n ptr-size a; n n];
+\named-size [name d inside -> #match {
+    none [-1 -1]
+  | some [fields -> struct-layout name fields d inside; \size; \align; \offsets; size align]} struct-fields name d.d-decls];
+#; "an array is as many of its items as it says: the type of an item and
+    how many, or -1"
+\ty-array [t -> #match {
+    ty-app [n args ->
+        if = n "array" [
+            if = 2 len args [#match {
+                ty-atom [c0 ->
+                    #; "(how many is written after a colon, and is no type that a module knows)"
+                    \c written-name c0;
+                    (nth 0 args) if (if > c.length 1 [and (= 58 c.char-at 0) all-digits c.slice 1 c.length] [#f])
+                        [to-num c 1 0] [-1]]
+              | #else [x -> t -1]} nth 1 args] [t -1]
+        ] [t 1]]
+  | #else [x -> t 1]} t];
+#; "How a struct of C's is laid out (data.rs, Layout): how many bytes it
+    is, what its address is a multiple of, and how far in each field is.
+    C's rule for machines of 64 bits."
+\struct-layout [name fields d inside ->
+    if among name inside [
+        type-error "The foreign struct %s has itself inside it: only a pointer to it can be, (ptr %s)"
+            (written-name name) written-name name
+    ] [layout-fields name fields 1 0 1 nil d cons name inside]];
+\round-up [n to -> * to / (- + n to 1) to];
+\layout-fields [name fields at size align offsets d inside -> #match {
+    nil [(round-up size align) align rev offsets]
+  | cons [f t ->
+        ty-array f; \item; \count;
+        ty-size item d inside; \isize; \ialign;
+        if or < isize 0 < count 0 [
+            type-error "Field %d of the foreign struct %s is not a number, a pointer, a foreign struct or an array of those"
+                at written-name name
+        ] [
+            \offset round-up size ialign;
+            layout-fields name t (+ at 1) (+ offset * isize count) (if > ialign align [ialign] [align])
+                (cons offset offsets) d inside]]} fields];
 \data-decl [d -> #match {decl [name params variants ->
     if or (is-num-type name) or = name "str" or = name "bool" or = name "tuple" or = name "vec"
-       or = name "map" or = name "cursor" or = name "ptr" or = name "any" = name "forall"
+       or = name "map" or = name "cursor" or = name "ptr" or = name "array" or = name "any" = name "forall"
         [type-error "%s cannot be declared as a type" name]
     [if d.d-types.has name [type-error "Type declared twice: %s" name]
     [#match {
         some [p -> type-error "Type parameter written twice in the declaration of %s: %s" name p]
       | none [
             \type d.d-ntypes;
-            \d2 data-variants name type 0 nil
+            #; "(a struct of C's: no constructor, no field words of the type's own)"
+            \d2 if is-some struct-of variants [
+                data (d.d-types.put name type) (+ type 1) d.d-ctors d.d-clist d.d-fields d.d-nfields
+                     d.d-access (d.d-tctors.put type nil) d.d-decls
+            ] [data-variants2 name type d variants];
+            if is-some struct-of variants [d2] [data-decl2 name type d2 variants]]
+    } first-dup nil params]]]}];
+\data-variants2 [name type d variants ->
+            data-variants name type 0 nil
                 (data (d.d-types.put name type) + type 1 d.d-ctors d.d-clist d.d-fields d.d-nfields
-                      d.d-access d.d-tctors d.d-decls) variants;
+                      d.d-access d.d-tctors d.d-decls) variants];
+\data-decl2 [name type d2 variants ->
             \shared #match {
                 nil [internal "a type has a constructor"]
               | cons [v others -> #match {variant [vn fields -> shared-fields others fields]} v]
             } variants;
             data d2.d-types d2.d-ntypes d2.d-ctors d2.d-clist d2.d-fields d2.d-nfields
-                 (add-access type d2.d-access shared) d2.d-tctors d2.d-decls]
-    } first-dup nil params]]]}];
+                 (add-access type d2.d-access shared) d2.d-tctors d2.d-decls];
 \data-decls [d -> #match {nil [d] | cons [x t -> data-decls (data-decl d x) t]}];
 \check-clash [access -> #match {
     nil []
@@ -2028,9 +2195,18 @@
         if access.has (ci-name c)
             [type-error "%s is declared both as a constructor and as a field" ci-name c]
             [check-clash access t]]}];
+\lay-out-all [decls d -> #match {
+    nil []
+  | cons [x t -> #match {decl [name params variants ->
+        #match {
+            none []
+          | some [fields -> struct-layout name fields d nil; \size; \align; \offsets]} struct-of variants;
+        lay-out-all t d]} x]} decls];
 \make-data [decls ->
     \d data-decls (data #{} 0 #{} nil #{} 0 #{} #{} decls) decls;
     \clist rev d.d-clist;
+    #; "the structs of C's are laid out, each after the ones inside it"
+    lay-out-all decls d;
     check-clash d.d-access clist;
     data d.d-types d.d-ntypes d.d-ctors clist d.d-fields d.d-nfields d.d-access d.d-tctors d.d-decls];
 
@@ -3414,7 +3590,7 @@
 \named [name nargs di ->
     \builtin or (is-num-type name) or = name "str" = name "bool";
     #; "(a tuple is of any number of types)"
-    \params if builtin [0] [if = name "tuple" [nargs] [if or = name "vec" = name "ptr" [1] [if or = name "map" = name "cursor" [2] [#match {
+    \params if builtin [0] [if = name "tuple" [nargs] [if or = name "vec" = name "ptr" [1] [if or = name "map" or = name "cursor" = name "array" [2] [#match {
         some [number -> len dt-params type-of number di]
       | none [if = name "num"
             [type-error "Unknown type: num (the type that was num is i64: tools/numtypes.py rewrites a program)"]
@@ -3620,7 +3796,9 @@
         \dt type-of number di;
         \pvars dt-params dt;
         \value c-app name vars-of pvars;
-        decl-ctors variants number row value (seed-names nil pvars params) params pvars name d di table st;
+        #; "(a struct of C's has no constructor: see struct-of)"
+        decl-ctors (if is-some struct-of variants [nil] [variants]) number row value (seed-names nil pvars params)
+            params pvars name d di table st;
         \names; \di2; \table2; \st2;
         \shared #match {
             nil [nil]
@@ -4384,7 +4562,15 @@
         fx-atoms (tail tail tail said) st1; \takes; \st2;
         fx-atoms (if = result "-" [nil] [cons result nil]) st2; \leaves; \st3;
         (eff (cstk r takes) (cstk r leaves)) #t st3
-    ] [if = kind 108 [identity st; \e; \st2; e #t st2] [own-word2 w kind t en st]]];
+    ] [if = kind 108 [identity st; \e; \st2; e #t st2]
+    #; "the field of a struct of C's: a pointer to one thing for a pointer to
+        another (the type written for the word says which)"
+    [if = kind 102 [
+        tc-fresh st; \r; \st1;
+        tc-fresh st1; \from; \st2;
+        tc-fresh st2; \to; \st3;
+        (eff (cstk r cons (c-app "ptr" cons (c-var from) nil) nil) (cstk r cons (c-app "ptr" cons (c-var to) nil) nil)) #t st3
+    ] [own-word2 w kind t en st]]]];
 \fx-atoms [names st -> #match {
     nil [nil st]
   | cons [a t ->
@@ -4579,7 +4765,7 @@
     or is given.  (typechecker.rs, pointed)"
 \note-word [base w e st ->
     if is-arith base [note-use w e st]
-    [if or = base "store" = base "item-size" [note-of w st stack-items eff-in e]
+    [if or = base "store" or = base "item-size" is-field base [note-of w st stack-items eff-in e]
     [if is-pointed base [note-use w e st] [st]]]];
 
 \number-effect [kind key type en st ->
@@ -5106,7 +5292,7 @@
     infer-opt code (env table2 nil di) st1b; \e; \st2;
     \en env table2 nil di;
     \st3 grounded #t close-numbers settle-fields 0 #t en close-all -1 -1 en grounded #f st2;
-    st3.tc-top.tp-entry number-results (iter st3.tc-solved) none none st3.tc-ov.ov-res st3];
+    st3.tc-top.tp-entry number-results (iter st3.tc-solved) none none st3.tc-ov.ov-res st3 d];
 #; "What no use has given a number type is given the one that numbers have
     if nothing says: all the variables made so far (see numvar).  That can
     settle a use of a field or of an overloaded word, which can make more."
@@ -5150,57 +5336,82 @@
 #; "what a word on a pointer is told of what the pointer points to, from
     the type that was noted for it (t): the name of a number type, or ptr;
     or nothing, and what is wrong (typechecker.rs, point)"
-\pointee-of [base t st ->
+\pointee-of [base t st d ->
     \to if = base "load" [some t] [#match {
         c-app [n args -> if = n "ptr" [some vprune (nth 0 args) st] [none]]
       | #else [x -> none]} t];
-    \bad "%s: what a pointer points to is a number or a pointer, for the words that read, write and measure it" base;
+    \rw or = base "load" = base "store";
+    \bad if rw ["%s: only a number or a pointer is read or written through a pointer" base]
+               ["%s: what a pointer points to is a number, a pointer or a foreign struct" base];
+    #; "(a struct of C's: how many bytes it is)"
+    \sized [name -> if rw ["" bad] [#match {
+        none ["" bad]
+      | some [fields -> struct-layout name fields d nil; \size; \align; \offsets; ("%d" size) ""]} struct-fields name d.d-decls]];
     #match {
         none ["" ptr-unknown base]
       | some [e -> #match {
-            c-atom [a -> if is-num-type a [a ""] ["" bad]]
-          | c-app [n args -> if = n "ptr" ["ptr" ""] ["" bad]]
+            c-atom [a -> if is-num-type a [a ""] [sized a]]
+          | c-app [n args -> if = n "ptr" ["ptr" ""] [if empty args [sized n] ["" bad]]]
           | c-var [v -> "" ptr-unknown base]
           | #else [x -> "" bad]} e]} to];
-\number-results [c bad lost res st ->
+#; "how far in a field of a struct of C's is, from the type that was noted
+    for its word (a pointer to the struct): as it is written, or nothing"
+\field-far [base t st d ->
+    \at to-num base 3 0;
+    \of #match {
+        c-app [n args -> if = n "ptr" [#match {
+            c-atom [a -> a]
+          | c-app [m margs -> m]
+          | #else [x -> ""]} vprune (nth 0 args) st] [""]]
+      | #else [x -> ""]} t;
+    #match {
+        none [""]
+      | some [fields ->
+            struct-layout of fields d nil; \size; \align; \offsets;
+            if < at len offsets ["%d" nth at offsets] [""]]} struct-fields of d.d-decls];
+\number-results [c bad lost res st d ->
     if done c [#match {
         none [#match {none [res] | some [m -> type-error m]} lost]
       | some [b -> #match {badlit [big v text a ->
             type-error "The number %s is not %s: %s" text (article a) int-range a]} b]
     } bad] [
         next c; \k; \found; \rest;
-        if not = 35 k.char-at 0 [number-results rest bad lost res st] [#match {
-            none [number-results rest bad lost res st]
+        if not = 35 k.char-at 0 [number-results rest bad lost res st d] [#match {
+            none [number-results rest bad lost res st d]
           | some [b -> #match {binding [type word qs varies id ->
             \name k.slice 3 k.length;
             #; "(the word that the use is of: an overloaded one, the word it means)"
             \base if = 117 k.char-at 1 [if is-numbered name [num-base name] [get-or name "" res]] [""];
-            if is-pointed base [
-                pointee-of base (vprune type st) st; \a; \wrong;
-                if = a "" [number-results rest bad (worse-lost wrong lost) res st]
-                          [number-results rest bad lost (res.put (cat name ".") a) st]
+            if is-field base [
+                \far field-far base (vprune type st) st d;
+                if = far "" [internal "a field of no foreign struct"]
+                            [number-results rest bad lost (res.put (cat name ".") far) st d]
+            ] [if is-pointed base [
+                pointee-of base (vprune type st) st d; \a; \wrong;
+                if = a "" [number-results rest bad (worse-lost wrong lost) res st d]
+                          [number-results rest bad lost (res.put (cat name ".") a) st d]
             ] [#match {
                 c-atom [a ->
                     \kind k.char-at 1;
                     if = kind 117 [
                         number-results rest bad lost
-                            (if is-narrow a [res.put (cat name ".") a] [res]) st
+                            (if is-narrow a [res.put (cat name ".") a] [res]) st d
                     ] [if = kind 108 [
                         \v lit-value k - k.length 1;
-                        if not is-int-type a [number-results rest bad lost res st]
+                        if not is-int-type a [number-results rest bad lost res st d]
                         [if int-has a v [
                             #; "(the machine has the numbers of this type apart)"
-                            number-results rest bad lost (if = a "u64" [res.put (cat "#l " use-of k 3) a] [res]) st
-                        ] [number-results rest (worse-lit #f v ("%d" v) a bad) lost res st]]
+                            number-results rest bad lost (if = a "u64" [res.put (cat "#l " use-of k 3) a] [res]) st d
+                        ] [number-results rest (worse-lit #f v ("%d" v) a bad) lost res st d]]
                     ] [if = kind 110 [
                         \text k.slice (+ 1 char-from 32 k 3) k.length;
-                        if or (= a "u64") not is-int-type a [number-results rest bad lost res st] [
+                        if or (= a "u64") not is-int-type a [number-results rest bad lost res st d] [
                             \over i64 - (to-nat text 0 0) 9223372036854775808;
-                            number-results rest (worse-lit #t over text a bad) lost res st]
+                            number-results rest (worse-lit #t over text a bad) lost res st d]
                     ] [
                         #; "(a number with a fraction that is to be the nearest of f32)"
-                        number-results rest bad lost (if = a "f32" [res.put (cat "#l " use-of k 3) a] [res]) st]]]]
-              | #else [x -> number-results rest bad lost res st]} vprune type st]]} b]} found]]];
+                        number-results rest bad lost (if = a "f32" [res.put (cat "#l " use-of k 3) a] [res]) st d]]]]
+              | #else [x -> number-results rest bad lost res st d]} vprune type st]]]} b]} found]]];
 #; "Each use of a word of arithmetic is given a number (see is-numbered),
     and so is each number that is written."
 \number-uses [node k -> #match {
@@ -5227,6 +5438,10 @@
         (cons (arm ctor args b2) t2) k3]} a]} arms];
 #; "each overloaded reference becomes the word it means"
 \narrowed [w use res ->
+    if is-field w [
+        if res.has cat use "." [cat ":f=" res.get cat use "."] [internal "a field of no foreign struct"]
+    ] [narrowed2 w use res]];
+\narrowed2 [w use res ->
     if and (is-noted w) res.has cat use "." ["%s:%s" w res.get cat use "."]
     #; "(a word on a pointer of which nothing was noted)"
     [if is-pointed w [type-error ptr-unknown w] [w]]];
@@ -5472,6 +5687,18 @@
         ":exit" un d-none "exit"
     }; \plain;
     pointed-ops (append num-types cons "ptr" nil) narrow-ops num-types conv-ops num-types plain];
+#; "a word on a pointer to a struct of C's, which is so many bytes
+    (alloc:16): it is made room for, passed over and measured"
+\sized-word [w ->
+    \colon char-from 58 w 0;
+    if (if > colon 0 [all-digits w.slice (+ colon 1) w.length] [#f]) [
+        \base w.slice 0 colon;
+        \size a-num to-num w (+ colon 1) 0;
+        if = base "alloc" [some cons (i-pop d-reg 0) cons (ins d-stack "alloc" (a-reg 0) size) nil]
+        [if = base "offset" [some cons (i-pop d-reg 0) cons (i-pop d-reg 1)
+            cons (ins (d-reg 1) "mul" (a-reg 1) size) cons (ins d-stack "offset" (a-reg 0) (a-reg 1)) nil]
+        [if = base "item-size" [some cons (i-pop d-none) cons (i-mov d-stack size) nil] [none]]]
+    ] [none]];
 #; "a word on a pointer to something of a known type: how the machine knows
     the type, or how many bytes it is, is in the instruction"
 \pointed-ops [types table -> #match {
@@ -5564,7 +5791,13 @@
                         #; "a C function: the instruction takes its arguments from the
                             stack and leaves its result there itself"
                         if fx-is-call w [cons (ins d-none "ccall" (a-str w.slice 3 w.length) a-none) nil]
-                                        [type-error "Unbound word: %s" w]]} item-word w]} find w st.cs-ops]]
+                        #; "the field of a struct of C's: the pointer, so many bytes on"
+                        [if has-prefix ":f=" w [
+                            \far to-num w 3 0;
+                            if = far 0 [nil] [cons (i-pop d-reg 0) cons (ins d-stack "offset" (a-reg 0) (a-num far)) nil]
+                        ] [#match {
+                            some [code -> code]
+                          | none [type-error "Unbound word: %s" w]} sized-word w]]]} item-word w]} find w st.cs-ops]]
     } find w d.d-ctors]
   } find w st.cs-sym];
 

@@ -1,0 +1,23 @@
+#; "Structs of C's: how they are laid out, the words of their fields, structs and arrays inside
+    structs, a field name that several structs have."
+#foreign #struct pair {a : u8  b : i64};
+#foreign #struct inner {x : i16  y : i16  z : i16};
+#foreign #struct outer {flag : u8  in : inner  row : (array inner 3)  bytes : (array u8 5)  next : (ptr outer)  a : f32};
+#foreign #struct nothing {};
+\far [p q -> - (address q) address p];
+\main [argv argc ->
+    \p (alloc 1) : (ptr pair);
+    \o (alloc 2) : (ptr outer);
+    print "%d %d %d %d" (item-size p) (item-size o) (item-size null : (ptr inner)) item-size null : (ptr nothing);
+    print "%d %d" (far p p.a) far p p.b;
+    print "%d %d %d %d %d %d" (far o o.flag) (far o o.in) (far o o.row) (far o o.bytes) (far o o.next) far o o.a;
+    print "%d %d %d" (far o o.in.z) (far o (o.row.offset 2).y) far o o.offset 1;
+    p.a.store 200; p.b.store -5;
+    o.a.store 2.5; o.in.y.store -7; (o.row.offset 2).z.store 30000; (o.bytes.offset 4).store 255;
+    o.next.store o.offset 1; o.next.load.flag.store 9; o.next.load.in.x.store 11;
+    print "%d %d %g %d %d %d" p.a.load p.b.load o.a.load o.in.y.load (o.row.offset 2).z.load (o.bytes.offset 4).load;
+    print "%d %d %d" (o.offset 1).flag.load (o.offset 1).in.x.load if = o.next.load o.offset 1 [1] [0];
+    \words (cast o.row) : (ptr i16);
+    print "%d %d" (words.offset 8).load item-size o.row;
+    free p; free o;
+    + (i64 (o.offset 0).flag.item-size) 2]

@@ -50,6 +50,13 @@ use crate::Error;
 /// none), and the types of the arguments, C's first parameter first.
 pub const WORD: &str = ":c ";
 
+/// What the word that is the body of the word of a field of a struct of
+/// C's begins with (see `structure`).  After it, the number of the field,
+/// from 0; and when the types are known and the struct is laid out, `FAR`
+/// and how many bytes in the field is.
+pub const FIELD: &str = ":f ";
+pub const FAR: &str = ":f=";
+
 /// What the word that a `#library` becomes begins with.  After it, a letter
 /// (`d` a library that the linker looks for, `s` one that must be its
 /// archive, `f` a file) and the name.
@@ -205,6 +212,10 @@ pub(crate) fn expand(toks: Vec<Tok>, path: &str) -> Result<Vec<Tok>, Error> {
             continue;
         }
         i += 1;
+        if toks.get(i).is_some_and(|tok| is(tok, "#struct")) {
+            i = structure(&toks, i + 1, &mut out)?;
+            continue;
+        }
         let name = match toks.get(i) {
             Some(Tok::Word(name)) if !name.starts_with('#') => name.clone(),
             other => return syntax(format!("#foreign: expected the name of a word, saw '{}'", shown(other))),
@@ -259,6 +270,131 @@ pub(crate) fn expand(toks: Vec<Tok>, path: &str) -> Result<Vec<Tok>, Error> {
     }
     libs.extend(out);
     Ok(libs)
+}
+
+/// A struct of C's, from the token after `#foreign #struct`:
+///
+/// ```text
+/// #foreign #struct timeval {tv_sec : i64  tv_usec : i64};
+/// ```
+///
+/// becomes the declaration of a type that has no values (its one
+/// constructor has a name that `data.rs` knows it by, and its fields no
+/// names: they are what is laid out), and, for each field, the definition
+/// of a word that takes a pointer to the struct and leaves a pointer to
+/// the field (to the first item, of a field that is an array):
+///
+/// ```text
+/// #type timeval {:s.timeval i64 i64};
+/// \tv_sec [:f 0 : (A (ptr timeval) -> A (ptr i64))];
+/// \tv_usec [:f 1 : (A (ptr timeval) -> A (ptr i64))]
+/// ```
+///
+/// So the fields are words like any others: one name can be a field of
+/// several structs, since the types tell them apart.  If the statement is
+/// exported, all of them are.  Where the next token after the statement is.
+fn structure(toks: &[Tok], mut i: usize, out: &mut Vec<Tok>) -> Result<usize, Error> {
+    let exported = matches!(out.last(), Some(Tok::Word(w)) if w == "#export");
+    let name = match toks.get(i) {
+        Some(Tok::Word(name)) if !name.starts_with('#') => name.clone(),
+        other => return syntax(format!("#foreign #struct: expected the name of the struct, saw '{}'", shown(other))),
+    };
+    i += 1;
+    if toks.get(i) != Some(&Tok::OpenBlock) {
+        return syntax(format!("#foreign #struct {}: expected '{{' and the fields, saw '{}'", name, shown(toks.get(i))));
+    }
+    i += 1;
+    let field = |saw: Option<&Tok>| {
+        syntax(format!("#foreign #struct {}: expected a field, as name : type, saw '{}'", name, shown(saw)))
+    };
+    // the fields: the name of each, the tokens of its type as the type
+    // declaration has them, and those of the type that its word points to
+    let mut fields: Vec<(String, Vec<Tok>, Vec<Tok>)> = Vec::new();
+    while toks.get(i) != Some(&Tok::CloseBlock) {
+        let word = match toks.get(i) {
+            Some(Tok::Word(word)) if !word.starts_with('#') => word.clone(),
+            other => return field(other),
+        };
+        if toks.get(i + 1) != Some(&Tok::Type) {
+            return field(toks.get(i + 1));
+        }
+        if fields.iter().any(|(other, _, _)| *other == word) {
+            return syntax(format!("#foreign #struct {}: the field {} is there twice", name, word));
+        }
+        i += 2;
+        let ty = match toks.get(i) {
+            Some(Tok::Word(_)) => &toks[i..i + 1],
+            Some(Tok::OpenParen) => {
+                let start = i;
+                let mut depth = 0;
+                loop {
+                    match toks.get(i) {
+                        Some(Tok::OpenParen) => depth += 1,
+                        Some(Tok::CloseParen) => depth -= 1,
+                        Some(Tok::Word(_) | Tok::Number(_) | Tok::ArgArrow) => {}
+                        other => return field(other),
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                &toks[start..i + 1]
+            }
+            other => return field(other),
+        };
+        i += 1;
+        // an array, (array type count): as many of the type, one after
+        // another; the word of the field points to the first
+        let (stored, pointed) = match ty {
+            [Tok::OpenParen, Tok::Word(array), item @ .., count, Tok::CloseParen] if array == "array" => {
+                let count = match count {
+                    Tok::Number(count) if *count >= 0 => *count,
+                    _ => -1,
+                };
+                let nested = matches!(item, [Tok::OpenParen, Tok::Word(array), ..] if array == "array");
+                if count < 0 || item.is_empty() || nested || items(item).len() != 1 {
+                    return syntax(format!(
+                        "#foreign #struct {}: an array is written with the type of its items and how many there are, \
+                         as (array u8 16)",
+                        name
+                    ));
+                }
+                let mut stored = vec![Tok::OpenParen, Tok::Word("array".to_string())];
+                stored.extend(item.iter().cloned());
+                stored.extend([Tok::Word(format!(":{}", count)), Tok::CloseParen]);
+                (stored, item.to_vec())
+            }
+            _ => (ty.to_vec(), ty.to_vec()),
+        };
+        fields.push((word, stored, pointed));
+    }
+    i += 1;
+    out.extend([
+        Tok::Word("#type".to_string()),
+        Tok::Word(name.clone()),
+        Tok::OpenBlock,
+        Tok::Word(format!("{}{}", crate::data::STRUCT, name)),
+    ]);
+    for (_, stored, _) in &fields {
+        out.extend(stored.iter().cloned());
+    }
+    out.push(Tok::CloseBlock);
+    for (at, (word, _, pointed)) in fields.into_iter().enumerate() {
+        out.push(Tok::Seq);
+        if exported {
+            out.push(Tok::Word("#export".to_string()));
+        }
+        let row = || Tok::Word("A".to_string());
+        let ptr = || Tok::Word("ptr".to_string());
+        out.extend([Tok::Lambda, Tok::Word(word), Tok::OpenQuote, Tok::Word(format!("{}{}", FIELD, at))]);
+        out.extend([Tok::Type, Tok::OpenParen, row()]);
+        out.extend([Tok::OpenParen, ptr(), Tok::Word(name.clone()), Tok::CloseParen, Tok::ArgArrow, row()]);
+        out.extend([Tok::OpenParen, ptr()]);
+        out.extend(pointed);
+        out.extend([Tok::CloseParen, Tok::CloseParen, Tok::CloseQuote]);
+    }
+    Ok(i)
 }
 
 fn only_pointers(name: &str) -> String {

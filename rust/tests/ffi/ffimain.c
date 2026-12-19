@@ -39,6 +39,12 @@ void t_swap(int16_t *, int16_t *);
 const char **t_words(void);
 void *t_same(void *);
 int64_t t_deref(int32_t, ...);
+struct t_point { int32_t x, y; };
+struct t_shape { uint8_t kind; struct t_point at[2]; double scale; const char *name; struct t_shape *next; int16_t tail; };
+int64_t t_size(void);
+double t_area(const struct t_shape *);
+void t_grow(struct t_shape *, int32_t);
+int64_t t_chain(const struct t_shape *);
 
 int main(void) {
     printf("%d %d %d %d\n", t_i8(5), t_i8(127), t_i8(-128), t_i8(-1));
@@ -91,6 +97,22 @@ int main(void) {
     wide[0] = INT64_MAX;
     wide[1] = -7;
     printf("%" PRId64 " %" PRId64 "\n", t_deref(0), t_deref(2, wide, wide + 1));
+    struct t_shape *shapes = calloc(3, sizeof *shapes);
+    printf("%" PRId64 " %zu %zu\n", t_size(), sizeof *shapes, (size_t)((char *)&shapes[0].tail - (char *)shapes));
+    for (int i = 0; i < 3; i++) {
+        shapes[i].kind = i + 1;
+        shapes[i].at[0].x = -i;
+        shapes[i].at[1].x = 10 * (i + 1);
+        shapes[i].at[1].y = 3;
+        shapes[i].scale = 1.5;
+        shapes[i].tail = 7;
+        shapes[i].next = i < 2 ? &shapes[i + 1] : 0;
+    }
+    printf("%g %g %" PRId64 "\n", t_area(shapes), t_area(shapes + 2), t_chain(shapes));
+    t_grow(shapes + 1, 5);
+    printf("%d %d %g %s %d %g\n", shapes[1].at[1].x, shapes[1].at[1].y, shapes[1].scale, shapes[1].name, shapes[1].tail,
+           t_area(shapes + 1));
+    free(shapes);
     free(xs);
     free(ds);
     free(pair);

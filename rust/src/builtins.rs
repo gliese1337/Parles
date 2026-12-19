@@ -58,7 +58,13 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
     // knows the type, or how many bytes it is, is in the instruction
     let pointed = name.rsplit_once(':').filter(|(word, _)| POINTED.contains(word));
     if let Some((word, ty)) = pointed {
-        let (code, size) = crate::types::pointee(ty)?;
+        // (a struct of C's is so many bytes: it is made room for, passed
+        // over and measured, and not read or written as one thing)
+        let (code, size) = match ty.parse::<i64>() {
+            Ok(size) if !matches!(word, "load" | "store") => (0, size),
+            Ok(_) => return None,
+            Err(_) => crate::types::pointee(ty)?,
+        };
         return Some(match word {
             "load" => vec![pop(Dest::Reg(0)), Instr::new(Dest::Stack, Op::Load, Arg::Reg(0), offset(code))],
             // (what is stored is taken from the stack by the instruction)
@@ -86,6 +92,13 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
     };
     if let Some(code) = to {
         return Some(vec![pop(Dest::Reg(0)), Instr::new(Dest::Stack, Op::To, Arg::Reg(0), offset(code))]);
+    }
+    // the field of a struct of C's: the pointer, so many bytes on
+    if let Some(far) = name.strip_prefix(crate::foreign::FAR) {
+        return Some(match far.parse::<i64>().ok()? {
+            0 => vec![],
+            far => vec![pop(Dest::Reg(0)), Instr::new(Dest::Stack, Op::Offset, Arg::Reg(0), offset(far))],
+        });
     }
     // a C function: the instruction takes its arguments from the stack and
     // leaves its result there itself

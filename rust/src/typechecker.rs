@@ -2922,7 +2922,15 @@ impl Checker {
                 }
                 Lit::Str(_) => Ok((self.produce(Type::atom("str")), false)),
             },
-            Node::Word(w) if w.val.starts_with(':') => Ok((self.own_word(&w.val)?, true)),
+            Node::Word(w) if w.val.starts_with(':') => {
+                let effect = self.own_word(&w.val)?;
+                // (the struct that a field is of is the type of the pointer
+                // that its word takes: noted, as for a word on a pointer)
+                if w.val.starts_with(crate::foreign::FIELD) {
+                    self.note_number(node, effect.input.top[0].clone());
+                }
+                Ok((effect, true))
+            }
             Node::Word(w) if crate::alphavary::overloaded(&w.val) => {
                 let names = self.overloads.get(&w.val).cloned().unwrap_or_default();
                 let effect = self.overloaded(w, &names)?;
@@ -3033,6 +3041,13 @@ impl Checker {
         }
         if word.starts_with(crate::foreign::LIBRARY) {
             return Ok(self.identity());
+        }
+        // the field of a struct of C's: a pointer to one thing for a
+        // pointer to another (the type written for the word says which)
+        if word.starts_with(crate::foreign::FIELD) {
+            let ptr = |c: &mut Checker| Type::app("ptr", vec![Type::Var(c.fresh())]);
+            let (row, from, to) = (self.fresh(), ptr(self), ptr(self));
+            return Ok(FuncType { input: StackType { row: row.clone(), top: vec![from] }, output: StackType { row, top: vec![to] } });
         }
         if word == START {
             // (also what the first statement after a definition starts
@@ -6200,7 +6215,7 @@ pub fn typecheck(
     // (freed without recursion: see `Chunk`)
     drop(Chunk(records));
     if let Some(node) = node {
-        set_types(node, &types, &checker.resolved, checker.entry.as_deref()).map_err(Error::Type)?;
+        set_types(node, &types, &checker.resolved, checker.entry.as_deref(), data).map_err(Error::Type)?;
     }
     Ok((effect, checker.entry.is_some()))
 }
@@ -6234,7 +6249,27 @@ fn pointed(word: &str, effect: &FuncType) -> Option<Type> {
 
 /// A word on a pointer says what the pointer points to (`load:u8`,
 /// `store:ptr`), from the type that was noted for it; or what is wrong.
-fn point(w: &mut crate::ast::Word, noted: Option<&Option<Type>>) -> Result<(), String> {
+fn point(w: &mut crate::ast::Word, noted: Option<&Option<Type>>, data: &Data) -> Result<(), String> {
+    // the field of a struct of C's: how far in it is, now that the struct
+    // is known
+    if let Some(at) = w.val.strip_prefix(crate::foreign::FIELD) {
+        let layout = match noted {
+            Some(Some(Type::App(a))) if &*a.name == "ptr" => match a.args.first() {
+                Some(Type::Atom(name)) => data.layout(name),
+                Some(Type::App(of)) => data.layout(&of.name),
+                _ => None,
+            },
+            _ => None,
+        };
+        let far = layout.and_then(|layout| layout.offsets.get(at.parse::<usize>().ok()?));
+        return match far {
+            Some(far) => {
+                w.val = format!("{}{}", crate::foreign::FAR, far);
+                Ok(())
+            }
+            None => Err("Internal compiler error: a field of no foreign struct".to_string()),
+        };
+    }
     if !POINTED.contains(&w.val.as_str()) {
         return Ok(());
     }
@@ -6247,17 +6282,21 @@ fn point(w: &mut crate::ast::Word, noted: Option<&Option<Type>>) -> Result<(), S
     let name = match to {
         Some(Type::Atom(name)) if NUMBERS.contains(&&**name) => name.to_string(),
         Some(Type::App(a)) if &*a.name == "ptr" => "ptr".to_string(),
+        // (a struct of C's: how many bytes it is)
+        Some(ty) if data.size_of(ty).is_some() && !matches!(w.val.as_str(), "load" | "store") => {
+            data.size_of(ty).map_or(0, |(size, _)| size).to_string()
+        }
         None | Some(Type::Var(_)) => {
             return Err(format!(
                 "{}: the type of what the pointer points to is not known here; say it, as in (alloc 16) : (ptr u8)",
                 w.val
             ))
         }
+        Some(_) if matches!(w.val.as_str(), "load" | "store") => {
+            return Err(format!("{}: only a number or a pointer is read or written through a pointer", w.val))
+        }
         Some(_) => {
-            return Err(format!(
-                "{}: what a pointer points to is a number or a pointer, for the words that read, write and measure it",
-                w.val
-            ))
+            return Err(format!("{}: what a pointer points to is a number, a pointer or a foreign struct", w.val))
         }
     };
     w.val = format!("{}:{}", w.val, name);
@@ -6278,6 +6317,7 @@ fn set_types(
     types: &HashMap<String, Option<Type>>,
     resolved: &HashMap<String, String>,
     entry: Option<&str>,
+    data: &Data,
 ) -> Result<(), String> {
     let mut bad: Option<(i128, i64)> = None;
     // what is wrong with a word on a pointer: of several, the one whose
@@ -6338,8 +6378,14 @@ fn set_types(
                     None => Node::nothing(),
                 }
             }
-            // (the call of a C function is a word of the code generator's)
+            // (the call of a C function is a word of the code generator's,
+            // and so is the field of a struct of C's)
             Node::Word(w) if w.val.starts_with(crate::foreign::WORD) => {}
+            Node::Word(w) if w.val.starts_with(crate::foreign::FIELD) => {
+                if let Err(message) = point(w, noted, data) {
+                    lost = Some(lost.map_or(message.clone(), |other| other.min(message)));
+                }
+            }
             Node::Word(w) if w.val.starts_with(':') => *node = Node::nothing(),
             Node::Sequence(s) => {
                 work.push(&mut s.left);
@@ -6368,7 +6414,7 @@ fn set_types(
                 Some(name) => {
                     w.val = name.clone();
                     narrow(w, number.as_deref());
-                    if let Err(message) = point(w, noted) {
+                    if let Err(message) = point(w, noted, data) {
                         lost = Some(lost.map_or(message.clone(), |other| other.min(message)));
                     }
                 }
@@ -6381,7 +6427,7 @@ fn set_types(
             },
             Node::Word(w) => {
                 narrow(w, number.as_deref());
-                if let Err(message) = point(w, noted) {
+                if let Err(message) = point(w, noted, data) {
                     lost = Some(lost.map_or(message.clone(), |other| other.min(message)));
                 }
             }

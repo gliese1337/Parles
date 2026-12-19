@@ -39,6 +39,23 @@
 #foreign t_same : (A (ptr 'a) -> A (ptr 'a));
 #foreign deref "t_deref" : (A ... i32 -> A i64);
 #foreign deref "t_deref" : (A (ptr i64) (ptr i64) ... i32 -> A i64);
+#; "structs of C's"
+#foreign #struct t_point {x : i32  y : i32};
+#foreign #struct t_shape {kind : u8  at : (array t_point 2)  scale : f64  name : (ptr u8)  next : (ptr t_shape)  tail : i16};
+#foreign t_size : (A -> A i64);
+#foreign t_area : (A (ptr t_shape) -> A f64);
+#foreign t_grow : (A i32 (ptr t_shape) -> A);
+#foreign t_chain : (A (ptr t_shape) -> A i64);
+\shape [s i -> if < i 3 [
+    \this s.offset i;
+    this.kind.store u8 + i 1;
+    this.at.x.store i32 - 0 i;
+    (this.at.offset 1).x.store i32 * 10 + i 1;
+    (this.at.offset 1).y.store 3;
+    this.scale.store 1.5;
+    this.tail.store 7;
+    this.next.store if < i 2 [s.offset + i 1] [null];
+    shape s + i 1] []];
 \fill [p i n -> if < i n [(p.offset i).store i32 * (+ i 1) -1000000; fill p (+ i 1) n] []];
 \b [x -> if x [1] [0]];
 \main [argv argc ->
@@ -90,5 +107,14 @@
     wide.store 9223372036854775807;
     (wide.offset 1).store -7;
     print "%d %d" (deref 0) deref 2 wide wide.offset 1;
+    \shapes (alloc 3) : (ptr t_shape);
+    print "%d %d %d" t_size (item-size shapes) - (address shapes.tail) address shapes;
+    shape shapes 0;
+    print "%g %g %d" (t_area shapes) (t_area shapes.offset 2) t_chain shapes;
+    \second shapes.offset 1;
+    t_grow second 5;
+    print "%d %d %g %s %d %g" (second.at.offset 1).x.load (second.at.offset 1).y.load second.scale.load
+        (ptr-str second.name.load) second.tail.load t_area second;
+    free shapes;
     free xs; free ds; free pair; free wide;
     3]

@@ -246,7 +246,7 @@ fn cases() -> Vec<(String, Want)> {
         (p(&[], r##"\get [p -> load p]; 1"##), Fails("Type error: load: the type of what the pointer points to is not known here; say it, as in (alloc 16) : (ptr u8)")),
         (p(&[], r##"\get [p : (ptr u8) -> load p]; get str-ptr "A""##), Gives("(R -> R u8)", "[65]", "")),
         (p(&[], r##"alloc 4; 1"##), Fails("Type error: alloc: the type of what the pointer points to is not known here; say it, as in (alloc 16) : (ptr u8)")),
-        (p(&[], r##"\b (alloc 1) : (ptr str); 1"##), Fails("Type error: alloc: what a pointer points to is a number or a pointer, for the words that read, write and measure it")),
+        (p(&[], r##"\b (alloc 1) : (ptr str); 1"##), Fails("Type error: alloc: what a pointer points to is a number, a pointer or a foreign struct")),
         (p(&[], r##"(null : (ptr u8)).load"##), Gives("(R -> R u8)", "VM: load: a null pointer", "")),
         (p(&[], r##"(null : (ptr u8)).store 1"##), Gives("(R -> R)", "VM: store: a null pointer", "")),
         (p(&[], r##"ptr-str null"##), Gives("(R -> R str)", "VM: ptr-str: a null pointer", "")),

@@ -1943,8 +1943,8 @@ x86-64 and AArch64).
 [static] "name";` names a library that the program needs (Part 2 of
 `ffi-design.md`; the language is described in "Calling C" in the README at
 the top). The types a foreign word can take and give are the ten number
-types, `bool`, `str` and pointers (see "Pointers" below); structs are the
-next step.
+types, `bool`, `str` and pointers (see "Pointers" and "Structs of C"
+below).
 
 **In the compilers** (`src/foreign.rs`; the section "foreign words" of
 `parlesc.par`). Both statements are dealt with in the tokens of a file,
@@ -2061,7 +2061,7 @@ Not built, and said in `ffi-design.md`: the options of "Static linking"
 (`-L`, `--static-library`, `-static`, `--shared-library`: with clang a
 whole static program was made and ran, see above, and `PARLES_LIBRARY_PATH`
 does what `-L` would); the machine calling C on AArch64 and on Windows;
-structs and callbacks. Not measured: anything on another system
+callbacks. Not measured: anything on another system
 than x86-64 Linux.
 
 ## Pointers
@@ -2093,8 +2093,7 @@ in `set_types`; in Parles `number-uses`, `note-word`, `pointee-of` and
 If the type is still not known then, or is no number and no pointer, the
 program is refused: `load: the type of what the pointer points to is not
 known here; say it, as in (alloc 16) : (ptr u8)`; `alloc: what a pointer
-points to is a number or a pointer, for the words that read, write and
-measure it`. (Of several such errors the one whose message is first as
+points to is a number, a pointer or a foreign struct`. (Of several such errors the one whose message is first as
 strings are ordered is said, after a number that its type does not have,
 so that both compilers say the same.)
 
@@ -2174,11 +2173,109 @@ What was measured (against 3f005d6, "FFI"):
   same loop without); the compiler in Parles compiling itself takes 5%
   longer (13.4 s against 12.7 s).
 
-Not built: C structs (Part 4), and with them a pointer to anything but a
-number or a pointer being read, written or measured; words that do
+Not built here: words that do
 arithmetic without stopping or work on bits, which code that reads C's
 memory soon wants. Not measured: a machine whose bytes are in the other
 order, or whose pointers are not 64 bits.
+
+## Structs of C
+
+`#foreign #struct name {field : type ...};` says how a struct of C's is laid
+out, and makes each field a word on a pointer to the struct that leaves a
+pointer to the field (Part 4 of `ffi-design.md`; the language is described
+in "Structs of C" in the README at the top).
+
+**In the tokens** (`foreign::structure`; `fx-struct` in `parlesc.par`), as
+`#foreign` is, the statement becomes the declaration of a type and the
+definitions of the words of the fields:
+
+    #foreign #struct box {lo : pt  tag : (array u8 4)};
+
+    #type box {:s.box pt (array u8 :4)};
+    \lo [:f 0 : (A (ptr box) -> A (ptr pt))];
+    \tag [:f 1 : (A (ptr box) -> A (ptr u8))]
+
+The type is a declared type like any other for the modules, the parser and
+the type checker (its name is in scope where a type's is, a module keeps or
+exports it, a second one of the name is `Type declared twice`); the one
+constructor has a name that cannot be written, by which `Data::new` and
+`make-data` know the type for a struct of C's: they make no constructor of
+it, so there is no word of that name and no value of the type, and keep the
+types of its fields, which have no names there, to lay it out. The words of
+the fields are definitions: so one name can be a field of several structs,
+which the types tell apart as they do any words of one name, and a field
+can have the name of any other word. If the statement is exported, the type
+and every word are. The body of such a word is one word of the compiler's
+own, `:f` and the number of the field, with the type of the word written on
+it. (The count of an array is written as a name after a colon, since a type
+has no numbers in it; `array` is a built-in type of two arguments that only
+a struct's fields are of.)
+
+**The layout** is worked out when the declarations are gone through
+(`Data::lay_out`, `Layout`; `struct-layout`), each struct after the ones
+inside it: C's rule for machines of 64 bits, the same on x86-64 Linux,
+AArch64 and Windows x64. A field that is no number, pointer, struct of C's
+or array of those is an error there (`Field 2 of the foreign struct s is
+not a number, a pointer, a foreign struct or an array of those`), and so is
+a struct that has itself inside it (`The foreign struct s has itself inside
+it: only a pointer to it can be, (ptr s)`). (The compiler in Parles keeps
+no table of layouts: it works one out from the declarations each time it
+is asked, which is a few times a struct.)
+
+**How far in a field is** is not known where the tokens are dealt with: a
+struct inside may be declared in another file. It is found as what a
+pointer points to is found for `load` (see "Pointers"): the type checker
+notes the type of the pointer that the word `:f N` is given, which the type
+written on it makes a pointer to the struct, and when the types are known
+the word becomes `:f=` and the number of bytes (`point`; `field-far`),
+which the code generator makes `offset` by that number, or nothing for the
+first field. So a field word costs the call of a word and one instruction.
+In the same place `alloc`, `offset` and `item-size` on a pointer to a
+struct are given its size in place of a type's name (`alloc:56`), and
+`load` and `store` are refused (`load: only a number or a pointer is read
+or written through a pointer`).
+
+Nothing is new in the machine, in the library of a compiled program or in
+the LLVM code.
+
+What was measured (against 26d34e2, "Pointer support"):
+
+* `tools/fuzz/gen_struct.py` declares structs of random shapes (numbers of
+  every type, pointers, arrays, structs declared before, inside and in
+  arrays; ten field names among them all, so that most are fields of
+  several structs), has C fill one of each, and prints the size of each,
+  how far in each field is, and every number in it as the words of the
+  fields find it: 252 structs, 9,118 lines, the same as what a C program
+  prints with `sizeof`, `offsetof` and the fields themselves, on the
+  machine and compiled.
+* `tests/ffi/` has C functions that read a struct with an array of structs
+  in it, change one, and follow a list of them; `tests/programs/structs.par`
+  has no C in it and is run every way the other test programs are.
+* The two compilers write the same program and the same LLVM code for
+  those, for 6 sets of 5 random structs, and for the cases of
+  `tests/ffi.rs` (the same message for those that are refused); and the
+  same program or message for all but 2 of 7,807 mutations of seeds about
+  structs (`gen_mutate.py`, group `structs`, alone and mixed with the
+  groups about pointers, foreign words and declared types). The 2 are
+  refused by both with different `No ... fits` messages, as some
+  overloaded words with numbers were before.
+* The compiler of before and this one write the same code and say the same
+  of 46,700 fragments of the collections of before (those about foreign
+  words among them); of 9,593 mutations about pointers they differ on 2,
+  where the message about what a pointer points to has changed.
+* A debug build on the 7,807 mutations: no panic.
+* How long: a field word takes about 140 ns on the machine and 30 ns in a
+  compiled program (a loop of 2,000,000 with two of them, against the same
+  loop on a plain pointer; the times of that machine vary by a third). The
+  compiler in Parles compiling itself takes about 4% longer. It is slow,
+  as it was, on a program with many words of one name: one of the
+  generated programs, 921 lines in which each of ten field names is a field
+  of several of twelve structs, takes it 130 s, and `parlesc` 1.4 s.
+
+Not built: unions, bit-fields, packed structs; a struct given to C or had
+from it other than by pointer; `bool` as the type of a field (`u8` is its
+layout). Not measured: any other machine than x86-64 Linux, though the rule
+of the layout is said to be the same on the others of 64 bits.
 
 ## The Python implementation
 

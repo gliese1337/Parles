@@ -658,6 +658,17 @@ null : (ptr f64) ; = null null ; address null ; pointer 0
 #foreign f : (A (ptr i64) ... i32 -> A (ptr (ptr u8))) ; \w f 1 null ; w.load
 \m #{null 1} ; m.get null : (ptr u8) ; #[null (alloc 1) : (ptr u8)]
 """,
+    # structs of C's: their declarations, the words of their fields, what a pointer to one is
+    # measured and moved by (for the compilers only, as the groups before)
+    'structs': r"""
+#foreign #struct pair {a : u8 b : i64} ; \p (alloc 1) : (ptr pair) ; p.b.store 5 ; + p.b.load item-size p
+#foreign #struct pt {x : i32 y : i32} ; #foreign #struct box {lo : pt hi : pt tag : (array u8 4)} ; \b (alloc 2) : (ptr box) ; b.hi.y.store 3 ; (b.tag.offset 2).load ; (b.offset 1).lo.x.load
+#foreign #struct node {val : i16 next : (ptr node)} ; \n (alloc 1) : (ptr node) ; n.next.store n ; n.next.load.val.load
+#foreign #struct a {v : i8} ; #foreign #struct b {v : f64} ; \p (alloc 1) : (ptr a) ; \q (alloc 1) : (ptr b) ; p.v.load ; q.v.load
+#foreign #struct file {} ; #foreign fclose : (A (ptr file) -> A i32) ; fclose null
+#foreign #struct s {x : i32} ; \x [v : str -> v] ; \p (alloc 1) : (ptr s) ; x "a" ; p.x.load ; address p.x
+#foreign #struct s {m : (array (ptr s) 3) n : u16} ; item-size null : (ptr s) ; (null : (ptr s)).n
+""",
 }
 
 # the groups whose seeds are programs and not fragments

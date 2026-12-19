@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,5 +118,25 @@ int64_t t_deref(int32_t n, ...) {
     va_start(rest, n);
     while (n-- > 0) sum += *va_arg(rest, int64_t *);
     va_end(rest);
+    return sum;
+}
+
+/* structs: read and written through pointers, inside one another, in a list */
+struct t_point { int32_t x, y; };
+struct t_shape { uint8_t kind; struct t_point at[2]; double scale; const char *name; struct t_shape *next; int16_t tail; };
+int64_t t_size(void) { return sizeof(struct t_shape) * 1000 + offsetof(struct t_shape, tail); }
+double t_area(const struct t_shape *s) {
+    return s->scale * (s->at[1].x - s->at[0].x) * (s->at[1].y - s->at[0].y) + s->kind + s->tail;
+}
+void t_grow(struct t_shape *s, int32_t by) {
+    s->at[1].x += by;
+    s->at[1].y += by;
+    s->scale /= 2;
+    s->name = "grown";
+    s->tail = -by;
+}
+int64_t t_chain(const struct t_shape *s) {
+    int64_t sum = 0;
+    for (; s; s = s->next) sum = sum * 10 + s->kind;
     return sum;
 }

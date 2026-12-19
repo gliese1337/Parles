@@ -825,12 +825,12 @@ A foreign word is a definition like any other: it is in scope from its statement
 
 Where a library is looked for: `parlesvm` loads the shared library when the program first calls a C function, from the directories that the environment variable `PARLES_LIBRARY_PATH` names (separated by colons) and then from the system's; `parlesc -o` links the program with it, looking in the same places; and with `parlesc --llvm` the libraries are named to `clang` as for a C program (`-lname`). `parlesvm` calls C on x86-64 Linux only, for now.
 
-Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. C structs and functions given to C are not there yet. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
+Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. A function given to C (a callback) is not there yet. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
 
 Pointers
 -----
 
-`(ptr u8)` is the type of a pointer to a `u8`: an address of C's. What a pointer points to is a number of any type or another pointer. The words on pointers are as unsafe as C is: nothing knows what is at an address, or whether anything is.
+`(ptr u8)` is the type of a pointer to a `u8`: an address of C's. What a pointer points to is a number of any type, another pointer, or a struct of C's (see "Structs of C" below). The words on pointers are as unsafe as C is: nothing knows what is at an address, or whether anything is.
 
     #foreign frexp : (A (ptr i32) f64 -> A f64);
 
@@ -862,6 +862,29 @@ Pointers
 `load`, `store`, `ptr-str` and `ptr-str-n` stop the program at a null pointer; any other address they take on trust. A `str` that a foreign word gives back is copied and never freed; where C says who frees, or may give a null pointer, declare the result `(ptr u8)` and read it with `ptr-str`.
 
 Before `main` is called there are no pointers but `null`: `cast`, `item-size` and `byte-length` can be used there, and each of the other words is an error (`Initialisation error: only main, and what it calls, can alloc`).
+
+Structs of C
+-----
+
+    #foreign #struct timeval {tv_sec : i64  tv_usec : i64};
+    #foreign #struct rect {origin : point  extent : point  tag : (array u8 16)  next : (ptr rect)};
+    #foreign #struct file {};
+    #foreign gettimeofday : (A (ptr u8) (ptr timeval) -> A i32);
+
+    \main [argv argc ->
+        \tv (alloc 1) : (ptr timeval);
+        drop gettimeofday tv null;
+        print "%d.%06d" tv.tv_sec.load tv.tv_usec.load;
+        free tv;
+        0]
+
+`#foreign #struct` says how a struct of C's is laid out. It is not a kind of value: there are no values of the type `timeval`, only pointers to one, `(ptr timeval)`, and `timeval` is no word. The fields are written in C's order, each with its type: a number type, a pointer, a foreign struct (which is then inside this one, as in C), or `(array type count)`, as many of the type one after another. A struct with no fields is one that C does not show the inside of: it can be pointed at and nothing more (`(ptr file)` for C's `FILE *`).
+
+The name of a field is a word on a pointer to the struct, and what it leaves is a pointer to the field: `tv.tv_sec` is a `(ptr i64)`, so `tv.tv_sec.load` reads the field and `tv.tv_sec.store 5` writes it; `r.origin.x.load` reaches into a struct inside; and the word of a field that is an array leaves a pointer to its first item, so `(r.tag.offset 3).load` is `tag[3]`. Several structs can have a field of one name: which is meant is told from the type of the pointer, as for any words of one name. `alloc`, `offset` and `item-size` count in whole structs (`(alloc 10) : (ptr rect)` is room for ten, `rs.offset 2` is the third, `item-size rs` is C's `sizeof (struct rect)`); `load` and `store` are for numbers and pointers only.
+
+The layout is C's for machines of 64 bits: each field is at the next place that is a multiple of what its type needs (for a number its size, for a pointer 8, for an array what an item needs, for a struct inside the most that any of its fields needs), and the size of the struct is a multiple of the most that any field needs. Unions, bit-fields and packed structs cannot be said. A struct is given to C and had from it by pointer only: a C function that takes or gives a struct itself needs a few lines of C around it.
+
+A struct is declared outside all brackets, like a type; it belongs to the module it is written in, and `#export #foreign #struct` exports the type and the words of the fields.
 
 Comments
 =====
