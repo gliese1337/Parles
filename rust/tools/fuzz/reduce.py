@@ -22,7 +22,7 @@ elif len(sys.argv) == 5 and sys.argv[1] == 'differ':
 else:
     sys.exit(__doc__)
 
-token = re.compile(r'"[^"]*"|#;|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
+token = re.compile(r'"[^"]*"|#;|[-+]?\d[\d_]*\.\d[^\s\[\]{}()\\!|:;."]*|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
 found = next((line.strip() for line in open(sys.argv[-1]) if fails(line.strip())), None)
 if found is None: sys.exit('no program in the file fails')
 t = token.findall(found)

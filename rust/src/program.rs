@@ -10,7 +10,9 @@
 //!
 //! A destination is `s` (push on the stack), `rN` (a register of the frame),
 //! `vN` (a captured variable of the frame's own environment) or `n` (none).
-//! An argument is `#N` (an integer), `"...` (a string, base64), `rN` (a
+//! An argument is `#N` (an integer), `#Nu` (a `u64`), `#fX` (a number with a
+//! fraction: the 64 bits of an `f64`, as 16 hexadecimal digits), `"...` (a
+//! string, base64), `rN` (a
 //! register), `[D]N` (variable N of the environment D links up the chain) or
 //! `@N` (object N of the program's initialised values, see below).
 //!
@@ -87,7 +89,8 @@
 //!
 //! The objects are numbered from 0 in the order of their lines, and each
 //! refers only to objects before it.  What an object or a variable holds is
-//! written `#N` (a number), `"...` (a string, base64), `@N` (an object) or
+//! written `#N`, `#Nu` or `#fX` (a number, as in an instruction), `"...` (a
+//! string, base64), `@N` (an object) or
 //! `-` (nothing: a variable that was never bound).  The objects are
 //!
 //! ```text
@@ -252,6 +255,10 @@ pub enum Op {
     /// The same, for a number that is converted to the type: the program is
     /// stopped with the number and the type.
     To,
+    /// The number with a fraction that the string in the argument is
+    /// written as, pushed under whether it is one at all (and 0 is pushed
+    /// if not).
+    Flt,
     /// Makes a program of the system, or an object file: the first argument
     /// is the name of the file to write and the second the LLVM code.
     /// Popped from the stack are the name that the code goes by, how fast
@@ -261,7 +268,7 @@ pub enum Op {
     Native,
 }
 
-const OPS: [(Op, &str); 49] = [
+const OPS: [(Op, &str); 50] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -311,6 +318,7 @@ const OPS: [(Op, &str); 49] = [
     (Op::Native, "native"),
     (Op::Fit, "fit"),
     (Op::To, "to"),
+    (Op::Flt, "flt"),
 ];
 
 impl Op {
@@ -345,6 +353,8 @@ impl fmt::Display for Arg {
                 write!(f, "\"{}", base64::encode(s.as_bytes()))
             }
             Arg::Const(Lit::Num(n)) => write!(f, "#{}", n),
+            Arg::Const(Lit::Nat(n)) => write!(f, "#{}u", n),
+            Arg::Const(Lit::Float(bits)) => write!(f, "#f{:016x}", bits),
             Arg::Reg(n) => write!(f, "r{}", n),
             Arg::Display(depth, index) => write!(f, "[{}]{}", depth, index),
             Arg::Image(n) => write!(f, "@{}", n),
@@ -425,6 +435,10 @@ pub enum Ref {
     /// nothing: a variable that was never bound
     None,
     Num(i64),
+    /// a `u64`
+    Nat(u64),
+    /// an `f32` or an `f64`, as the 64 bits of the second
+    Float(u64),
     Str(String),
     /// an object, by number
     Obj(usize),
@@ -435,6 +449,8 @@ impl fmt::Display for Ref {
         match self {
             Ref::None => write!(f, "-"),
             Ref::Num(n) => write!(f, "#{}", n),
+            Ref::Nat(n) => write!(f, "#{}u", n),
+            Ref::Float(bits) => write!(f, "#f{:016x}", bits),
             Ref::Str(s) => write!(f, "\"{}", base64::encode(s.as_bytes())),
             Ref::Obj(n) => write!(f, "@{}", n),
         }

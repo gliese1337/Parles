@@ -1763,83 +1763,179 @@ tools/numtypes.py rewrites a program)`.
 
 ## Number types
 
-The types of integers are `i8`, `i16`, `i32`, `i64`, `u8`, `u16` and `u32`
-(`u64` and the floating-point types of `ffi-design.md` are not built yet).
+The types of numbers are the integers `i8`, `i16`, `i32`, `i64`, `u8`, `u16`,
+`u32` and `u64`, and the numbers with a fraction `f32` and `f64` (Part 1 of
+`ffi-design.md`).
 
-* A number written in a program is of whatever integer type its use needs,
+* An integer written in a program is of whatever integer type its use needs,
   and `i64` if nothing says: `\x 200 : u8`, `+ x 55`. One that its type does
   not have is an error of the compiler, `The number 300 is not a u8: 0 to
-  255` (of several, the least is the one that is said).
-* `+ - * / %`, `<`, `>` and `/%` take two numbers of one type and stay in
-  it: `+ x y` with `x : u8` and `y : i16` is `Cannot unify i16 with u8`. A
-  result that the type does not have stops the program (`integer
-  overflow`), below zero for an unsigned type too.
-* The name of a type is a word that converts a number of any integer type
-  to it, `i64 x`, `x.u8`, and stops the program if the type does not have
-  the number: `u8: 256 is not one (0 to 255)`. (So a definition called `i8`
-  or `u32` is now another word of that name, as one called `+` is.)
-* `%d %x %X %o %c` take a number of any integer type.
+  255` (of several, the least is the one that is said). A number that only
+  `u64` has must be said to be one (`18446744073709551615u64`, or by its
+  use): what nothing settles is `i64`, which does not have it.
+* A number with a dot between digits, an exponent or both (`1.5`, `1e9`,
+  `2.5e-3`) is one with a fraction: of whichever of the two types its use
+  needs, and `f64` if nothing says. It is the nearest number to what is
+  written, so one too large to be any is infinity (`1e999`), and no error;
+  as an `f32` it is the nearest `f32` to that `f64`. An integer is never a
+  number with a fraction: `+ x 1` with `x : f64` is `Cannot unify i64 with
+  f64`.
+* The name of a number type straight after a number says its type: `42u8`,
+  `1.5f32`, `7f64` (which is a number with a fraction). `1.5u8` is an error
+  of the parser.
+* A dot is part of a number only where a digit follows it and what is
+  before it can begin a number (a sign and digits): `v.at 0`, `p.x`,
+  `5.neg` and `1.5.neg` are calls as they were. `1.5` was `1 . 5` before,
+  the call `5 1`, which no program had a use for.
+* `+ - * / %`, `<` and `>` take two numbers of one type and stay in it: `+ x
+  y` with `x : u8` and `y : i16` is `Cannot unify i16 with u8`. `/%` takes
+  integers. An integer result that the type does not have stops the program
+  (`integer overflow`), below zero for an unsigned type too, and so does
+  division by zero. Numbers with a fraction never stop it: they are IEEE
+  754's, with its infinities and NaNs. `%` has the sign of the divisor for
+  them as it has for integers.
+* `=` on numbers with a fraction is IEEE 754's: `0.0` and `-0.0` are equal,
+  a NaN is equal to nothing. (A value made of others is equal to itself
+  without being looked through, so a vector with a NaN in it is.) The keys
+  of a map are in the total order: `-0.0` before `0.0`, two keys, and a NaN
+  a key like any other.
+* The name of a type is a word that converts a number of any number type to
+  it, `i64 x`, `x.u8`, `f64 n`. To an integer type: the program is stopped
+  if the type does not have the number, `u8: 256 is not one (0 to 255)`; a
+  number with a fraction loses its fraction first (`i64 -2.9` is -2), and
+  is none of any integer type if it is infinite or a NaN. To `f32` or
+  `f64`: the nearest number of the type. (So a definition called `i8` or
+  `f64` is another word of that name, as one called `+` is, and not the only
+  one: a program that had a word `f32`, `f64` or `u64` may now mean the
+  conversion where it used it.)
+* `%d %x %X %o %c` take a number of any integer type; `%f %e %g` one of
+  either type with a fraction, and write what C writes, with its flags,
+  width and precision (see `src/format.rs`).
+* `str-f64` reads a number from a string and leaves it under whether there
+  was one; `f64-bits` and `bits-f64` are the 64 bits of a number as a `u64`
+  and back. They are not in `ffi-design.md`: the compiler in Parles needs
+  them, to read the numbers of a program and to write them into the code,
+  and so will other programs.
 * The type of a number that nothing has settled is one type, to be known
   later, and not any type: `\double [x -> + x x]` is a word of one number
   type, the one its uses give it, and `double (5 : u8); double (7 : i16)` is
   an error. What is still open when the whole program has been gone through
-  is `i64`. In a message such a type is shown as `i64`, so what is said of a
-  number where something else was wanted is what was said when numbers had
-  one type (`Cannot unify str with i64`).
+  is `i64`, or `f64` if it can only be a number with a fraction. In a
+  message such a type is shown as that, so what is said of a number where
+  something else was wanted is what was said when numbers had one type
+  (`Cannot unify str with i64`).
 
 In the type checker a type that is not known yet and can only be a number's
 is a type variable whose name says so (`types::kind_of`: `%` for a number,
-`$` for an integer, which are the same thing until there are floating-point
-types). Such a variable is given no type but a number's, and of two
-variables the one that can stand for more is given the other. It is never
+`$` for an integer, `^` for a number with a fraction). Such a variable is
+given no type but one of its kind (`types::admits`); of two variables the
+one that can stand for more is given the other, and one for integers and
+one for fractions are an error, which is said as the error of the types
+they would be if nothing said (`types::agree`, `default_of`). It is never
 generalised (`generalizable`), is among the free variables of a type for
 everything but the bookkeeping of `unify` (where a literal of literals of
 numbers would otherwise keep sets of them at every level: `plain`,
 `numbered`), is copied as one (`fresh_map`, `stand_in`), and for an
 overloaded word counts as a number that fits as things are (`l_run`).
-`default_numbers` gives the ones that are left the type `i64` when the
-program has been gone through, before the overloaded uses that are left take
-their first candidates. The compiler in Parles writes such a type as a type
-named `%` of one ordinary variable, which behaves the same (see `numvar`
-there).
+`default_numbers` gives the ones that are left their types when the program
+has been gone through, before the overloaded uses that are left take their
+first candidates. The compiler in Parles writes such a type as a type named
+`%`, `$` or `^` of one ordinary variable, which behaves the same (see
+`numvar` there): of two that are made one, the variable of the one that can
+be more is given the other type.
 
-In the machine every integer is the number of 64 bits that it was, and the
-width is in the code: arithmetic on a type narrower than that is the
-machine's operation followed by `fit`, which stops the program if the result
-is not a number of the type (`+` on `u8` compiles to `r0 = add r0 r1` and
-`s = fit r0 #5`: the types are numbered in the order above, from 1), and a
-conversion is `to`, which is `fit` with another message. The type checker
-notes the type that it finds for each use of a word of arithmetic and for
-each number written (`note_number`, by the place of the node; in Parles, by
-a number that each use is given before the types are found), and when it is
-done the word says which type it is on if that is not `i64` (`+:u8`), which
-is what the code generator looks up. So the code of a program that has only
-`i64` in it is the code it was.
+What a pass over a set of recursive words found a number type to be is kept
+when the pass is done again (`undo_but`): such a variable is one type and
+never any type, so the next pass would find the same, if it went through
+the same code; but it does not go through the words inside whose types
+were kept from the pass before, and what a use in one of those said was
+lost. (That was a mistake of the integer types as they were first built: in
+recursive words three deep, arithmetic on a `u8` could be compiled as
+arithmetic on `i64`, without the look at its result. There is a case of it
+in `tests/data.rs`.)
 
-What was measured (against ea849f2, where `num` became `i64`):
+In the machine an integer of any type but `u64` is the number of 64 bits
+that it was (`Value::Int`), a `u64` is a value of its own (`Value::Nat`),
+and a number with a fraction of either type is an `f64` (`Value::Float`).
+The two new kinds of value are after the others, so the code that compiled
+programs do by themselves (`llvm.rs`, `INLINE`), which knows the first two,
+is as it was and leaves these to the library. Arithmetic and comparison do
+what the values they are given say (`vm::arith`, `less`, `quotient`), so
+the only thing in the code is the width of a narrow type: arithmetic on a
+type narrower than the machine's is the machine's operation followed by
+`fit`, which stops the program if an integer result is not a number of the
+type and rounds a number with a fraction to the nearest `f32` (`+` on `u8`
+compiles to `r0 = add r0 r1` and `s = fit r0 #5`: the types are numbered in
+the order above, from 1), and a conversion is `to`, which is given a number
+of any kind. (An `f32` is therefore an `f64` that happens to be one; the
+arithmetic of `f64` rounded once more is the arithmetic of `f32`, for these
+five operations.) `to` with 11 and 12 is `f64-bits` and `bits-f64`, and
+`flt` is `str-f64`, which pushes its two results itself.
 
-* The compiler on 17,422 generated programs and fragments of before
-  (converted by `numtypes.py`) writes the same code and says the same of all
-  but 2, both mutations of overloaded words inside recursive words three
-  deep: one is refused with another message, one that was refused is now
-  compiled. 728 programs of recursive words in recursive words
-  (`gen_apart.py`, without the ones that call a word `i8` or `i16`): the
-  same code for the 581 that compile, another message for 2 of the others.
-* `tools/fuzz/gen_ints.py` writes programs of arithmetic and conversions on
-  the seven types and works out, with Python's integers, what each should
-  print and how it should end: 4,000 programs (1,997 run to their end,
-  1,459 are stopped by an overflow, a division by zero or a conversion, 229
-  are stopped by the compiler where that happens before `main`, 315 are
-  refused for a number out of range or two types in one operation), none
-  different.
-* The two compilers write the same program and the same LLVM code for 1,500
-  of those, and the same program or message for 3,797 programs and
-  fragments of before; a program made of the code does what the machine
-  does (`llvmdiff.py` with `-`: 900 of them, 769 compile and run, some with
-  `-O0`).
-* How long: the compiler in Parles compiling itself runs 400 million
-  instructions of the machine where it ran 347 million (15% more); `parlesc`
-  on a literal of 100,000 numbers takes what it took (0.8 s).
+The type checker notes the type that it finds for each use of a word of
+arithmetic and for each number written (`note_number`, by the place of the
+node; in Parles, by a number that each use and each number is given before
+the types are found: `number-uses`), and when it is done the word says
+which type it is on if that is a narrow one (`+:u8`, `*:f32`), which is
+what the code generator looks up, and a number written is made the kind of
+value that its type has (`Lit::Nat` for a `u64`, an `f32` rounded). So the
+code of a program that has only `i64` in it is the code it was.
+
+In the text of a program a `u64` is `#5u` and a number with a fraction is
+`#f` and the 64 bits of the `f64` in 16 hexadecimal digits, as arguments of
+instructions and among the initialised values; in LLVM code they are the
+constants `{ i64 9, i64 N, i64 0 }` and `{ i64 10, i64 BITS, i64 0 }`.
+
+What the machine shows of a number with a fraction, in the final stack of a
+fragment and in a message (`get: the map has no key 2.5`), is the shortest
+of what `%.1g` to `%.17g` make of it that reads back as the same number,
+with `.0` after it if it would look like an integer (`vm::shortest`): the
+compiler in Parles, which runs the statements before `main` on a machine
+of its own, has formats to write a number with and nothing else, and says
+the same. That machine keeps numbers as its host's numbers. What a
+directive makes of a number with a fraction it works out from the 800
+digits that its host's `%.800e` writes, which are all the digits an `f64`
+has, rounding them as the directive asks (`x-float`), since the precision
+of a directive of its own cannot be worked out when the program runs.
+
+What was measured (against 1df694c, "More numeric types"):
+
+* `tools/fuzz/gen_floats.py` writes programs of arithmetic, comparison,
+  conversions, bits, text and formats on all ten types, some of it before
+  `main`, and works out with Python's integers, floats and `%` formatting
+  what each should print and how it should end. `parlesc`: 6,000 programs,
+  none different (4,114 run to their end, 1,319 are stopped by an overflow,
+  a division by zero or a conversion, 339 are stopped by the compiler where
+  that happens before `main`, 228 are refused). The compiler in Parles,
+  whose machine and formatting those before `main` are run by: 3,400
+  programs, none different. The one thing found on the way was that Python
+  pads `inf` with zeros and C does not.
+* The two compilers write the same program for 3,000 of those and for
+  1,500 of `gen_ints.py`, and the same LLVM code for the 3,000; the same
+  program or message for 4,322 mutations of the seeds about numbers
+  (`gen_mutate.py`, group `numbers`), and for all but 1 of 8,436 mutations
+  of all the seeds and all but 2 of 8,248 of the seeds about recursive
+  words inside recursive words mixed with those about numbers. The 3 are
+  refused by both with different messages, about an overloaded word; all 3
+  differ in the same way at 1df694c. A fourth was the mistake above, which
+  the compiler in Parles did not make.
+* The compiler of before and this one, on 12,910 mutations of the seeds of
+  before, 2,785 loose programs, 3,958 mutations of the tests and 1,996
+  programs with declared types: the same code and the same messages. On
+  3,789 programs of `gen_typed.py`: the same but for 8, which define words
+  called `f32` and `f64` (268 do).
+* A program made of the LLVM code does what the machine does: 700 programs
+  of `gen_floats.py` (626 compile and run; 450 with `-O0`, 250 with `-O1`).
+* A debug build, which checks the type checker against its definitions,
+  on 12,570 mutations about numbers and nested words: no panic.
+* How long: the compiler in Parles compiling itself takes 12.9 s where it
+  took 11.9 s (8% more: the source is 5% longer, and the same source takes
+  it 6% longer); `parlesc` on it takes what it took (0.2 s), and the
+  machine runs the compiler of before as fast as it did.
+
+Not built, and not measured: anything on a machine whose bytes are in the
+other order (the constants in LLVM code are written for the order of
+x86-64 and AArch64).
 
 ## The Python implementation
 

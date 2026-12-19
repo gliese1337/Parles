@@ -197,14 +197,30 @@ Three things follow. What is worked out there is worked out once, when the progr
 Numbers
 -----
 
-The types of numbers are the integers of C: `i8`, `i16`, `i32`, `i64`, `u8`, `u16` and `u32` (`u64`, `f32` and `f64` are to come). A number written in a program is of whichever of them its use needs, and `i64` if nothing says:
+The types of numbers are C's: the integers `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32` and `u64`, and the numbers with a fraction `f32` and `f64`. An integer written in a program is of whichever integer type its use needs, and `i64` if nothing says:
 
     \x 200 : u8
     + x 55                          _255, a u8_
     + x 56                          _stops the program: integer overflow_
     \y 300 : u8                     _error: The number 300 is not a u8: 0 to 255_
 
-Arithmetic and comparison are on two numbers of one type, and there is no silent conversion: `+ x 1` makes the `1` a `u8`, and `+ x y` with `y : i16` is a type error. The name of a type is the word that converts to it, `i64 x` or `x.i64`, which stops the program if the number is not one of the type (`u8 256`). A word such as `\double [x -> + x x]` is a word of one number type, the one its uses give it. See "Number types" in `rust/README.md`.
+A number written with a dot between digits, with an exponent or with both is one with a fraction, `f64` unless its use needs `f32`; an integer is never one, so `+ x 1` with `x : f64` is a type error and `+ x 1.0` is not. The name of a type straight after a number says its type:
+
+    1.5   2.5e-3   1e9   1_000.25   _f64 if nothing says_
+    \h 0.1 : f32                     _the nearest f32 to the f64 that 0.1 is_
+    42u8   1.5f32   7f64            _a u8, an f32, an f64_
+    18446744073709551615u64         _only u64 has it, and it must be said: nothing else makes it one_
+    1e999                           _infinity: a number too large is the nearest that there is_
+
+`v.at 0`, `p.x` and `5.neg` are still calls: a dot is part of a number only between digits, after what can begin a number.
+
+Arithmetic and comparison are on two numbers of one type, and there is no silent conversion: `+ x 1` makes the `1` a `u8`, and `+ x y` with `y : i16` is a type error. Integers that leave their type stop the program (below zero too, for the types without a sign), as does division by zero. Numbers with a fraction do as IEEE 754 says and never stop it: `/ 1.0 0.0` is infinity, `/ 0.0 0.0` is no number (a NaN, which `=` finds equal to nothing, itself included), and `= 0.0 -0.0` is true. `/` on integers rounds down and `%` has the sign of the divisor; `%` on numbers with a fraction has it too. `/%` is for integers.
+
+The name of a type is the word that converts to it from any number type, `i64 x` or `x.f32`. An integer becomes the nearest number with a fraction, an `f64` the nearest `f32`. To an integer type, a number with a fraction loses its fraction (`i64 2.9` is 2, `i64 -2.9` is -2), and the program is stopped if the type does not have what is left (`u8 256`, `u8 300.5`, `i64` of infinity or of a NaN). A word such as `\double [x -> + x x]` is a word of one number type, the one its uses give it.
+
+Three more words: `str-f64 s` is the number that a string is written as and, on top of it, whether it is one at all (`\x \ok str-f64 "6.02e23"`; what is read is what can be written in a program, without underscores or the name of a type, and `inf`, `infinity` and `nan`); `f64-bits x` is the 64 bits of an `f64` as a `u64`, and `bits-f64 n` the number of such bits.
+
+The keys of a map are in one order whatever they are: for numbers with a fraction `-0.0` is before `0.0` and they are two keys, and a NaN is a key like any other. See "Number types" in `rust/README.md`.
 
 Declaring the type of a word
 -----
@@ -325,8 +341,13 @@ A directive is `%[flags][width][.precision]conversion`.
 | `o`        | `i64`    | octal (likewise) |
 | `c`        | `i64`    | the character with that code point |
 | `s`        | `str`    | the string |
+| `f`        | `f64`    | decimal, with a fraction: `3.141593` |
+| `e`        | `f64`    | decimal, with a fraction and an exponent: `3.141593e+00` |
+| `g`        | `f64`    | whichever of the two is shorter, without zeros at the end: `3.14159` |
 
-`%%` is a percent sign. The flags are `-` (pad on the right instead of the left), `0` (pad a number with zeros), `+` and space (the sign of a positive `%d`), and `#` (`0x`, `0X` or `0` in front of `%x`, `%X` or `%o`). The width is the least number of characters produced. The precision is the least number of digits of a number, or the greatest number of characters taken from a string. A width or precision of `*` is not supported, and anything else after a `%` is an error, so a literal percent sign must always be doubled.
+For `i64` read any integer type, and for `f64` either type of number with a fraction.
+
+`%%` is a percent sign. The flags are `-` (pad on the right instead of the left), `0` (pad a number with zeros), `+` and space (the sign of a positive `%d`), and `#` (`0x`, `0X` or `0` in front of `%x`, `%X` or `%o`). The width is the least number of characters produced. The precision is the least number of digits of an integer, or the greatest number of characters taken from a string; for `%f` and `%e` it is the number of digits after the dot and for `%g` the number of digits that count (6 if it is not written), and with `#` they keep a dot that nothing follows and `%g` its zeros. `%f`, `%e` and `%g` write what C's `printf` writes: the digits of the number itself, rounded at the last one, so `%.17g` writes an `f64` (and `%.9g` an `f32`) so that `str-f64` reads the same number back; `inf` and `nan` for what is no number. A width or precision of `*` is not supported, and anything else after a `%` is an error, so a literal percent sign must always be doubled.
 
 Input, Parts of Strings, and Stopping
 =====

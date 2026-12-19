@@ -175,11 +175,11 @@ declare i32 @parles_run(ptr, i32, ptr)
 
 /// The operations that are functions of the library, in the order of
 /// `program::Op`.
-const OPS: [&str; 45] = [
+const OPS: [&str; 46] = [
     "mov", "add", "sub", "mul", "div", "mod", "lt", "gt", "eq", "not", "dmod", "clos", "print", "pop",
     "and", "or", "fmt", "new", "get", "fld", "read", "file", "len", "char", "fail", "slice", "mark",
     "tup", "vec", "map", "at", "key", "has", "put", "size", "iter", "done", "next", "args", "exit",
-    "keep", "kept", "native", "fit", "to",
+    "keep", "kept", "native", "fit", "to", "flt",
 ];
 
 /// The operations that the code does by itself, each a function that
@@ -733,6 +733,15 @@ fn argument(arg: &Arg, name: &str, k: &str, s: &str, out: &mut Vec<String>) -> S
         Arg::Unused => "null".to_string(),
         Arg::Const(Lit::Num(n)) => {
             out.push(format!("  store %V {{ i64 1, i64 {}, i64 0 }}, ptr {}", n, k));
+            k.to_string()
+        }
+        // (the two kinds of number that are not the first: `vm::Value`)
+        Arg::Const(Lit::Nat(n)) => {
+            out.push(format!("  store %V {{ i64 9, i64 {}, i64 0 }}, ptr {}", n, k));
+            k.to_string()
+        }
+        Arg::Const(Lit::Float(bits)) => {
+            out.push(format!("  store %V {{ i64 10, i64 {}, i64 0 }}, ptr {}", bits, k));
             k.to_string()
         }
         Arg::Const(Lit::Str(_)) | Arg::Const(Lit::Fmt(_)) => {

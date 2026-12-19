@@ -12,7 +12,7 @@ In a program a type is what follows a `:` (other than the `:` after a field name
 the order of a call, are left alone.  A `#;` stays with what it comments out."""
 import re, sys
 
-TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|#;|#[\[({]|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+', re.S)
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|#;|#[\[({]|[-+]?\d[\d_]*\.\d[^\s\[\]{}()\\!|:;."]*|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+', re.S)
 ARROWS = ('->', '→')
 FORALL = ('forall', '∀')
 

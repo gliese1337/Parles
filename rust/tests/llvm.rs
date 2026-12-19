@@ -76,7 +76,7 @@ fn sources() -> Vec<(PathBuf, bool)> {
 }
 
 /// Programs about what the code is made of.
-const PROGRAMS: [&str; 22] = [
+const PROGRAMS: [&str; 26] = [
     "",
     r#"\main [argv argc -> print "%d" argc; 0]"#,
     // strings: the characters that are written as bytes
@@ -111,6 +111,12 @@ const PROGRAMS: [&str; 22] = [
     r"\main [argv argc -> + (1 : u8) 2 : i16]",
     r"\main [argv argc -> \x 256 : u8; \y -1 : u16; 0]",
     r"\double [x -> + x x]; \main [argv argc -> drop double (1 : u8); double argc]",
+    // u64 and the numbers with a fraction: what is written, arithmetic that
+    // is rounded to f32, conversions, formats, the bits of a number
+    r#"\third / 1.0 3.0; \main [argv argc -> \x 0.1 : f32; print "%.9g %.17g %g %e" (+ x x) third (f64 argc) 1e300; i64 * 2.5 f64 argc]"#,
+    r#"\big 18446744073709551615u64; \main [argv argc -> print "%d %x %d" big (f64-bits 1.5) u64 1e19; \n \ok str-f64 "2.5"; i64 n]"#,
+    r"\main [argv argc -> + 1 1.5]",
+    r"\main [argv argc -> \x 300u8; 1.5u8]",
 ];
 
 /// Fragments, likewise.
@@ -412,6 +418,11 @@ fn compiled_programs_stop_as_on_the_machine() {
         (r"\main [argv argc -> \x -128 : i8; i64 / x (- (i8 argc) 2)]", "", "Run-time error: integer overflow\n", 1),
         (r"\main [argv argc -> i64 u8 + 255 argc]", "", "Run-time error: u8: 256 is not one (0 to 255)\n", 1),
         (r"\main [argv argc -> \q \r /% 5 - argc argc; q]", "", "Run-time error: division by zero\n", 1),
+        // u64, and a number with a fraction that an integer type does not have
+        (r"\main [argv argc -> i64 + 18446744073709551615 u64 argc]", "", "Run-time error: integer overflow\n", 1),
+        (r"\main [argv argc -> i64 - (u64 argc) 4]", "", "Run-time error: integer overflow\n", 1),
+        (r"\main [argv argc -> i64 u8 + 255.5 f64 argc]", "", "Run-time error: u8: 256.5 is not one (0 to 255)\n", 1),
+        (r"\main [argv argc -> i64 / 0.0 - 1.0 f64 argc]", "", "Run-time error: i64: nan is not one (-9223372036854775808 to 9223372036854775807)\n", 1),
         (
             r"\deep [n -> if = n 0 [0] [+ 1 deep - n 1]]; \main [argv argc -> deep 100000000]",
             "",

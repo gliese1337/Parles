@@ -8,7 +8,7 @@ srcs = []
 for tdir in (os.path.join(top, 'tests'), os.path.join(top, 'rust', 'tests', 'fragments')):
     srcs += [open(os.path.join(tdir, n), encoding='utf-8').read()
              for n in sorted(os.listdir(tdir)) if n.endswith('.par')]
-tok = re.compile(r'"[^"]*"|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
+tok = re.compile(r'"[^"]*"|[-+]?\d[\d_]*\.\d[^\s\[\]{}()\\!|:;."]*|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
 corpus = [tok.findall(s) for s in srcs]
 vocab = sorted({t for c in corpus for t in c}) + ['forall', "'x", "'y", 'any', ':', '->', '|', '.', ';',
          '\\', '!', '[', ']', '{', '}', '(', ')', '0', '1', '-3', '7', '"s"', 'i64', 'str', 'bool',

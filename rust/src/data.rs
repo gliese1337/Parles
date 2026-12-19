@@ -27,7 +27,8 @@ use std::collections::HashMap;
 pub const RESERVED: [&str; 4] = ["#type", "#struct", "#match", "#else"];
 
 /// The types that are built in.
-pub const BUILTIN_TYPES: [&str; 9] = ["i64", "str", "bool", "i8", "i16", "i32", "u8", "u16", "u32"];
+pub const BUILTIN_TYPES: [&str; 12] =
+    ["i64", "str", "bool", "i8", "i16", "i32", "u8", "u16", "u32", "u64", "f32", "f64"];
 
 /// The built-in types that are written with types as arguments, as a
 /// declared type with parameters is, and how many each takes: `(vec i64)`,

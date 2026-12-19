@@ -6,7 +6,7 @@ brackets put in at random places.
 Check the result with comment_model.py."""
 import random, re, sys
 rnd = random.Random(int(sys.argv[2]))
-tok = re.compile(r'"[^"]*"|#;|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
+tok = re.compile(r'"[^"]*"|#;|[-+]?\d[\d_]*\.\d[^\s\[\]{}()\\!|:;."]*|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
 OPS = [';', '|', '.', '\\', '!', ':', '->']
 extra = ['#;', '#;', '#;', '#;'] + OPS + ['[', ']', '(', ')', '{', '}', 'x', '1', '"s"', 'i64', '(A -> A)', '(A i64 -> A)']
 for line in open(sys.argv[1]):

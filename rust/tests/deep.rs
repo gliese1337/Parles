@@ -36,15 +36,15 @@ fn exec(src: String) -> String {
 
 #[test]
 fn many_definitions() {
-    let src = lines(N, |i| format!("\\f{} [+ {}]", i, i)) + ";\nf1 f2 0";
+    let src = lines(N, |i| format!("\\w{} [+ {}]", i, i)) + ";\nw1 w2 0";
     assert_eq!(exec(src), "[3]");
 }
 
 #[test]
 fn many_definitions_each_using_the_last() {
     let src = format!(
-        "\\f0 [+ 1];\n{};\nf{} 0",
-        lines(N - 1, |i| format!("\\f{} [f{} + 1]", i + 1, i)),
+        "\\w0 [+ 1];\n{};\nw{} 0",
+        lines(N - 1, |i| format!("\\w{} [w{} + 1]", i + 1, i)),
         N - 1
     );
     assert_eq!(exec(src), format!("[{}]", N));
@@ -52,7 +52,7 @@ fn many_definitions_each_using_the_last() {
 
 #[test]
 fn many_definitions_each_using_the_next() {
-    let src = format!("{};\n\\f{} [+ 1];\nf0 0", lines(N, |i| format!("\\f{} [f{}]", i, i + 1)), N);
+    let src = format!("{};\n\\w{} [+ 1];\nw0 0", lines(N, |i| format!("\\w{} [w{}]", i, i + 1)), N);
     assert_eq!(exec(src), "[1]");
 }
 
@@ -89,7 +89,7 @@ fn many_comments() {
 /// An error found after the tree is built: the tree is freed on the way out.
 #[test]
 fn errors_at_the_end() {
-    let defs = lines(N, |i| format!("\\f{} [+ {}]", i, i));
+    let defs = lines(N, |i| format!("\\w{} [+ {}]", i, i));
     let kind = |src: String| {
         on_small_stack(move || match compile(&src) {
             Err(Error::Syntax(_)) => "syntax",
@@ -273,37 +273,37 @@ fn nested_closures_run() {
 #[test]
 fn nested_definitions_run() {
     // a word defined in a word defined in a word
-    let defs: String = (0..LEVELS).map(|i| format!("\\f{} [", i)).collect();
-    let uses: String = (0..LEVELS).rev().map(|i| format!("]; f{}", i)).collect();
+    let defs: String = (0..LEVELS).map(|i| format!("\\w{} [", i)).collect();
+    let uses: String = (0..LEVELS).rev().map(|i| format!("]; w{}", i)).collect();
     assert_eq!(exec(format!("{}7{}", defs, uses)), "[7]");
     // with a second word beside each, so that every level is a group
-    let defs: String = (0..LEVELS).map(|i| format!("\\g{} [1]; \\f{} [", i, i)).collect();
-    let uses: String = (0..LEVELS).rev().map(|i| format!("]; + f{} g{}", i, i)).collect();
+    let defs: String = (0..LEVELS).map(|i| format!("\\g{} [1]; \\w{} [", i, i)).collect();
+    let uses: String = (0..LEVELS).rev().map(|i| format!("]; + w{} g{}", i, i)).collect();
     assert_eq!(exec(format!("{}7{}", defs, uses)), format!("[{}]", LEVELS + 7));
     // recursive words inside recursive words: each quote is inferred twice,
     // and the time would double with each level if the words inside were
     // inferred again each time
     let n = LEVELS / 10;
-    let defs: String = (0..n).map(|i| format!("\\f{} [x{} -> ", i, i)).collect();
+    let defs: String = (0..n).map(|i| format!("\\w{} [x{} -> ", i, i)).collect();
     let bodies: String = (0..n)
         .rev()
         .map(|i| {
-            let then = if i + 1 < n { format!("f{} 1", i + 1) } else { "0".to_string() };
-            format!("if = x{} 0 [{}] [f{} - x{} 1]]; ", i, then, i, i)
+            let then = if i + 1 < n { format!("w{} 1", i + 1) } else { "0".to_string() };
+            format!("if = x{} 0 [{}] [w{} - x{} 1]]; ", i, then, i, i)
         })
         .collect();
-    assert_eq!(exec(format!("{}{}f0 3", defs, bodies)), "[0]");
+    assert_eq!(exec(format!("{}{}w0 3", defs, bodies)), "[0]");
     // the same, with every word using the argument of the word around it:
     // the words inside cannot be kept as they are, and are inferred apart
     let bodies: String = (0..n)
         .rev()
         .map(|i| {
-            let then = if i + 1 < n { format!("f{} 1", i + 1) } else { "0".to_string() };
+            let then = if i + 1 < n { format!("w{} 1", i + 1) } else { "0".to_string() };
             let then = if i > 0 { format!("+ x{} {}", i - 1, then) } else { then };
-            format!("if = x{} 0 [{}] [f{} - x{} 1]]; ", i, then, i, i)
+            format!("if = x{} 0 [{}] [w{} - x{} 1]]; ", i, then, i, i)
         })
         .collect();
-    assert_eq!(exec(format!("{}{}f0 3", defs, bodies)), "[0]");
+    assert_eq!(exec(format!("{}{}w0 3", defs, bodies)), "[0]");
     // a binding in the value of a binding (each takes what the one inside
     // it leaves, which after the innermost is nothing: it only compiles)
     let binds: String = (0..LEVELS).map(|i| format!("\\v{} ", i)).collect();
@@ -447,7 +447,7 @@ fn nested_declared_code_runs() {
 /// Many declarations, every one with a field of the same name.
 #[test]
 fn many_types() {
-    let decls = lines(N, |i| format!("#type t{} {{c{} f{} : i64 g : i64}}", i, i, i));
+    let decls = lines(N, |i| format!("#type t{} {{c{} w{} : i64 g : i64}}", i, i, i));
     assert_eq!(exec_types(format!("{};\ng c0 1 2; g c{} 3 4", decls, N - 1), false), "[4, 2]");
 }
 

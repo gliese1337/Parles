@@ -38,7 +38,8 @@ use crate::builtins::{item_word, ARITHMETIC, ITER, SIZE};
 use crate::data::{builtin_app, Data, BUILTIN_TYPES};
 use crate::format::{self, ArgType};
 use crate::types::{
-    kind_of, range_of, FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet, DEFAULT_NUMBER, INTEGERS,
+    admits, agree, article, default_of, kind_of, prefix_of, range_of, FuncType, Key, Kind, Name, Poly, StackType, Type,
+    TypeApp, VarSet, DEFAULT_NUMBER, NUMBERS,
 };
 use crate::Error;
 use std::cell::{Cell, RefCell};
@@ -920,6 +921,17 @@ impl Checker {
     /// then (a variable is only ever given a value once), and likewise puts
     /// the levels back.
     fn undo(&mut self, mark: (usize, usize)) {
+        self.undo_but(mark, false)
+    }
+
+    /// The same; with `numbers`, the variables for the types of numbers
+    /// keep their values.  That is how a pass over a set of words starts
+    /// again: such a variable is one type, never any type, so what a pass
+    /// found it to be the next would find again, if it went through the
+    /// same code; but it does not go through the words inside whose types
+    /// were kept, and what a use in one of those said of a number type
+    /// would be lost.
+    fn undo_but(&mut self, mark: (usize, usize), numbers: bool) {
         self.uncut();
         // (first the row variables that were made two of since are made
         // one again, the last first: the value of such a one may be older
@@ -934,6 +946,8 @@ impl Checker {
         for (kind, name) in self.trail.drain(mark.0..) {
             if kind == Kind::Row {
                 self.rsub.remove(&name);
+            } else if numbers && kind_of(&name) != 0 {
+                // (its value is a number type or another such variable)
             } else {
                 self.vsub.remove(&name);
                 if !self.within.is_empty() {
@@ -1543,9 +1557,8 @@ impl Checker {
             .iter()
             .map(|k| {
                 // (a variable for the type of a number stays one)
-                let name = match (k.0, kind_of(&k.1)) {
-                    (Kind::Value, 1) => self.new_number('%'),
-                    (Kind::Value, 2) => self.new_number('$'),
+                let name = match (k.0, prefix_of(kind_of(&k.1))) {
+                    (Kind::Value, Some(prefix)) => self.new_number(prefix),
                     _ => self.fresh(),
                 };
                 (k.clone(), Type::Var(name))
@@ -1553,8 +1566,8 @@ impl Checker {
             .collect()
     }
 
-    /// A new variable for the type of a number (`%`) or of an integer
-    /// (`$`).  It is noted: one that has no type when the program has been
+    /// A new variable for the type of a number (`%`), of an integer (`$`)
+    /// or of a number with a fraction (`^`).  It is noted: one that has no type when the program has been
     /// gone through is given the type that numbers have if nothing says.
     fn new_number(&mut self, prefix: char) -> Name {
         let name = self.name(prefix);
@@ -1568,8 +1581,10 @@ impl Checker {
         let mut any = false;
         for name in std::mem::take(&mut self.open_numbers) {
             let var = Type::Var(name);
-            if matches!(self.vprune(&var), Type::Var(_)) {
-                self.solve(Job::Relate(var, Type::atom(DEFAULT_NUMBER), Relation::Unify))?;
+            // (what it stands for now can be of a narrower kind)
+            if let Type::Var(now) = self.vprune(&var) {
+                let ty = Type::atom(default_of(kind_of(now)));
+                self.solve(Job::Relate(var, ty, Relation::Unify))?;
                 any = true;
             }
         }
@@ -1771,13 +1786,19 @@ impl Checker {
                 // the many numbers of a long literal then each stand for
                 // one variable, and not each for the one before it)
                 let later = kind_of(x) != 0 && kind_of(y) == kind_of(x) && Checker::number(x) < Checker::number(y);
+                if !agree(kind_of(x), kind_of(y)) {
+                    // (an integer and a number with a fraction: what is
+                    // said is what is said of the types they would be)
+                    let (x, y) = (Type::atom(default_of(kind_of(x))), Type::atom(default_of(kind_of(y))));
+                    return if swapped { self.unify(&y, &x, jobs) } else { self.unify(&x, &y, jobs) };
+                }
                 if kind_of(y) < kind_of(x) || later {
                     std::mem::swap(&mut a, &mut b);
                 }
             }
             (Type::Var(x), other) if kind_of(x) != 0 => {
-                if !matches!(other, Type::Atom(name) if INTEGERS.contains(&&**name)) {
-                    let number = Type::atom(DEFAULT_NUMBER);
+                if !matches!(other, Type::Atom(name) if admits(kind_of(x), name)) {
+                    let number = Type::atom(default_of(kind_of(x)));
                     return if swapped { self.unify(&b, &number, jobs) } else { self.unify(&number, &b, jobs) };
                 }
             }
@@ -1879,12 +1900,15 @@ impl Checker {
         let (mut a, mut e) = (self.vprune(actual).clone(), self.vprune(expected).clone());
         // (a variable for the type of a number is that type where the other
         // side is not the type of a number: see `unify`)
-        let number = |t: &Type| matches!(t, Type::Var(x) if kind_of(x) != 0);
-        let other = |t: &Type| !matches!(t, Type::Var(_)) && !matches!(t, Type::Atom(n) if INTEGERS.contains(&&**n));
-        if number(&a) && other(&e) {
-            a = Type::atom(DEFAULT_NUMBER);
-        } else if number(&e) && other(&a) {
-            e = Type::atom(DEFAULT_NUMBER);
+        let number = |t: &Type| match t {
+            Type::Var(x) => kind_of(x),
+            _ => 0,
+        };
+        let other = |t: &Type, kind: u8| !matches!(t, Type::Var(_)) && !matches!(t, Type::Atom(n) if admits(kind, n));
+        if number(&a) != 0 && other(&e, number(&a)) {
+            a = Type::atom(default_of(number(&a)));
+        } else if number(&e) != 0 && other(&a, number(&e)) {
+            e = Type::atom(default_of(number(&e)));
         }
         match (&a, &e) {
             (Type::Var(_), Type::Forall(..)) => self.unify(&a, &e, jobs),
@@ -2885,6 +2909,17 @@ impl Checker {
                     self.note_number(node, ty.clone());
                     Ok((self.produce(ty), false))
                 }
+                Lit::Nat(_) => {
+                    let ty = Type::Var(self.new_number('$'));
+                    self.note_number(node, ty.clone());
+                    Ok((self.produce(ty), false))
+                }
+                Lit::Float(_) => {
+                    // one or the other type of number with a fraction
+                    let ty = Type::Var(self.new_number('^'));
+                    self.note_number(node, ty.clone());
+                    Ok((self.produce(ty), false))
+                }
                 Lit::Str(_) => Ok((self.produce(Type::atom("str")), false)),
             },
             Node::Word(w) if w.val.starts_with(':') => Ok((self.own_word(&w.val)?, true)),
@@ -3551,6 +3586,8 @@ impl Checker {
                     };
                     // (a variable for the type of a number: see `unify`)
                     let (var, other) = match (var, other) {
+                        // (an integer is no number with a fraction)
+                        (Type::Var(v), Type::Var(o)) if !agree(kind_of(v), kind_of(o)) => return false,
                         (Type::Var(v), Type::Var(o)) if kind_of(o) < kind_of(v) => {
                             if !self.l_own(l, o) && kind_of(o) == 0 {
                                 l.bound = true;
@@ -3572,7 +3609,7 @@ impl Checker {
                     };
                     if kind_of(&name) != 0
                         && !matches!(other, Type::Var(_))
-                        && !matches!(other, Type::Atom(n) if INTEGERS.contains(&&**n))
+                        && !matches!(other, Type::Atom(n) if admits(kind_of(&name), n))
                     {
                         return false;
                     }
@@ -5003,9 +5040,8 @@ impl Checker {
                 || self.row_skolems.contains(&key.1);
             if !own && !self.apart[i].renamed.contains_key(&key) {
                 // (what stands in for the type of a number is one too)
-                let prefix = match (key.0, kind_of(&key.1)) {
-                    (Kind::Value, 1) => '%',
-                    (Kind::Value, 2) => '$',
+                let prefix = match (key.0, prefix_of(kind_of(&key.1))) {
+                    (Kind::Value, Some(prefix)) => prefix,
                     _ => '#',
                 };
                 let var = self.name_at(prefix, level);
@@ -5405,7 +5441,7 @@ impl Checker {
         frames: &mut Vec<Frame<'a>>,
     ) -> Check<Step<'a>> {
         // each pass starts again from the substitution as it was on entry
-        self.undo(component.entry);
+        self.undo_but(component.entry, true);
         self.pending.truncate(component.fields);
         // (the overloaded uses of the pass before are gone)
         self.waiting = self.pending.iter().filter(|p| matches!(&p.over, Some(o) if !o.done)).count();
@@ -5547,6 +5583,7 @@ impl Checker {
             .into_iter()
             .map(|arg| match arg {
                 ArgType::Num => Type::Var(self.new_number('$')),
+                ArgType::Float => Type::Var(self.new_number('^')),
                 ArgType::Str => Type::atom("str"),
             })
             .collect();
@@ -5966,7 +6003,9 @@ impl<'a> Namer<'a> {
                 }
                 // (the type of a number that is not known yet is shown as
                 // what it is if nothing says)
-                Show::Type(Type::Var(name)) if kind_of(name) != 0 => pieces.push(DEFAULT_NUMBER.to_string()),
+                Show::Type(Type::Var(name)) if kind_of(name) != 0 => {
+                    pieces.push(default_of(kind_of(name)).to_string())
+                }
                 Show::Type(Type::Var(name)) | Show::Type(Type::Skolem(name)) => {
                     let name = self.name((Kind::Value, name.clone()), "abcdefgh");
                     pieces.push(format!("'{}", name));
@@ -6149,16 +6188,11 @@ fn number_key(node: &Node) -> String {
     format!("\u{0}{}", node as *const Node as usize)
 }
 
-/// A number type with its article.
-fn article(ty: &str) -> String {
-    format!("{} {}", if ty.starts_with('i') { "an" } else { "a" }, ty)
-}
-
 /// A word of arithmetic on a type narrower than the machine's numbers says
 /// which: the code generator has the result looked at (`builtins::ops`).
 fn narrow(w: &mut crate::ast::Word, number: Option<&str>) {
     if let Some(ty) = number {
-        if ty != DEFAULT_NUMBER && ARITHMETIC.contains(&w.val.as_str()) && range_of(ty).is_some() {
+        if ARITHMETIC.contains(&w.val.as_str()) && crate::types::narrow(ty) {
             w.val = format!("{}:{}", w.val, ty);
         }
     }
@@ -6168,7 +6202,7 @@ fn narrow(w: &mut crate::ast::Word, number: Option<&str>) {
 fn numberish(t: &Type) -> bool {
     match t {
         Type::Var(x) => kind_of(x) != 0,
-        Type::Atom(n) => INTEGERS.contains(&&**n),
+        Type::Atom(n) => NUMBERS.contains(&&**n),
         _ => false,
     }
 }
@@ -6179,26 +6213,44 @@ fn set_types(
     resolved: &HashMap<String, String>,
     entry: Option<&str>,
 ) -> Result<(), String> {
-    let mut bad: Option<(i64, i64)> = None;
+    let mut bad: Option<(i128, i64)> = None;
     let mut work = vec![node];
     while let Some(node) = work.pop() {
         // the number types that were found (see `Checker::note_number`)
         let number = match &*node {
-            Node::Literal(Literal { val: Lit::Num(_), .. }) | Node::Word(_) => match types.get(&number_key(node)) {
-                Some(Some(Type::Atom(name))) => Some(name.clone()),
-                _ => None,
-            },
+            Node::Literal(Literal { val: Lit::Num(_) | Lit::Nat(_) | Lit::Float(_), .. }) | Node::Word(_) => {
+                match types.get(&number_key(node)) {
+                    Some(Some(Type::Atom(name))) => Some(name.clone()),
+                    _ => None,
+                }
+            }
             _ => None,
         };
-        if let (Node::Literal(Literal { val: Lit::Num(n), .. }), Some(ty)) = (&*node, &number) {
-            if let Some((least, most)) = range_of(ty) {
+        if let (Node::Literal(l), Some(ty)) = (&mut *node, &number) {
+            let n = match l.val {
+                Lit::Num(n) => Some(n as i128),
+                Lit::Nat(n) => Some(n as i128),
+                _ => None,
+            };
+            if let (Some(n), Some((least, most))) = (n, range_of(ty)) {
                 // (of several, the least is the one that is said, and of
                 // one written at several types the first of the types:
                 // whichever way the program is gone through)
-                let this = (*n, crate::types::code_of(ty).unwrap_or(0));
-                if !(least..=most).contains(n) && bad.map_or(true, |b| this < b) {
-                    bad = Some(this);
+                let this = (n, crate::types::code_of(ty).unwrap_or(0));
+                if !(least..=most).contains(&n) {
+                    if bad.map_or(true, |b| this < b) {
+                        bad = Some(this);
+                    }
+                } else if &**ty == "u64" {
+                    // (the machine has numbers of this type apart)
+                    l.val = Lit::Nat(n as u64);
+                } else {
+                    l.val = Lit::Num(n as i64);
                 }
+            }
+            if let (Lit::Float(bits), "f32") = (&l.val, &**ty) {
+                // the nearest number of the type to the one of 64 bits
+                l.val = Lit::Float((f64::from_bits(*bits) as f32 as f64).to_bits());
             }
         }
         match node {

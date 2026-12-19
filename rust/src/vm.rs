@@ -572,6 +572,34 @@ pub enum Value {
     Map(Tree),
     /// a place in a vector or a map
     Cursor(Rc<Cursor>),
+    /// a `u64`.  (An integer of any other type is an `Int`: these two are
+    /// after the rest so that what compiled code knows of the first values
+    /// stays as it is.)
+    Nat(u64),
+    /// an `f64`, or an `f32` as the `f64` that it is
+    Float(f64),
+}
+
+/// A number with a fraction as the machine shows it: with the fewest
+/// digits that count of which `%g` makes a text that reads back as the same
+/// number, and `.0` after one that would look like an integer: `1.5`,
+/// `2.0`, `1e+300`, `inf`, `nan`.  (So the compiler in Parles, which has
+/// formats and nothing else to write a number with, shows the same.)
+pub fn shortest(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".to_string();
+    }
+    let mut text = String::new();
+    for digits in 1..=17 {
+        text = format::precise(x, digits);
+        if text.parse::<f64>() == Ok(x) {
+            break;
+        }
+    }
+    if text.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        text.push_str(".0");
+    }
+    text
 }
 
 /// Values print as Python prints them, which is the format of the tests'
@@ -581,6 +609,8 @@ impl fmt::Display for Value {
         match self {
             Value::None => write!(f, "None"),
             Value::Int(n) => write!(f, "{}", n),
+            Value::Nat(n) => write!(f, "{}", n),
+            Value::Float(x) => write!(f, "{}", shortest(*x)),
             Value::Str(s) => write!(f, "{}", &***s),
             Value::Quot(_) => write!(f, "<quotation>"),
             Value::Clos(..) => write!(f, "<closure>"),
@@ -741,6 +771,8 @@ fn getv(arg: &Arg, frame: &Frame, objects: &[Value]) -> Result<Value, String> {
         Arg::Image(n) => objects.get(*n).ok_or_else(|| format!("no object @{}", n))?.clone(),
         Arg::Unused => Value::None,
         Arg::Const(Lit::Num(n)) => Value::Int(*n),
+        Arg::Const(Lit::Nat(n)) => Value::Nat(*n),
+        Arg::Const(Lit::Float(bits)) => Value::Float(f64::from_bits(*bits)),
         Arg::Const(Lit::Str(s)) | Arg::Const(Lit::Fmt(s)) => Value::Str(Text::new(s.as_str())),
         Arg::Reg(n) => frame.rfile.get(*n).ok_or_else(|| format!("no register r{}", n))?.clone(),
         Arg::Display(links, n) => {
@@ -798,7 +830,8 @@ fn text(v: &Value) -> Result<&Text, String> {
 }
 
 /// Are two values of one type equal?  Numbers, booleans and strings are if
-/// they are the same; values of a declared type if they were made by the
+/// they are the same (numbers with a fraction as IEEE 754 has it: 0.0 and
+/// -0.0 are equal, and a NaN is equal to nothing); values of a declared type if they were made by the
 /// same constructor from equal fields; functions only if they are one and
 /// the same closure; cursors if they are as far through equal vectors or
 /// equal maps.  (Without recursion: a value can be as deep as the
@@ -808,6 +841,8 @@ fn equal(a: &Value, b: &Value) -> bool {
     while let Some(pair) = work.pop() {
         let same = match pair {
             (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Nat(a), Value::Nat(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a.text == b.text,
             (Value::Data(a), Value::Data(b)) => {
                 if Rc::ptr_eq(a, b) {
@@ -874,7 +909,10 @@ fn same_tree(a: &Tree, b: &Tree) -> bool {
 }
 
 /// The order of two values of one type, which is the order of the keys of a
-/// map.  Two values are `Equal` here exactly if `equal` says they are.
+/// map.  Two values are `Equal` here exactly if `equal` says they are, but
+/// for numbers with a fraction, which are here in the total order of IEEE
+/// 754: -0.0 is before 0.0, and a NaN is equal to itself and after (or,
+/// with its sign set, before) every number.
 ///
 /// Numbers are in their own order (so false is before true), strings in the
 /// order of their characters' code points, values of a declared type in the
@@ -899,6 +937,8 @@ fn order(a: &Value, b: &Value) -> Ordering {
             Value::Group(_) => 6,
             Value::Map(_) => 7,
             Value::Cursor(_) => 8,
+            Value::Nat(_) => 9,
+            Value::Float(_) => 10,
         }
     }
     // (the keys of most maps)
@@ -912,6 +952,8 @@ fn order(a: &Value, b: &Value) -> Ordering {
     while let Some(pair) = work.pop() {
         let found = match pair {
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Nat(a), Value::Nat(b)) => a.cmp(b),
+            (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
             (Value::Str(a), Value::Str(b)) => a.text.cmp(&b.text),
             (Value::Data(a), Value::Data(b)) => {
                 if Rc::ptr_eq(a, b) {
@@ -988,18 +1030,140 @@ fn native(file: &Value, code: &Value, name: &Value, level: &Value, linked: &Valu
     Ok(Value::Str(Text::new(made.err().unwrap_or_default())))
 }
 
-/// The number, if it is one of the integer type that the machine knows by
-/// `code`; or what stops the program: the result of arithmetic overflowed,
-/// or a number was to be `converted` to a type that does not have it.
-fn fit(n: i64, code: i64, converted: bool) -> Result<i64, String> {
-    let ty = crate::types::coded(code).ok_or_else(|| format!("no number type {}", code))?;
-    let (least, most) = crate::types::range_of(ty).expect("the type has a range");
-    if (least..=most).contains(&n) {
-        Ok(n)
-    } else if converted {
-        Err(format!("{}: {} is not one ({} to {})", ty, n, least, most))
-    } else {
-        Err("integer overflow".to_string())
+/// The number as one of the type that the machine knows by `code`
+/// (`types::code_of`), or what stops the program.
+///
+/// After arithmetic on a type narrower than the machine's own, the result
+/// has to be a number of the type: an integer that is not is an overflow,
+/// and a number with a fraction is rounded to the nearest `f32`.
+///
+/// A number `converted` to a type is of any type before: an integer that
+/// the type does not have stops the program, as does a number with a
+/// fraction whose whole part (the fraction is cut off) it does not have, or
+/// that is no number at all; an integer becomes the nearest number with a
+/// fraction.  Two more codes are for the bits of an `f64` (`types::BITS`,
+/// `types::UNBITS`).
+fn fit(v: &Value, code: i64, converted: bool) -> Result<Value, String> {
+    use crate::types::{coded, range_of, BITS, UNBITS};
+    match (code, v) {
+        (BITS, Value::Float(x)) => return Ok(Value::Nat(x.to_bits())),
+        (UNBITS, Value::Nat(n)) => return Ok(Value::Float(f64::from_bits(*n))),
+        _ => {}
+    }
+    let ty = coded(code).ok_or_else(|| format!("no number type {}", code))?;
+    let Some((least, most)) = range_of(ty) else {
+        let single = ty == "f32";
+        return Ok(Value::Float(match v {
+            Value::Int(n) if single => *n as f32 as f64,
+            Value::Int(n) => *n as f64,
+            Value::Nat(n) if single => *n as f32 as f64,
+            Value::Nat(n) => *n as f64,
+            Value::Float(x) if single => *x as f32 as f64,
+            Value::Float(x) => *x,
+            v => return Err(format!("expected a number, found {}", v)),
+        }));
+    };
+    let (n, shown) = match v {
+        Value::Int(n) => (Some(*n as i128), n.to_string()),
+        Value::Nat(n) => (Some(*n as i128), n.to_string()),
+        // (every whole number of a type is far inside what the cast can
+        // say, which is the nearest that it has)
+        Value::Float(x) => ((!x.is_nan()).then_some(x.trunc() as i128), format::general(*x)),
+        v => return Err(format!("expected a number, found {}", v)),
+    };
+    match n {
+        Some(n) if (least..=most).contains(&n) => Ok(if ty == "u64" { Value::Nat(n as u64) } else { Value::Int(n as i64) }),
+        _ if converted => Err(format!("{}: {} is not one ({} to {})", ty, shown, least, most)),
+        _ => Err("integer overflow".to_string()),
+    }
+}
+
+/// The arithmetic of two numbers of one type.  Integers that overflow stop
+/// the program, as does division by zero; numbers with a fraction do as
+/// IEEE 754 says and never do.  Division of integers rounds towards
+/// negative infinity, and the remainder that goes with it has the sign of
+/// the divisor; the remainder of numbers with a fraction has it too.
+fn arith(op: Op, a: &Value, b: &Value) -> Result<Value, String> {
+    const OVER: &str = "integer overflow";
+    Ok(match (a, b) {
+        (Value::Int(a), Value::Int(b)) => Value::Int(match op {
+            Op::Add => a.checked_add(*b).ok_or(OVER)?,
+            Op::Sub => a.checked_sub(*b).ok_or(OVER)?,
+            Op::Mul => a.checked_mul(*b).ok_or(OVER)?,
+            Op::Div => divmod(*a, *b)?.0,
+            _ => divmod(*a, *b)?.1,
+        }),
+        (Value::Nat(a), Value::Nat(b)) => Value::Nat(match op {
+            Op::Add => a.checked_add(*b).ok_or(OVER)?,
+            Op::Sub => a.checked_sub(*b).ok_or(OVER)?,
+            Op::Mul => a.checked_mul(*b).ok_or(OVER)?,
+            Op::Div => a.checked_div(*b).ok_or("division by zero")?,
+            _ => a.checked_rem(*b).ok_or("division by zero")?,
+        }),
+        (Value::Float(a), Value::Float(b)) => Value::Float(match op {
+            Op::Add => a + b,
+            Op::Sub => a - b,
+            Op::Mul => a * b,
+            Op::Div => a / b,
+            _ => {
+                let r = a % b;
+                if r != 0.0 && (r < 0.0) != (*b < 0.0) {
+                    r + b
+                } else {
+                    r
+                }
+            }
+        }),
+        (Value::Int(_) | Value::Nat(_) | Value::Float(_), v) | (v, _) => {
+            return Err(format!("expected a number, found {}", v))
+        }
+    })
+}
+
+/// Is the first of two numbers of one type less than the second?
+fn less(a: &Value, b: &Value) -> Result<bool, String> {
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => Ok(a < b),
+        (Value::Nat(a), Value::Nat(b)) => Ok(a < b),
+        (Value::Float(a), Value::Float(b)) => Ok(a < b),
+        (Value::Int(_) | Value::Nat(_) | Value::Float(_), v) | (v, _) => {
+            Err(format!("expected a number, found {}", v))
+        }
+    }
+}
+
+/// The quotient and the remainder of two integers of one type.
+fn quotient(a: &Value, b: &Value) -> Result<(Value, Value), String> {
+    match (a, b) {
+        (Value::Nat(_), Value::Nat(_)) => Ok((arith(Op::Div, a, b)?, arith(Op::Mod, a, b)?)),
+        _ => {
+            let (q, r) = divmod(int(a)?, int(b)?)?;
+            Ok((Value::Int(q), Value::Int(r)))
+        }
+    }
+}
+
+/// The number that a string is, if it is one as numbers with a fraction
+/// are written (and `inf`, `infinity` and `nan`, in letters of either
+/// case): what `str-f64` leaves under whether it was one.
+fn float_of(text: &str) -> (Value, Value) {
+    let plain = !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+    match text.parse::<f64>() {
+        Ok(x) if plain => (Value::Float(x), truth(true)),
+        _ => (Value::Float(0.0), truth(false)),
+    }
+}
+
+/// The text that a directive of a format makes of a value.
+fn formatted(spec: &format::Spec, value: Value) -> Result<String, String> {
+    match (value, spec.arg()) {
+        (Value::Int(n), ArgType::Num) => spec.num(n),
+        (Value::Nat(n), ArgType::Num) => spec.nat(n),
+        (Value::Float(x), ArgType::Float) => Ok(spec.float(x)),
+        (Value::Str(s), ArgType::Str) => Ok(spec.text(&s)),
+        (v, ArgType::Num) => Err(format!("expected a number to format, found {}", v)),
+        (v, ArgType::Float) => Err(format!("expected a number with a fraction to format, found {}", v)),
+        (v, ArgType::Str) => Err(format!("expected a string to format, found {}", v)),
     }
 }
 
@@ -1258,13 +1422,15 @@ fn execute<W: Write>(
         ip += 1;
         let output = match op {
             Op::Mov => v1,
-            Op::Add => Value::Int(int(&v1)?.checked_add(int(&v2)?).ok_or("integer overflow")?),
-            Op::Sub => Value::Int(int(&v1)?.checked_sub(int(&v2)?).ok_or("integer overflow")?),
-            Op::Mul => Value::Int(int(&v1)?.checked_mul(int(&v2)?).ok_or("integer overflow")?),
-            Op::Div => Value::Int(divmod(int(&v1)?, int(&v2)?)?.0),
-            Op::Mod => Value::Int(divmod(int(&v1)?, int(&v2)?)?.1),
-            Op::Lt => truth(int(&v1)? < int(&v2)?),
-            Op::Gt => truth(int(&v1)? > int(&v2)?),
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => arith(*op, &v1, &v2)?,
+            Op::Lt => truth(less(&v1, &v2)?),
+            Op::Gt => truth(less(&v2, &v1)?),
+            Op::Flt => {
+                let (number, found) = float_of(text(&v1)?);
+                stack.push(number);
+                stack.push(found);
+                Value::None
+            }
             Op::Eq => truth(equal(&v1, &v2)),
             Op::Read => {
                 if init {
@@ -1338,24 +1504,17 @@ fn execute<W: Write>(
                 for piece in &formats[&key] {
                     match piece {
                         Piece::Text(t) => text.push_str(t),
-                        Piece::Arg(spec) => match (stack.pop().ok_or("stack underflow")?, spec.arg()) {
-                            (Value::Int(n), ArgType::Num) => text.push_str(&spec.num(n)?),
-                            (Value::Str(s), ArgType::Str) => text.push_str(&spec.text(&s)),
-                            (v, ArgType::Num) => {
-                                return Err(format!("expected a number to format, found {}", v))
-                            }
-                            (v, ArgType::Str) => {
-                                return Err(format!("expected a string to format, found {}", v))
-                            }
-                        },
+                        Piece::Arg(spec) => {
+                            text.push_str(&formatted(spec, stack.pop().ok_or("stack underflow")?)?)
+                        }
                     }
                 }
                 Value::Str(Text::new(text))
             }
             Op::Dmod => {
-                let (q, r) = divmod(int(&v1)?, int(&v2)?)?;
-                stack.push(Value::Int(r));
-                stack.push(Value::Int(q));
+                let (q, r) = quotient(&v1, &v2)?;
+                stack.push(r);
+                stack.push(q);
                 Value::None
             }
             Op::Jz => {
@@ -1551,8 +1710,8 @@ fn execute<W: Write>(
                 Value::None
             }
             Op::Exit => return Ok(End::Exit(int(&v1)?)),
-            Op::Fit => Value::Int(fit(int(&v1)?, int(&v2)?, false)?),
-            Op::To => Value::Int(fit(int(&v1)?, int(&v2)?, true)?),
+            Op::Fit => fit(&v1, int(&v2)?, false)?,
+            Op::To => fit(&v1, int(&v2)?, true)?,
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;
                 if at > stack.len() {
@@ -1615,6 +1774,8 @@ fn restore(
         Ok(match item {
             Ref::None => Value::None,
             Ref::Num(n) => Value::Int(n),
+            Ref::Nat(n) => Value::Nat(n),
+            Ref::Float(bits) => Value::Float(f64::from_bits(bits)),
             Ref::Str(s) => Value::Str(Text::new(s)),
             Ref::Obj(n) => objects.get(n).ok_or_else(|| format!("no object @{} yet", n))?.clone(),
         })
@@ -1721,7 +1882,7 @@ fn reached(prog: &[Quotation], main: &Value) -> Result<HashSet<(u64, usize)>, St
                 Value::Group(group) => values.extend(group.items.iter().cloned()),
                 Value::Map(tree) => values.extend(pairs(tree).into_iter().cloned()),
                 Value::Cursor(cursor) => values.push(cursor.over.clone()),
-                Value::None | Value::Int(_) | Value::Str(_) | Value::Quot(_) => {}
+                Value::None | Value::Int(_) | Value::Nat(_) | Value::Float(_) | Value::Str(_) | Value::Quot(_) => {}
             }
         } else if let Some((quot, below, env)) = code.pop() {
             for instr in &prog[quot].instrs {
@@ -1904,6 +2065,8 @@ impl Shot {
         match &value {
             Value::None => left.push(Ref::None),
             Value::Int(n) => left.push(Ref::Num(*n)),
+            Value::Nat(n) => left.push(Ref::Nat(*n)),
+            Value::Float(x) => left.push(Ref::Float(x.to_bits())),
             Value::Str(text) => left.push(Ref::Str(text.to_string())),
             Value::Quot(_) => return Err("a quotation that is not a closure".to_string()),
             Value::Clos(quot, env) => {
@@ -1970,7 +2133,11 @@ fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
 fn parse_arg(arg: &str) -> Result<Arg, String> {
     let rest = arg.get(1..).ok_or("empty argument")?;
     Ok(match arg.as_bytes()[0] {
-        b'#' => Arg::Const(Lit::Num(number(rest)?)),
+        b'#' => match parse_ref(arg)? {
+            Ref::Nat(n) => Arg::Const(Lit::Nat(n)),
+            Ref::Float(bits) => Arg::Const(Lit::Float(bits)),
+            _ => Arg::Const(Lit::Num(number(rest)?)),
+        },
         b'"' => {
             let bytes = base64::decode(rest)?;
             Arg::Const(Lit::Str(String::from_utf8(bytes).map_err(|_| "string is not UTF-8")?))
@@ -2029,7 +2196,14 @@ fn parse_ref(item: &str) -> Result<Ref, String> {
     let rest = item.get(1..).ok_or("empty item")?;
     Ok(match item.as_bytes()[0] {
         b'-' if rest.is_empty() => Ref::None,
-        b'#' => Ref::Num(number(rest)?),
+        b'#' => match (rest.strip_suffix('u'), rest.strip_prefix('f')) {
+            (Some(n), _) => Ref::Nat(number(n)?),
+            (_, Some(bits)) if bits.len() == 16 => {
+                Ref::Float(u64::from_str_radix(bits, 16).map_err(|_| format!("invalid number: {}", item))?)
+            }
+            (_, Some(_)) => return Err(format!("invalid number: {}", item)),
+            _ => Ref::Num(number(rest)?),
+        },
         b'"' => {
             let bytes = base64::decode(rest)?;
             Ref::Str(String::from_utf8(bytes).map_err(|_| "string is not UTF-8")?)

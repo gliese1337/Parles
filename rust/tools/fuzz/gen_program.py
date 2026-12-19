@@ -14,7 +14,7 @@ generators write them; for each, one line is written, which is one of
 The argument lists are written for a compiler in which the first name is the top of the stack."""
 import random, re, sys
 
-token = re.compile(r'"[^"]*"|#;|#[\[({]|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
+token = re.compile(r'"[^"]*"|#;|#[\[({]|[-+]?\d[\d_]*\.\d[^\s\[\]{}()\\!|:;."]*|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+')
 OPEN, CLOSE = {'[', '(', '{', '#[', '#(', '#{'}, {']', ')', '}'}
 MAIN = r'\main [argv argc -> %s 0]'
 

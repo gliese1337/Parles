@@ -18,49 +18,110 @@ use std::rc::Rc;
 /// The name of a type variable, row variable, rigid type or atom.
 pub type Name = Rc<str>;
 
-/// The types of integers, in the order of the numbers that the machine
-/// knows them by (`code_of`): the first is 1.
-pub const INTEGERS: [&str; 7] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32"];
+/// The types of numbers, in the order of the numbers that the machine
+/// knows them by (`code_of`): the first is 1.  The integers are first.
+pub const NUMBERS: [&str; 10] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64"];
+
+/// The types of integers.
+pub const INTEGERS: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+
+/// The types of numbers with a fraction.
+pub const FLOATS: [&str; 2] = ["f32", "f64"];
 
 /// The least and the greatest number of an integer type.
-pub fn range_of(name: &str) -> Option<(i64, i64)> {
+pub fn range_of(name: &str) -> Option<(i128, i128)> {
     Some(match name {
-        "i8" => (i8::MIN as i64, i8::MAX as i64),
-        "i16" => (i16::MIN as i64, i16::MAX as i64),
-        "i32" => (i32::MIN as i64, i32::MAX as i64),
-        "i64" => (i64::MIN, i64::MAX),
-        "u8" => (0, u8::MAX as i64),
-        "u16" => (0, u16::MAX as i64),
-        "u32" => (0, u32::MAX as i64),
+        "i8" => (i8::MIN as i128, i8::MAX as i128),
+        "i16" => (i16::MIN as i128, i16::MAX as i128),
+        "i32" => (i32::MIN as i128, i32::MAX as i128),
+        "i64" => (i64::MIN as i128, i64::MAX as i128),
+        "u8" => (0, u8::MAX as i128),
+        "u16" => (0, u16::MAX as i128),
+        "u32" => (0, u32::MAX as i128),
+        "u64" => (0, u64::MAX as i128),
         _ => return None,
     })
 }
 
-/// The number that the machine knows an integer type by, and the type of a
+/// The number that the machine knows a number type by, and the type of a
 /// number.
 pub fn code_of(name: &str) -> Option<i64> {
-    INTEGERS.iter().position(|t| *t == name).map(|at| at as i64 + 1)
+    NUMBERS.iter().position(|t| *t == name).map(|at| at as i64 + 1)
 }
 
 pub fn coded(code: i64) -> Option<&'static str> {
-    usize::try_from(code - 1).ok().and_then(|at| INTEGERS.get(at)).copied()
+    usize::try_from(code - 1).ok().and_then(|at| NUMBERS.get(at)).copied()
 }
+
+/// What the machine's conversion (`to`) is given in place of the number of
+/// a type for the two words that are no conversion of a number's value:
+/// the bits of an `f64` as a `u64`, and the `f64` of such bits.
+pub const BITS: i64 = 11;
+pub const UNBITS: i64 = 12;
 
 /// What kind of type a type variable can stand for, which is in the first
 /// character of its name: 0 any type, 1 the type of a number (`%`), 2 the
-/// type of an integer (`$`).  A variable of a kind is given no type that is
-/// not of the kind; of two variables, the one that can stand for more is
-/// given the other as its value.  (All the number types are integers so
-/// far, so the two kinds differ in name only.)
+/// type of an integer (`$`), 3 the type of a number with a fraction (`^`).
+/// A variable of a kind is given no type that is not of the kind; of two
+/// variables, the one that can stand for more is given the other as its
+/// value, and one for integers and one for fractions cannot be one type.
 pub fn kind_of(name: &str) -> u8 {
     match name.as_bytes().first() {
         Some(b'%') => 1,
         Some(b'$') => 2,
+        Some(b'^') => 3,
         _ => 0,
     }
 }
 
+/// The first character of the name of a variable of a kind of number.
+pub fn prefix_of(kind: u8) -> Option<char> {
+    match kind {
+        1 => Some('%'),
+        2 => Some('$'),
+        3 => Some('^'),
+        _ => None,
+    }
+}
+
+/// Can a variable of the kind be the type called `name`?
+pub fn admits(kind: u8, name: &str) -> bool {
+    match kind {
+        1 => NUMBERS.contains(&name),
+        2 => INTEGERS.contains(&name),
+        3 => FLOATS.contains(&name),
+        _ => true,
+    }
+}
+
+/// Can variables of the two kinds be one type?  (Not one for integers and
+/// one for fractions.)
+pub fn agree(a: u8, b: u8) -> bool {
+    !(a >= 2 && b >= 2 && a != b)
+}
+
 /// The type that a variable of a kind of number is if nothing says.
+pub fn default_of(kind: u8) -> &'static str {
+    if kind == 3 {
+        "f64"
+    } else {
+        DEFAULT_NUMBER
+    }
+}
+
+/// Is the type narrower than the numbers that the machine does its
+/// arithmetic on?  The result of arithmetic on it is then looked at (an
+/// integer) or rounded (`f32`): the machine's `fit`.
+pub fn narrow(name: &str) -> bool {
+    matches!(name, "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "f32")
+}
+
+/// A number type with its article.
+pub fn article(ty: &str) -> String {
+    format!("{} {}", if ty.starts_with(['i', 'f']) { "an" } else { "a" }, ty)
+}
+
+/// The type that a number is if nothing says.
 pub const DEFAULT_NUMBER: &str = "i64";
 
 /// What a variable named in a set of variables stands for.

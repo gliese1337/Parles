@@ -603,6 +603,32 @@ print a print b \a \b "top" "second"
 \x native "f" "c" "n" 0 #f ; \main [argv argc -> length x]
 \main [argv argc -> capture ; print "define" ; \said native "/nowhere/x" captured "n" 2 #f ; if = said "" [0] [1]]
 """,
+    # number types: integers and numbers with a fraction, of every width, what is written and what
+    # arithmetic, comparison, conversion and formats make of them
+    'numbers': r"""
+\x 200 : u8 ; + x 55
+\d [x -> + x x] ; d 1.5
+\d [x -> * x x] ; d 2 ; d 3u8
+1.5 : f32 ; + 2.5 1e3
+\x 1.5 ; \y 2 ; f64 y ; + x 0.5
+"%d %f %g %e" 1 1.5 2.5f32 1e9
+\half [x -> / x 2.0] ; half 5.0 ; half 1.0f32
+u64 5 ; f64 7u8 ; i32 2.9 ; f32 1 ; u8 255.5
+/% 17u64 5 ; % 5.5 2.0
+< 1.5 2.5 ; > 1u64 2 ; = 0.0 -0.0
+#[1.5 2.5 3.5].at 1 ; #{1.5 "a" 2.5 "b"}.get 1.5
+\add [a b -> + a b] : (A f64 f64 -> A f64) ; add 1.5 2.5
+\add [a b -> + a b] ; \add [a b -> "%s%s" a b] ; add 1.5 2.5 ; add "a" "b"
+str-f64 "1.5" ; f64-bits 1.5 ; bits-f64 4609434218613702656
+\sq [x -> * x x] ; \twice [f x -> call f call f x] ; twice [sq] 1.5
+\x 18446744073709551615 ; \y 5u64 ; - x y
+\avg [a b -> / + a b 2.0] ; avg 1.0 2.0 ; "%.3f" avg 1e9 1e-9
+\f [x -> if > x 0.0 [f - x 1.0] [x]] ; f 3.5
+42u8 ; 42i16 ; 1f32 ; 1e2f64 ; -1.5e-3 ; 1_000.25
+\x 1.5 ; \y 2.5f32 ; * x x ; * y y ; f32 x ; f64 y
+\n 7 ; \m 7.0 ; "%d %g" n m ; u64 n ; i64 m
+\neg [x -> - 0.0 x] ; 1.5.neg ; #(1.5 2).#0 ; 5.f64
+""",
 }
 
 # the groups whose seeds are programs and not fragments
@@ -620,7 +646,8 @@ def main(argv):
         seeds = [line for group in groups for line in SEEDS[group].strip().split('\n')]
     # (a word may have `::` in it, between two of its parts)
     word = r'[^\s\[\]{}()\\!|:;."]+'
-    token = re.compile(r'"[^"]*"|#;|#[\[({]|[\[\]{}()\\!|:;.]|' + word + '(?:::' + word + ')*')
+    # (and a dot between digits is part of a number)
+    token = re.compile(r'"[^"]*"|#;|#[\[({]|[-+]?\d[\d_]*\.\d' + word + r'|[-+]?\d[\d_]*\.\d|[\[\]{}()\\!|:;.]|' + word + '(?:::' + word + ')*')
     corpus = [token.findall(s) for s in seeds]
     vocab = sorted({t for c in corpus for t in c}) + ['[', ']', ';', '\\', '->', 'call', 'if', 'dup', 'drop', 'swap', '1', '#t']
     for _ in range(count):

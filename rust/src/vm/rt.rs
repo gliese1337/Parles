@@ -601,21 +601,21 @@ macro_rules! op {
 }
 
 op!(parles_op_mov, |rt, a, b| a.clone());
-op!(parles_op_add, |rt, a, b| Value::Int(int(a)?.checked_add(int(b)?).ok_or("integer overflow")?));
-op!(parles_op_sub, |rt, a, b| Value::Int(int(a)?.checked_sub(int(b)?).ok_or("integer overflow")?));
-op!(parles_op_mul, |rt, a, b| Value::Int(int(a)?.checked_mul(int(b)?).ok_or("integer overflow")?));
-op!(parles_op_div, |rt, a, b| Value::Int(divmod(int(a)?, int(b)?)?.0));
-op!(parles_op_mod, |rt, a, b| Value::Int(divmod(int(a)?, int(b)?)?.1));
-op!(parles_op_lt, |rt, a, b| truth(int(a)? < int(b)?));
-op!(parles_op_gt, |rt, a, b| truth(int(a)? > int(b)?));
+op!(parles_op_add, |rt, a, b| arith(Op::Add, a, b)?);
+op!(parles_op_sub, |rt, a, b| arith(Op::Sub, a, b)?);
+op!(parles_op_mul, |rt, a, b| arith(Op::Mul, a, b)?);
+op!(parles_op_div, |rt, a, b| arith(Op::Div, a, b)?);
+op!(parles_op_mod, |rt, a, b| arith(Op::Mod, a, b)?);
+op!(parles_op_lt, |rt, a, b| truth(less(a, b)?));
+op!(parles_op_gt, |rt, a, b| truth(less(b, a)?));
 op!(parles_op_eq, |rt, a, b| truth(equal(a, b)));
 op!(parles_op_not, |rt, a, b| truth(matches!(a, Value::Int(0))));
 op!(parles_op_and, |rt, a, b| truth(int(a)? != 0 && int(b)? != 0));
 op!(parles_op_or, |rt, a, b| truth(int(a)? != 0 || int(b)? != 0));
 op!(parles_op_dmod, |rt, a, b| {
-    let (q, r) = divmod(int(a)?, int(b)?)?;
-    push(Value::Int(r));
-    push(Value::Int(q));
+    let (q, r) = quotient(a, b)?;
+    push(r);
+    push(q);
     Value::None
 });
 op!(parles_op_pop, |rt, a, b| pop()?);
@@ -732,12 +732,7 @@ op!(parles_op_fmt, |rt, a, b| {
     for piece in &rt.formats[&key].1 {
         match piece {
             Piece::Text(t) => text.push_str(t),
-            Piece::Arg(spec) => match (pop()?, spec.arg()) {
-                (Value::Int(n), ArgType::Num) => text.push_str(&spec.num(n)?),
-                (Value::Str(s), ArgType::Str) => text.push_str(&spec.text(&s)),
-                (v, ArgType::Num) => return Err(format!("expected a number to format, found {}", v)),
-                (v, ArgType::Str) => return Err(format!("expected a string to format, found {}", v)),
-            },
+            Piece::Arg(spec) => text.push_str(&formatted(spec, pop()?)?),
         }
     }
     Value::Str(Text::new(text))
@@ -870,8 +865,14 @@ op!(parles_op_args, |rt, a, b| {
     Value::None
 });
 op!(parles_op_exit, |rt, a, b| finish(int(a)? as i32));
-op!(parles_op_fit, |rt, a, b| Value::Int(fit(int(a)?, int(b)?, false)?));
-op!(parles_op_to, |rt, a, b| Value::Int(fit(int(a)?, int(b)?, true)?));
+op!(parles_op_fit, |rt, a, b| fit(a, int(b)?, false)?);
+op!(parles_op_to, |rt, a, b| fit(a, int(b)?, true)?);
+op!(parles_op_flt, |rt, a, b| {
+    let (number, found) = float_of(text(a)?);
+    push(number);
+    push(found);
+    Value::None
+});
 
 /// The items of the literal that ends here, the first written first.
 fn literal(rt: &mut Runtime) -> Result<Vec<Value>, String> {

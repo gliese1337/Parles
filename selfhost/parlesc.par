@@ -47,7 +47,8 @@
     "#t" #t  "#f" #t  "if" #t  "swap" #t  "dup" #t  "call" #t  "drop" #t  "print" #t  "read" #t  "read-file" #t
     "length" #t  "char-at" #t  "fail" #t  "slice" #t  "at" #t  "get" #t  "has" #t  "put" #t
     "done" #t  "next" #t  "size" #t  "iter" #t  "capture" #t  "captured" #t  "native" #t
-    "i8" #t  "i16" #t  "i32" #t  "i64" #t  "u8" #t  "u16" #t  "u32" #t};
+    "i8" #t  "i16" #t  "i32" #t  "i64" #t  "u8" #t  "u16" #t  "u32" #t  "u64" #t  "f32" #t  "f64" #t
+    "str-f64" #t  "f64-bits" #t  "bits-f64" #t};
 #; "the character that a letter after a backslash stands for in a string"
 \escapes #{110 10  116 9  114 13  48 0  92 92  34 34};
 #; "the operations that LLVM code does by itself, each a function of the
@@ -123,15 +124,20 @@
 #; "---------------------------------------------------------------- tokens
     (parser.rs)"
 
+#; "A number that is not just an integer of 64 signed bits: one that only
+    u64 has, or one with a fraction, which is the 64 bits of an f64."
+#type lit {l-int i64 | l-nat u64 | l-flt u64};
+#; "(t-lit: such a number or one with the name of its type after it, that
+    name, and the word as it was written)"
 #type tok {
-    t-arrow | t-num i64 | t-word str | t-str str
+    t-arrow | t-num i64 | t-lit lit (opt str) str | t-word str | t-str str
   | t-oq | t-cq | t-op | t-cp | t-ob | t-cb
   | t-ot | t-ov | t-om
   | t-seq | t-pipe | t-dot | t-lam | t-bind | t-colon | t-comment
   | t-eof | t-bad str | t-unclosed};
 
 \tok-show [#match {
-    t-arrow ["->"] | t-num ["%d"] | t-word [w -> w] | t-str [s -> s]
+    t-arrow ["->"] | t-num ["%d"] | t-lit [l sfx text -> text] | t-word [w -> w] | t-str [s -> s]
   | t-oq ["["] | t-cq ["]"] | t-op ["("] | t-cp [")"] | t-ob ["{"] | t-cb ["}"]
   | t-ot ["#("] | t-ov ["#["] | t-om ["#{"]
   | t-seq [";"] | t-pipe ["|"] | t-dot ["."] | t-lam ["\\"] | t-bind ["!"] | t-colon [":"]
@@ -143,20 +149,37 @@
 
 \is-digit [c -> if > c 47 [< c 58] [#f]];
 
-#; "The types of integers, by the numbers that the machine knows them by
-    (types.rs): 0 if the name is none of them.  The least and the greatest
-    number of each."
+#; "The types of numbers, by the numbers that the machine knows them by
+    (types.rs): 0 if the name is none of them.  The integers are first; the
+    least and the greatest number of each, as they are written."
 \int-code [a ->
     if = a "i64" [4] [if = a "i8" [1] [if = a "i16" [2] [if = a "i32" [3]
-    [if = a "u8" [5] [if = a "u16" [6] [if = a "u32" [7] [0]]]]]]]];
-\is-int-type [a -> > (int-code a) 0];
-\int-types [cons "i8" cons "i16" cons "i32" cons "i64" cons "u8" cons "u16" cons "u32" nil];
+    [if = a "u8" [5] [if = a "u16" [6] [if = a "u32" [7] [if = a "u64" [8]
+    [if = a "f32" [9] [if = a "f64" [10] [0]]]]]]]]]]];
+\is-num-type [a -> > (int-code a) 0];
+\is-int-type [a -> \code int-code a; and > code 0 < code 9];
+\is-float-type [a -> > (int-code a) 8];
+\int-types [cons "i8" cons "i16" cons "i32" cons "i64" cons "u8" cons "u16" cons "u32" cons "u64" nil];
+\num-types [append int-types cons "f32" cons "f64" nil];
 \int-least [a ->
     if = a "i8" [-128] [if = a "i16" [-32768] [if = a "i32" [-2147483648]
     [if = a "i64" [- -9223372036854775807 1] [0]]]]];
-\int-most [a ->
-    if = a "i8" [127] [if = a "i16" [32767] [if = a "i32" [2147483647]
-    [if = a "u8" [255] [if = a "u16" [65535] [if = a "u32" [4294967295] [9223372036854775807]]]]]]];
+\int-range [a ->
+    if = a "i8" ["-128 to 127"] [if = a "i16" ["-32768 to 32767"] [if = a "i32" ["-2147483648 to 2147483647"]
+    [if = a "i64" ["-9223372036854775808 to 9223372036854775807"]
+    [if = a "u8" ["0 to 255"] [if = a "u16" ["0 to 65535"] [if = a "u32" ["0 to 4294967295"]
+    ["0 to 18446744073709551615"]]]]]]]];
+#; "does an integer type have the number?  (Every number here is one of
+    i64; u64 has those that are not below zero, and others: see l-nat.)"
+\int-has [a v ->
+    if < v 0 [not < v int-least a]
+    [if = a "i8" [< v 128] [if = a "i16" [< v 32768] [if = a "i32" [< v 2147483648]
+    [if = a "u8" [< v 256] [if = a "u16" [< v 65536] [if = a "u32" [< v 4294967296] [#t]]]]]]]];
+#; "is the type narrower than the numbers that the machine does its
+    arithmetic on?  (types.rs, narrow)"
+\is-narrow [a -> \code int-code a; and > code 0 not or = code 4 or = code 8 = code 10];
+#; "a number type with its article"
+\article [a -> "%s %s" (if or (= 105 a.char-at 0) = 102 a.char-at 0 ["an"] ["a"]) a];
 #; "the words of arithmetic whose result may not fit the type of what they
     are given (builtins.rs)"
 \is-arith [w -> or = w "+" or = w "-" or = w "*" or = w "/" or = w "%%" = w "/%%"];
@@ -184,23 +207,74 @@
             if or < v -922337203685477580 and = v -922337203685477580 > d 8 [none]
                [digits-value w n + i 1 - * v 10 d]]
     ] [some v]];
-\integer [w ->
+#; "the digits of a number that only u64 has, if it has it"
+\nat-value [w n i v ->
+    if < i n [
+        \c w.char-at i;
+        if = c 95 [nat-value w n + i 1 v] [
+            \d - c 48;
+            if or > v 1844674407370955161 and = v 1844674407370955161 > d 5 [none]
+               [nat-value w n + i 1 + * v 10 u64 d]]
+    ] [some v]];
+#; "the first place from i on where the character c is, or -1"
+\char-from [c s i -> if < i s.length [if = c s.char-at i [i] [char-from c s + i 1]] [-1]];
+\ends-with [s e -> if < s.length e.length [#f] [= e s.slice (- s.length e.length) s.length]];
+\num-suffix [rest -> #match {
+    nil [none]
+  | cons [a t -> if ends-with rest a [some a] [num-suffix rest t]]}];
+\all-digits [s -> digits-ok s s.length 0 0];
+\no-under [s i acc ->
+    if < i s.length [no-under s (+ i 1) if = 95 s.char-at i [acc] ["%s%c" acc s.char-at i]] [acc]];
+#; "A number (parser.rs, number): a sign, then digits, which single
+    underscores may separate; then, for a number with a fraction, a dot and
+    digits, or e, a sign and digits, or both; then the name of a number
+    type, if its type is said.  Nothing if the word is no number at all."
+\number [w ->
     \n w.length;
     \c if > n 0 [w.char-at 0] [0];
     \start if or = c 45 = c 43 [1] [0];
-    if digits-ok w n start 0 [
-        some #match {
-            none [t-bad "Number out of range: %s" w]
-          | some [v -> if = c 45 [t-num v]
-                       [if = v - -9223372036854775807 1 [t-bad "Number out of range: %s" w]
-                                                        [t-num - 0 v]]]
-        } digits-value w n start 0
+    if (if < start n [is-digit w.char-at start] [#f]) [
+        \rest w.slice start n;
+        \sfx num-suffix rest num-types;
+        \body rest.slice 0 - rest.length #match {none [0] | some [a -> a.length]} sfx;
+        \e char-from 101 body 0;
+        \mantissa if < e 0 [body] [body.slice 0 e];
+        \dot char-from 46 mantissa 0;
+        \whole if < dot 0 [mantissa] [mantissa.slice 0 dot];
+        \frac-ok if < dot 0 [#t] [all-digits mantissa.slice (+ dot 1) mantissa.length];
+        \signed if < e 0 [#f] [if < (+ e 1) body.length [or (= 45 body.char-at + e 1) = 43 body.char-at + e 1] [#f]];
+        \power-ok if < e 0 [#t] [all-digits body.slice (+ e if signed [2] [1]) body.length];
+        if and (all-digits whole) and frac-ok power-ok [
+            \float-sfx #match {none [#f] | some [a -> is-float-type a]} sfx;
+            if or (> dot -1) or (> e -1) float-sfx [
+                if and (is-some sfx) not float-sfx [
+                    some t-bad "A number with a fraction cannot be %s: %s" (article #match {none [""] | some [a -> a]} sfx) w
+                ] [
+                    str-f64 no-under body 0 if = c 45 ["-"] [""]; \found; \x;
+                    some if found [t-lit (l-flt f64-bits x) sfx w] [t-bad "Not a number: %s" w]]
+            ] [
+                \wn whole.length;
+                \small #match {
+                    none [none]
+                  | some [v -> if = c 45 [some v] [if = v - -9223372036854775807 1 [none] [some - 0 v]]]
+                } digits-value whole wn 0 0;
+                some #match {
+                    some [v -> if is-none sfx [t-num v] [t-lit (l-int v) sfx w]]
+                  | none [#match {
+                        some [v -> t-lit (l-nat v) sfx w]
+                      | none [t-bad "Number out of range: %s" w]
+                    } if = c 45 [none] [nat-value whole wn 0 0]]
+                } small]
+        ] [none]
     ] [none]];
 
+\whole-so-far [w ->
+    \c w.char-at 0;
+    digits-ok w w.length (if or = c 45 = c 43 [1] [0]) 0];
 \checkword [w ->
     if or = w "->" = w "→" [t-arrow]
     [if = w "∀" [t-word "forall"]
-    [#match {none [t-word w] | some [t -> t]} integer w]]];
+    [#match {none [t-word w] | some [t -> t]} number w]]];
 
 #; "is the character at i straight after a # that is a word by itself?"
 \after-hash [src ws i -> if and > ws -1 = ws - i 1 [= 35 src.char-at ws] [#f]];
@@ -216,6 +290,10 @@
     if (if and (= c 58) > ws -1
             [if < (+ i 2) n [and (= 58 src.char-at + i 1) not breaks.has src.char-at + i 2] [#f]] [#f])
         [scan src n + i 2 ws acc]
+    #; "a dot between digits is part of a number, if what is before it can
+        be the start of one: 1.5, but v.at 0 and 5.neg"
+    [if (if and (= c 46) > ws -1 [if < (+ i 1) n [and (is-digit src.char-at + i 1) whole-so-far src.slice ws i] [#f]] [#f])
+        [scan src n + i 1 ws acc]
     [if breaks.has c [
         if = c 34 [scan-str src n + i 1 + i 1 "" none flush src ws i acc] [
             #match {
@@ -228,7 +306,7 @@
     ] [
         #; "λ where a word would begin is the operator"
         if and = c 955 < ws 0 [scan src n + i 1 -1 cons t-lam acc]
-                              [scan src n + i 1 (if < ws 0 [i] [ws]) acc]]]];
+                              [scan src n + i 1 (if < ws 0 [i] [ws]) acc]]]]];
 #; "in a string: seg is where the text not yet taken starts, text what was
     taken, bad the first thing found wrong"
 \scan-str [src n i seg text bad acc ->
@@ -342,6 +420,7 @@
                 } rest
             ] [if and = w "#match" head-is t-ob rest [then-typed skip-open rest] [skip-typed rest]]]]]]
       | t-num [v -> skip-typed rest]
+      | t-lit [l sfx text -> skip-typed rest]
       | t-str [s -> skip-typed rest]
       | t-bad [m -> skip-typed rest]
       | t-seq [ok rest] | t-pipe [ok rest] | t-dot [ok rest] | t-lam [ok rest]
@@ -884,12 +963,21 @@
     are 0 [quote], 1 (paren), 2 {block}, 3, the value of a field of a
     #struct, and the contents of a literal: 4 of a tuple, 5 of a vector and
     6 of a map; of sequence 0 (one thing after another), 1 (a pipe) and 2 (a
-    method call).  What is on the left of a sequence runs first."
+    method call).  What is on the left of a sequence runs first.
+
+    A number is an integer of 64 signed bits (n-num), one that only u64 has
+    or that the types found say is one of u64 (n-nat), or one with a
+    fraction, as the 64 bits of an f64 (n-flt).  While the types are found
+    each is inside an n-use, with a number that no other has (number-uses,
+    settled-node)."
 
 #type bnd {bnd str (opt ty)};
 #type node {
     n-word str (opt ty)
   | n-num i64 (opt ty)
+  | n-nat u64 (opt ty)
+  | n-flt u64 (opt ty)
+  | n-use i64 node
   | n-str str (opt ty)
   | n-fmt str (opt ty)
   | n-scope i64 (list bnd) (opt node)
@@ -915,7 +1003,8 @@
     (format.rs)
 
     What a string literal is: its text, if it has no directives, and the
-    kind of argument each directive takes, 0 a number and 1 a string."
+    kind of argument each directive takes, 0 an integer, 1 a string and 2 a
+    number with a fraction."
 
 #type fmt {fmt str (list i64)};
 
@@ -942,9 +1031,9 @@
                 if < k n [
                     \c s.char-at k;
                     \kind if or = c 100 or = c 105 or = c 120 or = c 88 or = c 111 = c 99 [0]
-                          [if = c 115 [1] [syntax
-                            "Unknown format directive '%s' (the conversions are d i x X o c s; write %%%% for a percent sign)"
-                            s.slice i + k 1]];
+                          [if = c 115 [1] [if or = c 102 or = c 101 = c 103 [2] [syntax
+                            "Unknown format directive '%s' (the conversions are d i x X o c s f e g; write %%%% for a percent sign)"
+                            s.slice i + k 1]]];
                     fmt-scan s n + k 1 + k 1 (cat text s.slice seg i) cons kind args
                 ] [syntax
                     "Unfinished format directive '%s' at the end of a string (write %%%% for a percent sign)"
@@ -1217,7 +1306,7 @@
     as written: without modules they are the same; a name that is not in
     scope becomes one that no type has"
 \type-name [tname pm ->
-    if or (is-value-var tname) or (= tname "any") or (is-int-type tname) or (= tname "str") or (= tname "bool")
+    if or (is-value-var tname) or (= tname "any") or (is-num-type tname) or (= tname "str") or (= tname "bool")
        or (= tname "tuple") or (= tname "vec") or (= tname "map") = tname "cursor" [tname]
     [#match {some [e -> e.en-val] | none [cat tname "::"]} tb-get tname pm.pm-tab]];
 \canon-ty [pm -> #match {
@@ -1381,7 +1470,9 @@
 \build-chain [b -> #match {nil [b] | cons [v t -> n-seq 0 v build-chain b t]}];
 \typed-item [item type -> #match {
     n-word [w old -> n-word w some type]
-  | n-num [v old -> n-num v some type]
+  | n-num [v old -> if is-none old [n-num v some type] [n-typed item type]]
+  | n-nat [v old -> if is-none old [n-nat v some type] [n-typed item type]]
+  | n-flt [v old -> if is-none old [n-flt v some type] [n-typed item type]]
   | n-str [s old -> n-str s some type]
   | n-fmt [s old -> n-fmt s some type]
   | #else [x -> n-typed x type]} item];
@@ -1597,6 +1688,10 @@
             p-next outer (push-item (n-word noted none) ln) toks pst ps.ps-decls ps.ps-words ps.ps-prog pm
         ] [p-next outer (push-item (n-word w none) ln) toks ps]]]]]]
   | t-num [v -> p-next outer (push-item (n-num v none) ln) toks ps]
+  | t-lit [l sfx text ->
+        \type #match {none [none] | some [a -> some ty-atom a]} sfx;
+        p-next outer (push-item (#match {
+            l-int [v -> n-num v type] | l-nat [v -> n-nat v type] | l-flt [v -> n-flt v type]} l) ln) toks ps]
   | t-str [s -> p-next outer (push-item (string-node s) ln) toks ps]
   | t-oq [p-open 0 outer ln toks ps]
   | t-op [p-open 1 outer ln toks ps]
@@ -1716,7 +1811,7 @@
                               fmap fcount d.d-access d.d-tctors d.d-decls) t]
             } first-dup nil names]]} v]}];
 \data-decl [d -> #match {decl [name params variants ->
-    if or (is-int-type name) or = name "str" or = name "bool" or = name "tuple" or = name "vec"
+    if or (is-num-type name) or = name "str" or = name "bool" or = name "tuple" or = name "vec"
        or = name "map" or = name "cursor" or = name "any" = name "forall"
         [type-error "%s cannot be declared as a type" name]
     [if d.d-types.has name [type-error "Type declared twice: %s" name]
@@ -2592,9 +2687,20 @@
     numbers have if nothing says once the program has been gone through:
     the variable called never then stands for the last variable that was
     made by then (close-numbers).  (typechecker.rs, Number types: there the
-    name of the variable says that it is one.)"
+    name of the variable says that it is one.)
+
+    The name says what kind of number: %% any, $ an integer, ^ one with a
+    fraction.  Of two that are made one, the one that can be more has its
+    variable stand for the other type and so is that type wherever it is;
+    one for integers and one for fractions cannot be one type."
 \numvar [v -> c-app "%%" cons (c-var v) nil];
-\is-numapp [#match {c-app [name args -> = name "%%"] | #else [x -> #f]}];
+\numvar-of [kind v -> c-app kind cons (c-var v) nil];
+\is-num-name [name -> or = name "%%" or = name "$" = name "^"];
+\is-numapp [#match {c-app [name args -> is-num-name name] | #else [x -> #f]}];
+\num-kind [#match {c-app [name args -> name] | #else [x -> ""]}];
+\num-default [kind -> if = kind "^" ["f64"] ["i64"]];
+\num-admits [kind a -> if = kind "%%" [is-num-type a] [if = kind "$" [is-int-type a] [is-float-type a]]];
+\num-atom-of [kind -> #match {c-atom [a -> num-admits kind a] | #else [x -> #f]}];
 \num-inner [#match {c-app [name args -> #match {c-var [v -> v] | #else [x -> 0]} nth 0 args] | #else [x -> 0]}];
 \is-int-atom [#match {c-atom [a -> is-int-type a] | #else [x -> #f]}];
 \closed-num [v st ->
@@ -2602,8 +2708,8 @@
 \vprune [t st -> #match {
     c-var [v -> if st.tc-vsub.has v [vprune (st.tc-vsub.get v) st] [t]]
   | c-app [name args ->
-        if = name "%%" [#match {
-            c-var [v -> if closed-num v st [c-atom "i64"] [numvar v]]
+        if is-num-name name [#match {
+            c-var [v -> if closed-num v st [c-atom num-default name] [numvar-of name v]]
           | #else [x -> x]} vprune (nth 0 args) st] [t]]
   | #else [x -> x]} t];
 \sprune [s st -> #match {cstk [row items ->
@@ -2663,7 +2769,7 @@
         \qs set-of vars;
         if any-bound st vars [minus acc qs iter ftv-stack b st ftv-stack a st #{}]
                              [fw-stack b qs st fw-stack a qs st acc]]
-  | c-app [name args -> if = name "%%" [acc] [ftv-list args st acc]]} vprune t st];
+  | c-app [name args -> if is-num-name name [acc] [ftv-list args st acc]]} vprune t st];
 \ftv-list [items st acc -> #match {nil [acc] | cons [h t -> ftv-list t st ftv h st acc]} items];
 \ftv-stack [s st acc -> #match {cstk [row items -> ftv-list items st (acc.put row #t)]} sprune s st];
 \ftv-eff [e st acc -> #match {eff [a b -> ftv-stack b st ftv-stack a st acc]} e];
@@ -2675,7 +2781,7 @@
   | c-atom [a -> acc]
   | c-func [a b -> fw-stack b qs st fw-stack a qs st acc]
   | c-all [vars a b -> \q2 add-all qs vars; fw-stack b q2 st fw-stack a q2 st acc]
-  | c-app [name args -> if = name "%%" [acc] [fw-list args qs st acc]]} t];
+  | c-app [name args -> if is-num-name name [acc] [fw-list args qs st acc]]} t];
 \fw-list [items qs st acc -> #match {nil [acc] | cons [h t -> fw-list t qs st fw h qs st acc]} items];
 \fw-stack [s qs st acc -> #match {cstk [row items ->
     fw-list items qs st (if qs.has row [acc] [ftv-stack (cstk row nil) st acc])]} s];
@@ -2701,7 +2807,7 @@
   | c-atom [a -> #t]
   | c-func [a b -> if settled-stack a qs [settled-stack b qs] [#f]]
   | c-all [vars a b -> \q2 add-all qs vars; if settled-stack a q2 [settled-stack b q2] [#f]]
-  | c-app [name args -> if = name "%%" [#t] [settled-list args qs]]} t];
+  | c-app [name args -> if is-num-name name [#t] [settled-list args qs]]} t];
 \settled-list [items qs -> #match {nil [#t] | cons [h t -> if settled h qs [settled-list t qs] [#f]]} items];
 \settled-stack [s qs -> #match {cstk [row items -> if qs.has row [settled-list items qs] [#f]]} s];
 
@@ -2773,7 +2879,7 @@
   | c-app [name args ->
         #; "(the type of a number that is not known yet is shown as what it
             is if nothing says)"
-        if = name "%%" ["i64" nm]
+        if is-num-name name [(num-default name) nm]
         [if empty args [name nm] [sh-items args st nm; \s; \nm2; ("(%s%s)" name s) nm2]]]} t];
 \sh-inside [a b st nm ->
     sh-stack a st nm; \sa; \nm2;
@@ -2908,11 +3014,22 @@
         long piece of arithmetic then each stand for one variable, and not
         each for the one before it)"
     if and (is-numapp a) is-numapp b [
-        if < (num-inner a) num-inner b [unify (c-var num-inner b) (c-var num-inner a) jobs st]
-                                       [unify (c-var num-inner a) (c-var num-inner b) jobs st]]
+        \ka num-kind a;
+        \kb num-kind b;
+        if = ka kb [
+            if < (num-inner a) num-inner b [unify (c-var num-inner b) (c-var num-inner a) jobs st]
+                                           [unify (c-var num-inner a) (c-var num-inner b) jobs st]]
+        #; "(the one that can be more is the other from here on)"
+        [if = ka "%%" [unify (c-var num-inner a) b jobs st]
+        [if = kb "%%" [unify (c-var num-inner b) a jobs st]
+        #; "(an integer and a number with a fraction: what is said is what
+            is said of the types they would be)"
+        [unify2 (c-atom num-default ka) (c-atom num-default kb) jobs st]]]]
     [if is-numapp a
-        [if is-int-atom b [solve jobs bind-var (num-inner a) b st] [unify2 (c-atom "i64") b jobs st]]
-        [if is-int-atom a [solve jobs bind-var (num-inner b) a st] [unify2 a (c-atom "i64") jobs st]]]];
+        [if num-atom-of (num-kind a) b [solve jobs bind-var (num-inner a) b st]
+                                       [unify2 (c-atom num-default num-kind a) b jobs st]]
+        [if num-atom-of (num-kind b) a [solve jobs bind-var (num-inner b) a st]
+                                       [unify2 a (c-atom num-default num-kind b) jobs st]]]];
 \unify2 [a b jobs st ->
     if or (is-numapp a) is-numapp b [unify-num a b jobs st] [unify3 a b jobs st]];
 \unify3 [a b jobs st ->
@@ -2949,14 +3066,14 @@
           | #else [x -> mismatch a b jobs st]} b]
       | #else [x -> mismatch a b jobs st]} a]];
 
-\num-other [t -> not or (is-var t) or (is-numapp t) is-int-atom t];
+\num-other [kind t -> not or (is-var t) or (is-numapp t) num-atom-of kind t];
 \subsume [a0 e0 jobs st0 ->
     \a1 vprune a0 st0;
     \e1 vprune e0 st0;
     \st shorten e0 e1 shorten a0 a1 st0;
     #; "(the type of a number that is not known yet: see unify-num)"
-    \a if and (is-numapp a1) num-other e1 [c-atom "i64"] [a1];
-    \e if and (is-numapp e1) num-other a1 [c-atom "i64"] [e1];
+    \a if (if is-numapp a1 [num-other (num-kind a1) e1] [#f]) [c-atom num-default num-kind a1] [a1];
+    \e if (if is-numapp e1 [num-other (num-kind e1) a1] [#f]) [c-atom num-default num-kind e1] [e1];
     #match {
         c-all [ve ie oe -> if is-var a [unify a e jobs st] [check-poly a e jobs st]]
       | #else [x -> #match {
@@ -3103,7 +3220,7 @@
     the foralls around it (a map)."
 
 \named [name nargs di ->
-    \builtin or (is-int-type name) or = name "str" = name "bool";
+    \builtin or (is-num-type name) or = name "str" = name "bool";
     #; "(a tuple is of any number of types)"
     \params if builtin [0] [if = name "tuple" [nargs] [if = name "vec" [1] [if or = name "map" = name "cursor" [2] [#match {
         some [number -> len dt-params type-of number di]
@@ -3180,6 +3297,7 @@
     \cur c-app "cursor" cons a one b;
     #; "the two numbers of arithmetic are of one type, whichever it is"
     \n numvar 2;
+    \whole numvar-of "$" 2;
     \arith b-word 1 (two n) 1 (one n) cons 1 one 2;
     \compare b-word 1 (two n) 1 (one bool) cons 1 one 2;
     \to [name -> b-word 1 (one n) 1 (one c-atom name) cons 1 one 2];
@@ -3187,10 +3305,16 @@
     \truth b-word 1 nil 1 (one bool) one 1;
     #{
         "+" arith  "-" arith  "*" arith  "/" arith  "%%" arith
-        "/%%" (b-word 1 (two n) 1 (two n) cons 1 one 2)
+        "/%%" (b-word 1 (two whole) 1 (two whole) cons 1 one 2)
         #; "the name of a number type converts a number of any type to it"
         "i8" (to "i8")  "i16" (to "i16")  "i32" (to "i32")  "i64" (to "i64")
-        "u8" (to "u8")  "u16" (to "u16")  "u32" (to "u32")
+        "u8" (to "u8")  "u16" (to "u16")  "u32" (to "u32")  "u64" (to "u64")
+        "f32" (to "f32")  "f64" (to "f64")
+        #; "the number that a string is written as, under whether it is one;
+            the 64 bits of a number, and the number of 64 bits"
+        "str-f64" (b-word 1 (one string) 1 (cons bool one c-atom "f64") one 1)
+        "f64-bits" (b-word 1 (one c-atom "f64") 1 (one c-atom "u64") one 1)
+        "bits-f64" (b-word 1 (one c-atom "u64") 1 (one c-atom "f64") one 1)
         "<" compare  ">" compare
         "=" (b-word 1 (two a) 1 (one bool) cons 1 one 2)
         "not" (b-word 1 (one bool) 1 (one bool) one 1)
@@ -3376,8 +3500,8 @@
 \l-prune [t l st -> #match {
     c-var [v -> if l.lo-vals.has v [l-prune (l.lo-vals.get v) l st] [c-var v]]
   | c-app [name args ->
-        if = name "%%" [#match {
-            c-var [v -> numvar v]
+        if is-num-name name [#match {
+            c-var [v -> numvar-of name v]
           | #else [x -> x]} l-prune (nth 0 args) l st] [c-app name args]]
   | #else [x -> x]} vprune t st];
 #; "a stack with no items known, as what its row stands for here"
@@ -3476,11 +3600,16 @@
     number fits it as things are)"
 \l-num [a b rest l st ->
     if and (is-numapp a) is-numapp b [
+        \ka num-kind a;
+        \kb num-kind b;
         if = (num-inner a) num-inner b [l-run rest l st]
-           [l-run rest (l-set (num-inner a) (c-var num-inner b) #f l) st]]
+        [if = ka kb [l-run rest (l-set (num-inner a) (c-var num-inner b) #f l) st]
+        [if = ka "%%" [l-run rest (l-set (num-inner a) b #f l) st]
+        [if = kb "%%" [l-run rest (l-set (num-inner b) a #f l) st]
+        [#f l st]]]]]
     [if is-numapp a
-        [if is-int-atom b [l-run rest (l-set (num-inner a) b #f l) st] [#f l st]]
-        [if is-int-atom a [l-run rest (l-set (num-inner b) a #f l) st] [#f l st]]]];
+        [if num-atom-of (num-kind a) b [l-run rest (l-set (num-inner a) b #f l) st] [#f l st]]
+        [if num-atom-of (num-kind b) a [l-run rest (l-set (num-inner b) a #f l) st] [#f l st]]]];
 \l-same [a b rest l st -> if or (is-numapp a) is-numapp b [l-num a b rest l st] [l-same2 a b rest l st]];
 \l-same2 [a b rest l st -> #match {
     c-atom [m -> #match {c-atom [n -> if = m n [l-run rest l st] [#f l st]] | #else [x -> #f l st]} b]
@@ -3952,7 +4081,8 @@
     nil [nil st]
   | cons [k t ->
         kinds-to-types t st; \rest; \st2;
-        if = k 0 [tc-fresh st2; \n; \st3; (cons (numvar n) rest) st3] [(cons (c-atom "str") rest) st2]]} ks];
+        if = k 1 [(cons (c-atom "str") rest) st2]
+                 [tc-fresh st2; \n; \st3; (cons (numvar-of (if = k 0 ["$"] ["^"]) n) rest) st3]]} ks];
 \format-effect [s st -> #match {fmt [plain args ->
     tc-fresh st; \r; \st2;
     kinds-to-types args st2; \types; \st3;
@@ -4215,6 +4345,11 @@
   | cons [result t -> set-solved (st.tc-solved.put (cat "#u " w) some binding result #t nil #f 0) st]
   } stack-items eff-out e];
 
+\number-effect [kind key type en st ->
+    tc-fresh st; \n; \st1;
+    \t numvar-of kind n;
+    produce t (set-solved (st1.tc-solved.put key some binding t #t nil #f 0) st1);
+    \e; \st2; declared-opt e type #f en st2];
 \infer [node en st -> #match {
     n-word [w type ->
         if st.tc-ov.ov-table.has w [
@@ -4225,11 +4360,17 @@
             leaf-word (num-base w) en st; \e; \runs; \st2;
             declared-opt e type runs en note-use w e st2
         ] [leaf-word w en st; \e; \runs; \st2; declared-opt e type runs en st2]]]
-  | n-num [v type ->
-        #; "an integer of whatever integer type its use needs"
-        tc-fresh st; \n; \st1;
-        produce (numvar n) (set-solved (st1.tc-solved.put ("#l %d %d" n v) some binding (numvar n) #t nil #f 0) st1);
-        \e; \st2; declared-opt e type #f en st2]
+  | n-use [k lit -> #match {
+        #; "an integer of whatever integer type its use needs: its type is
+            noted by the number of the use, with the number itself"
+        n-num [v type -> number-effect "$" ("#l %d %d" k v) type en st]
+      | n-nat [v type -> number-effect "$" ("#n %d %d" k v) type en st]
+        #; "one or the other type of number with a fraction"
+      | n-flt [v type -> number-effect "^" ("#f %d" k) type en st]
+      | #else [x -> internal "a use that is not a number"]} lit]
+  | n-num [v type -> internal "a number that is not numbered"]
+  | n-nat [v type -> internal "a number that is not numbered"]
+  | n-flt [v type -> internal "a number that is not numbered"]
   | n-str [s type -> produce (c-atom "str") st; \e; \st2; declared-opt e type #f en st2]
   | n-fmt [s type -> format-effect s st; \e; \st2; declared-opt e type #t en st2]
   | n-seq [kind l r ->
@@ -4750,33 +4891,57 @@
 \lit-value [k i -> if = 32 k.char-at i [
         if = 45 k.char-at + i 1 [to-neg k (+ i 2) 0] [to-num k (+ i 1) 0]
     ] [lit-value k - i 1]];
-#type badlit {badlit i64 str};
-\worse-lit [v a bad -> #match {
-    none [some badlit v a]
-  | some [b -> #match {badlit [v2 a2 ->
-        if or (< v v2) and (= v v2) < (int-code a) int-code a2 [some badlit v a] [bad]]} b]} bad];
+\to-nat [s i v -> if < i s.length [to-nat s (+ i 1) + (* v 10) u64 - (s.char-at i) 48] [v]];
+#; "(the number of a use in such a name: from the fourth character to the
+    space, or to the end)"
+\use-of [k i -> if < i k.length [if = 32 k.char-at i [k.slice 3 i] [use-of k + i 1]] [k.slice 3 i]];
+#; "(big: a number that only u64 has; v is then how far above the least of
+    those it is, and text the number as it was written)"
+#type badlit {badlit bool i64 str str};
+\lit-before [big v a big2 v2 a2 ->
+    if = big big2 [or (< v v2) and (= v v2) < (int-code a) int-code a2] [big2]];
+\worse-lit [big v text a bad -> #match {
+    none [some badlit big v text a]
+  | some [b -> #match {badlit [big2 v2 text2 a2 ->
+        if lit-before big v a big2 v2 a2 [some badlit big v text a] [bad]]} b]} bad];
 \number-results [c bad res st ->
     if done c [#match {
         none [res]
-      | some [b -> #match {badlit [v a ->
-            type-error "The number %d is not %s %s: %d to %d" v (if = 105 a.char-at 0 ["an"] ["a"]) a (int-least a) int-most a]} b]
+      | some [b -> #match {badlit [big v text a ->
+            type-error "The number %s is not %s: %s" text (article a) int-range a]} b]
     } bad] [
         next c; \k; \found; \rest;
         if not = 35 k.char-at 0 [number-results rest bad res st] [#match {
             none [number-results rest bad res st]
           | some [b -> #match {binding [type word qs varies id -> #match {
                 c-atom [a ->
-                    if = 117 k.char-at 1 [
+                    \kind k.char-at 1;
+                    if = kind 117 [
                         number-results rest bad
-                            (if or (= a "i64") not is-int-type a [res] [res.put (cat (k.slice 3 k.length) ".") a]) st
-                    ] [
+                            (if is-narrow a [res.put (cat (k.slice 3 k.length) ".") a] [res]) st
+                    ] [if = kind 108 [
                         \v lit-value k - k.length 1;
-                        number-results rest
-                            (if and (is-int-type a) or (< v int-least a) > v int-most a [worse-lit v a bad] [bad]) res st]]
+                        if not is-int-type a [number-results rest bad res st]
+                        [if int-has a v [
+                            #; "(the machine has the numbers of this type apart)"
+                            number-results rest bad (if = a "u64" [res.put (cat "#l " use-of k 3) a] [res]) st
+                        ] [number-results rest (worse-lit #f v ("%d" v) a bad) res st]]
+                    ] [if = kind 110 [
+                        \text k.slice (+ 1 char-from 32 k 3) k.length;
+                        if or (= a "u64") not is-int-type a [number-results rest bad res st] [
+                            \over i64 - (to-nat text 0 0) 9223372036854775808;
+                            number-results rest (worse-lit #t over text a bad) res st]
+                    ] [
+                        #; "(a number with a fraction that is to be the nearest of f32)"
+                        number-results rest bad (if = a "f32" [res.put (cat "#l " use-of k 3) a] [res]) st]]]]
               | #else [x -> number-results rest bad res st]} vprune type st]} b]} found]]];
-#; "Each use of a word of arithmetic is given a number (see is-numbered)."
+#; "Each use of a word of arithmetic is given a number (see is-numbered),
+    and so is each number that is written."
 \number-uses [node k -> #match {
     n-word [w type -> if is-arith w [(n-word ("%s.%d" w k) type) + k 1] [node k]]
+  | n-num [v type -> (n-use k node) + k 1]
+  | n-nat [v type -> (n-use k node) + k 1]
+  | n-flt [v type -> (n-use k node) + k 1]
   | n-seq [kind l r ->
         number-uses l k; \l2; \k2;
         number-uses r k2; \r2; \k3;
@@ -4806,6 +4971,13 @@
   | n-scope [kind args body -> n-scope kind args settled-opt res body]
   | n-match [arms -> n-match settled-arms res arms]
   | n-typed [inner type -> n-typed (settled-node res inner) type]
+    #; "a number is as the machine has the numbers of its type"
+  | n-use [k lit ->
+        \key "#l %d" k;
+        if res.has key [#match {
+            n-num [v type -> n-nat (u64 v) type]
+          | n-flt [v type -> if = "f32" res.get key [n-flt (f64-bits f64 f32 bits-f64 v) type] [lit]]
+          | #else [x -> lit]} lit] [lit]]
   | #else [x -> x]} node];
 \settled-opt [res -> #match {none [none] | some [b -> some settled-node res b]}];
 \settled-arms [res -> #match {
@@ -4827,7 +4999,7 @@
 
 #type var {var str bool};
 #type flat {
-    f-word str | f-num i64 | f-str str | f-fmt str
+    f-word str | f-num i64 | f-nat u64 | f-flt u64 | f-str str | f-fmt str
   | f-pop var
   | f-func (list var) (list i64) (opt i64) (list flat)
   | f-match (list farm)
@@ -4885,6 +5057,9 @@
                           fstate st.fs-owner st.fs-loc (st.fs-cap.put w #t)]]
     } find w st.fs-owner]
   | n-num [v type -> (cons (f-num v) body) deps st]
+  | n-nat [v type -> (cons (f-nat v) body) deps st]
+  | n-flt [v type -> (cons (f-flt v) body) deps st]
+  | n-use [k lit -> internal "a number that is still numbered"]
   | n-str [s type -> (cons (f-str s) body) deps st]
   | n-fmt [s type -> (cons (f-fmt s) body) deps st]
   | n-seq [kind l r -> fl l depth body deps st; \b2; \d2; \s2; fl r depth b2 d2 s2]
@@ -4925,9 +5100,10 @@
     (program.rs)"
 
 #type dst {d-stack | d-reg i64 | d-var i64 | d-none};
-#; "an argument: none, a number, a string, a register, a variable of an
+#; "an argument: none, a number (an integer, one of u64, one with a
+    fraction as its 64 bits), a string, a register, a variable of an
     environment so many links up, or an object of the initialised values"
-#type arg {a-none | a-num i64 | a-str str | a-reg i64 | a-disp i64 i64 | a-obj i64};
+#type arg {a-none | a-num i64 | a-nat u64 | a-flt u64 | a-str str | a-reg i64 | a-disp i64 i64 | a-obj i64};
 #type ins {ins dst str arg arg};
 #; "a quotation: registers, captured variables, links to skip, code"
 #type quot {quot i64 i64 i64 (list ins)};
@@ -4957,7 +5133,8 @@
 
 \dst-show [#match {d-stack ["s"] | d-reg ["r%d"] | d-var ["v%d"] | d-none ["n"]}];
 \arg-show [#match {
-    a-none [""] | a-num [" #%d"] | a-str [s -> " \"%s" base64 s] | a-reg [" r%d"] | a-disp [" [%d]%d"]
+    a-none [""] | a-num [" #%d"] | a-nat [" #%du"] | a-flt [" #f%016x"]
+  | a-str [s -> " \"%s" base64 s] | a-reg [" r%d"] | a-disp [" [%d]%d"]
   | a-obj [" @%d"]}];
 \ins-show [#match {ins [d op a1 a2 -> "%s = %s%s%s" (dst-show d) op (arg-show a1) (arg-show a2)]}];
 
@@ -4997,6 +5174,11 @@
         "read" (cons (ins d-stack "read" a-none a-none) nil)
         "read-file" un d-stack "file"
         "length" un d-stack "len"
+        #; "the instruction leaves the number and whether it is one itself"
+        "str-f64" un d-none "flt"
+        #; "the bits of a number are had as a conversion is"
+        "f64-bits" (cons (i-pop d-reg 0) cons (ins d-stack "to" (a-reg 0) (a-num 11)) nil)
+        "bits-f64" (cons (i-pop d-reg 0) cons (ins d-stack "to" (a-reg 0) (a-num 12)) nil)
         "fail" un d-none "fail"
         "capture" (cons (ins d-none "keep" a-none a-none) nil)
         "captured" (cons (ins d-stack "kept" a-none a-none) nil)
@@ -5008,8 +5190,8 @@
         ":args" (cons (ins d-none "args" a-none a-none) nil)
         ":exit" un d-none "exit"
     }; \plain;
-    narrow-ops int-types conv-ops int-types plain];
-#; "the name of an integer type is the word that converts to it"
+    narrow-ops num-types conv-ops num-types plain];
+#; "the name of a number type is the word that converts to it"
 \conv-ops [types table -> #match {
     nil [table]
   | cons [a t -> conv-ops t table.put a cons (i-pop d-reg 0) cons (ins d-stack "to" (a-reg 0) (a-num int-code a)) nil]} types];
@@ -5018,7 +5200,7 @@
 \narrow-ops [types table -> #match {
     nil [table]
   | cons [a t ->
-        if = a "i64" [narrow-ops t table] [
+        if not is-narrow a [narrow-ops t table] [
             \fit ins d-stack "fit" (a-reg 0) (a-num int-code a);
             \one [name op -> ("%s:%s" name a)
                 cons (i-pop d-reg 0) cons (i-pop d-reg 1) cons (ins (d-reg 0) op (a-reg 0) (a-reg 1)) cons fit nil];
@@ -5095,6 +5277,8 @@
   | cons [f rest -> #match {
         f-fmt [s -> gen rest cx d (cons (ins d-stack "fmt" (a-str s) a-none) code) popped st]
       | f-num [v -> gen rest cx d (cons (i-mov d-stack a-num v) code) popped st]
+      | f-nat [v -> gen rest cx d (cons (i-mov d-stack a-nat v) code) popped st]
+      | f-flt [v -> gen rest cx d (cons (i-mov d-stack a-flt v) code) popped st]
       | f-str [s -> gen rest cx d (cons (i-mov d-stack a-str s) code) popped st]
       | f-word [w -> gen rest cx d (rev-onto code gen-word w cx d st) popped st]
       | f-pop [v ->
@@ -5292,7 +5476,10 @@
   | v-data i64 i64 (list val) i64
   | v-group i64 (map i64 val) i64
   | v-map (map val val) i64
-  | v-cursor i64 val place};
+  | v-cursor i64 val place
+    #; "(a u64, and a number with a fraction: after the rest, as the
+        machine has them)"
+  | v-nat u64 | v-flt f64};
 #type place {p-items (cursor i64 val) | p-pairs (cursor val val)};
 #; "an environment: its access link, how many links it is from the global
     one (which is number 0 and holds the quotations), how many variables
@@ -5304,7 +5491,8 @@
     o-mov | o-add | o-sub | o-mul | o-div | o-mod | o-lt | o-gt | o-eq | o-not | o-dmod | o-jz | o-jmp
   | o-clos | o-print | o-call | o-pop | o-and | o-or | o-fmt | o-new | o-get | o-fld | o-jtag | o-read
   | o-len | o-char | o-fail | o-slice | o-mark | o-tup | o-vec | o-map | o-at | o-key | o-has | o-put
-  | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file | o-keep | o-kept | o-native | o-fit | o-to};
+  | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file | o-keep | o-kept | o-native | o-fit | o-to
+  | o-flt};
 #type xins {xins dst xop arg arg};
 #type xquot {xquot i64 i64 i64 (list xins)};
 #; "a call that is under way: the code still to run, the registers and
@@ -5340,6 +5528,8 @@
 \x-min [- (- 0 x-max) 1];
 \x-num [#match {v-int [n -> n] | #else [v -> x-bad]}];
 \x-str [#match {v-str [s -> s] | #else [v -> x-bad]}];
+\x-nat [#match {v-nat [n -> n] | #else [v -> x-bad]}];
+\x-flt [#match {v-flt [x -> x] | #else [v -> x-bad]}];
 \x-truth [b -> if b [v-int 1] [v-int 0]];
 \x-true [v -> not = 0 x-num v];
 
@@ -5395,14 +5585,62 @@
 \x-find-pairs [c f -> if done c [f] [next c; \k; \v; \rest; x-find-pairs rest x-find v x-find k f]];
 
 #; "arithmetic that stops where the machine's does"
-#; "the number, if it is one of the integer type that the machine knows by
-    this number: the result of arithmetic on the type, or a number that is
-    converted to it (vm.rs, fit)"
-\x-fit [n code converted ->
-    \a nth (- code 1) int-types;
-    if or (< n int-least a) > n int-most a [
-        if converted [x-stop "%s: %d is not one (%d to %d)" a n (int-least a) int-most a] [x-stop "integer overflow"]
-    ] [n]];
+#; "The number as one of the type that the machine knows by this number:
+    the result of arithmetic on the type, or a number that is converted to
+    it (vm.rs, fit).  A number with a fraction is of an integer type if its
+    whole part is: between two numbers that it is not."
+\x-no-fit [a shown converted ->
+    if converted [x-stop "%s: %s is not one (%s)" a shown int-range a] [x-stop "integer overflow"]];
+\x-above [a ->
+    if = a "i8" [-129.0] [if = a "i16" [-32769.0] [if = a "i32" [-2147483649.0]
+    [if = a "i64" [-9223372036854777856.0] [-1.0]]]]];
+\x-below [a ->
+    if = a "i8" [128.0] [if = a "i16" [32768.0] [if = a "i32" [2147483648.0]
+    [if = a "i64" [9223372036854775808.0]
+    [if = a "u8" [256.0] [if = a "u16" [65536.0] [if = a "u32" [4294967296.0] [18446744073709551616.0]]]]]]]];
+\x-fit [v code converted ->
+    if = code 11 [v-nat f64-bits x-flt v]
+    [if = code 12 [v-flt bits-f64 x-nat v]
+    [if > code 8 [v-flt #match {
+        v-int [n -> if = code 9 [f64 f32 n] [f64 n]]
+      | v-nat [n -> if = code 9 [f64 f32 n] [f64 n]]
+      | v-flt [x -> if = code 9 [f64 f32 x] [x]]
+      | #else [x -> x-bad]} v]
+    [
+        \a nth (- code 1) num-types;
+        #match {
+            v-int [n ->
+                if int-has a n [if = code 8 [v-nat u64 n] [v]] [x-no-fit a ("%d" n) converted]]
+          | v-nat [n ->
+                if = code 8 [v]
+                [if (if > n 9223372036854775807 [#f] [int-has a i64 n]) [v-int i64 n] [x-no-fit a ("%d" n) converted]]]
+          | v-flt [x ->
+                if and (> x x-above a) < x x-below a [if = code 8 [v-nat u64 x] [v-int i64 x]]
+                                                     [x-no-fit a ("%g" x) converted]]
+          | #else [x -> x-bad]} v]]]];
+#; "the arithmetic of two numbers of one type, which are integers, or of
+    u64, or have a fraction (vm.rs, arith); which of the two is the less"
+\x-nat-max [18446744073709551615];
+\x-arith [op v1 v2 -> #match {
+    v-int [a ->
+        \b x-num v2;
+        v-int if = op 0 [x-add a b] [if = op 1 [x-sub a b] [if = op 2 [x-mul a b]
+            [x-divmod a b; \q; \r; if = op 3 [q] [r]]]]]
+  | v-nat [a ->
+        \b x-nat v2;
+        v-nat if = op 0 [if > a - x-nat-max b [x-stop "integer overflow"] [+ a b]]
+        [if = op 1 [if < a b [x-stop "integer overflow"] [- a b]]
+        [if = op 2 [if or = a 0 = b 0 [0] [if > a / x-nat-max b [x-stop "integer overflow"] [* a b]]]
+        [if = b 0 [x-stop "division by zero"] [if = op 3 [/ a b] [% a b]]]]]]
+  | v-flt [a ->
+        \b x-flt v2;
+        v-flt if = op 0 [+ a b] [if = op 1 [- a b] [if = op 2 [* a b] [if = op 3 [/ a b] [% a b]]]]]
+  | #else [x -> x-bad]} v1];
+\x-less [v1 v2 -> #match {
+    v-int [a -> < a x-num v2]
+  | v-nat [a -> < a x-nat v2]
+  | v-flt [a -> < a x-flt v2]
+  | #else [x -> x-bad]} v1];
 \x-add [a b ->
     if (if > b 0 [> a - x-max b] [if < b 0 [< a - x-min b] [#f]]) [x-stop "integer overflow"] [+ a b]];
 \x-sub [a b ->
@@ -5420,6 +5658,21 @@
     if = b 0 [x-stop "division by zero"]
     [if and = a x-min = b -1 [x-stop "integer overflow"] [/% a b]]];
 
+#; "A number with a fraction as the machine shows it (vm.rs, shortest):
+    with the fewest digits that count of which %g makes a text that reads
+    back as the same number, and .0 after one that would look like an
+    integer."
+\short-formats [
+    cons ["%.1g"] cons ["%.2g"] cons ["%.3g"] cons ["%.4g"] cons ["%.5g"] cons ["%.6g"] cons ["%.7g"]
+    cons ["%.8g"] cons ["%.9g"] cons ["%.10g"] cons ["%.11g"] cons ["%.12g"] cons ["%.13g"] cons ["%.14g"]
+    cons ["%.15g"] cons ["%.16g"] cons ["%.17g"] nil];
+\shortest-of [x -> #match {
+    nil ["%.17g" x]
+  | cons [f t -> \s call f x; str-f64 s; \found; \y; if = y x [s] [shortest-of x t]]}];
+\plain-digits [s i ->
+    if < i s.length [if or (is-digit s.char-at i) = 45 s.char-at i [plain-digits s + i 1] [#f]] [#t]];
+\shortest [x ->
+    if not = x x ["nan"] [\s shortest-of x short-formats; if plain-digits s 0 [cat s ".0"] [s]]];
 #; "a value as the machine shows it in a message"
 \x-has-char [c s i -> if < i s.length [if = c s.char-at i [#t] [x-has-char c s + i 1]] [#f]];
 \x-quoted-from [s q i acc ->
@@ -5440,6 +5693,8 @@
 \x-shown [v p -> #match {
     v-none ["None"]
   | v-int ["%d"]
+  | v-nat ["%d"]
+  | v-flt [x -> shortest x]
   | v-str [s -> x-quoted s]
   | v-quot [q -> "<quotation>"]
   | v-clos [q e -> "<closure>"]
@@ -5471,34 +5726,119 @@
     \fill - width + sign.length body.length;
     if left ["%s%s%s" sign body x-rep " " fill]
     [if zeros ["%s%s%s" sign (x-rep "0" fill) body] ["%s%s%s" (x-rep " " fill) sign body]]];
+#; "A number with a fraction, written out (format.rs, float).  The host's
+    own %e with 800 digits has every digit that an f64 has, so the digits
+    that a directive asks for are those rounded here, exactly as the
+    machine rounds them: to the nearest, and to the even one of two that
+    are as near.
+
+    The digits of such a text (the first, and those after the dot), and
+    its exponent."
+\x-exact [a ->
+    \s "%.800e" a;
+    \e char-from 101 s 0;
+    \power to-num s (+ e 2) 0;
+    ("%s%s" (s.slice 0 1) s.slice 2 e) if = 45 s.char-at + e 1 [- 0 power] [power]];
+#; "are the digits from i on all zeros?"
+\x-zeros [s i -> if < i s.length [if = 48 s.char-at i [x-zeros s + i 1] [#f]] [#t]];
+#; "the digits with one added at the end: all nines become a one and
+    zeros, one digit more"
+\x-bump [s i ->
+    if < i 0 [cat "1" s] [
+        \c s.char-at i;
+        if = c 57 [x-bump ("%s0%s" (s.slice 0 i) s.slice (+ i 1) s.length) - i 1]
+                  ["%s%c%s" (s.slice 0 i) (+ c 1) s.slice (+ i 1) s.length]]];
+#; "The first k of the digits, rounded: k digits, or one more if they were
+    all nines and went up.  (k is not below 0; past the digits there are
+    zeros.)"
+\x-rounded [ds k ->
+    if not < k ds.length [cat ds x-rep "0" - k ds.length] [
+        \kept ds.slice 0 k;
+        \next ds.char-at k;
+        \up if > next 53 [#t] [if < next 53 [#f]
+            [if x-zeros ds + k 1 [if = k 0 [#f] [= 1 % (ds.char-at - k 1) 2]] [#t]]];
+        if up [x-bump kept - k 1] [kept]]];
+#; "as %f writes a number that is not below zero, with prec digits after
+    the dot"
+\x-fixed [ds power prec ->
+    \k + power + 1 prec;
+    \whole if < k 0 [""] [x-rounded ds k];
+    \all cat (x-rep "0" - (+ prec 1) whole.length) whole;
+    \n all.length;
+    if = prec 0 [all] ["%s.%s" (all.slice 0 - n prec) all.slice (- n prec) n]];
+#; "as %e writes it, with prec digits after the dot; and the exponent"
+\x-expo [ds power prec ->
+    \r x-rounded ds + prec 1;
+    \p if > r.length + prec 1 [+ power 1] [power];
+    \mag if < p 0 [- 0 p] [p];
+    ("%s%s%se%s%02d" (r.slice 0 1) (if = prec 0 [""] ["."]) (r.slice 1 + prec 1) (if < p 0 ["-"] ["+"]) mag) p];
+#; "without the zeros at the end of the digits after a dot, and the dot if
+    none are left (e: where the exponent begins, or the end)"
+\x-trim [s e -> if = 48 s.char-at - e 1 [x-trim s - e 1] [if = 46 s.char-at - e 1 [- e 1] [e]]];
+\x-float [x c left zero plus space alt width prec ->
+    if not = x x [x-pad (if plus ["+"] [if space [" "] [""]]) "nan" #f left width] [
+        \negative > (f64-bits x) 9223372036854775807;
+        \sign if negative ["-"] [if plus ["+"] [if space [" "] [""]]];
+        if not = (- x x) - x x [x-pad sign "inf" #f left width] [
+            x-exact if negative [- 0.0 x] [x]; \ds; \power;
+            \p if < prec 0 [6] [prec];
+            \body if = c 102 [x-fixed ds power p]
+                [if = c 101 [x-expo ds power p; \text; \e; text] [
+                    #; "as many digits that count as the precision says: with an
+                        exponent if that is less than -4 or not less than their
+                        number, and without the zeros at the end"
+                    \count if < p 1 [1] [p];
+                    x-expo ds power - count 1; \with; \e;
+                    \long if or < e -4 not < e count [with] [x-fixed ds power - (- count 1) e];
+                    if (if alt [#t] [< (char-from 46 long 0) 0]) [long] [
+                        \at char-from 101 long 0;
+                        \end if < at 0 [long.length] [at];
+                        cat (long.slice 0 x-trim long end) long.slice end long.length]]];
+            \dotted if (if alt [< (char-from 46 body 0) 0] [#f]) [
+                \at char-from 101 body 0;
+                \end if < at 0 [body.length] [at];
+                "%s.%s" (body.slice 0 end) body.slice end body.length] [body];
+            x-pad sign dotted zero left width]]];
+#; "an integer, whose digits in the base of the conversion are raw (those
+    of what it is above or below zero): negative, none if it is zero"
+\x-whole [raw negative none c left zero plus space alt width prec ->
+    \sign if = c 120 [if and alt not none ["0x"] [""]]
+          [if = c 88 [if and alt not none ["0X"] [""]]
+          [if = c 111 [if alt ["0"] [""]]
+          [if negative ["-"] [if plus ["+"] [if space [" "] [""]]]]]];
+    \digits if < prec 0 [raw] [
+        \some-digits if and = prec 0 none [""] [raw];
+        cat (x-rep "0" - prec some-digits.length) some-digits];
+    \zeros and zero < prec 0;
+    if and = sign "0" starts-with 48 digits
+        [x-pad "" digits zeros left width]
+        [x-pad sign digits zeros left width]];
 #; "what a directive makes of its argument: c is the conversion, and prec
     the precision, which is below 0 if none is given"
 \x-conv [v c left zero plus space alt width prec ->
     if = c 115 [
         \s x-str v;
         x-pad "" (if < prec 0 [s] [s.slice 0 min prec s.length]) #f left width
-    ] [
-        \n x-num v;
-        if = c 99 [
-            if or < n 0 or > n 1114111 and > n 55295 < n 57344
-                [x-stop "%%c: %d is not a character" n]
-                [x-pad "" ("%c" n) #f left width]
-        ] [
-            \sign if = c 120 [if and alt not = n 0 ["0x"] [""]]
-                  [if = c 88 [if and alt not = n 0 ["0X"] [""]]
-                  [if = c 111 [if alt ["0"] [""]]
-                  [if < n 0 ["-"] [if plus ["+"] [if space [" "] [""]]]]]];
-            \raw if = c 120 ["%x" n]
-                 [if = c 88 ["%X" n]
-                 [if = c 111 ["%o" n]
-                 [if < n 0 [("%d" n).slice 1 ("%d" n).length] ["%d" n]]]];
-            \digits if < prec 0 [raw] [
-                \some-digits if and = prec 0 = n 0 [""] [raw];
-                cat (x-rep "0" - prec some-digits.length) some-digits];
-            \zeros and zero < prec 0;
-            if and = sign "0" starts-with 48 digits
-                [x-pad "" digits zeros left width]
-                [x-pad sign digits zeros left width]]]];
+    ] [if or = c 102 or = c 101 = c 103 [x-float (x-flt v) c left zero plus space alt width prec]
+    [#match {
+        v-nat [n ->
+            if = c 99 [
+                if or > n 1114111 and > n 55295 < n 57344
+                    [x-stop "%%c: %d is not a character" n]
+                    [x-pad "" ("%c" n) #f left width]
+            ] [x-whole (if = c 120 ["%x" n] [if = c 88 ["%X" n] [if = c 111 ["%o" n] ["%d" n]]])
+                #f (= n 0) c left zero plus space alt width prec]]
+      | #else [x ->
+            \n x-num v;
+            if = c 99 [
+                if or < n 0 or > n 1114111 and > n 55295 < n 57344
+                    [x-stop "%%c: %d is not a character" n]
+                    [x-pad "" ("%c" n) #f left width]
+            ] [x-whole (if = c 120 ["%x" n]
+                       [if = c 88 ["%X" n]
+                       [if = c 111 ["%o" n]
+                       [if < n 0 [("%d" n).slice 1 ("%d" n).length] ["%d" n]]]])
+                (< n 0) (= n 0) c left zero plus space alt width prec]]} v]]];
 #; "the text of a format whose arguments are on the stack, and the stack
     without them"
 \x-fmt [s n i seg text stack ->
@@ -5557,7 +5897,7 @@
     "slice" o-slice  "mark" o-mark  "tup" o-tup  "vec" o-vec  "map" o-map  "at" o-at  "key" o-key
     "has" o-has  "put" o-put  "size" o-size  "iter" o-iter  "done" o-done  "next" o-next
     "args" o-args  "exit" o-exit  "file" o-file  "keep" o-keep  "kept" o-kept  "native" o-native
-    "fit" o-fit  "to" o-to}];
+    "fit" o-fit  "to" o-to  "flt" o-flt}];
 \x-decode [ops -> #match {
     nil [nil]
   | cons [i t -> #match {ins [d op a1 a2 ->
@@ -5572,6 +5912,8 @@
 \x-arg [a regs eid m -> #match {
     a-none [v-none]
   | a-num [n -> v-int n]
+  | a-nat [n -> v-nat n]
+  | a-flt [n -> v-flt bits-f64 n]
   | a-str [s -> v-str s]
   | a-reg [n -> get-or n v-none regs]
   | a-disp [links n ->
@@ -5702,18 +6044,20 @@
       | #else [v -> x-bad]} v1]
   | o-jz [x-run (if = v1 v-int 0 [x-skip (x-num v2) code] [code]) regs eid stack m p]
   | o-jmp [x-run (x-skip (x-num v1) code) regs eid stack m p]
-  | o-add [x-out d (v-int x-add (x-num v1) x-num v2) code regs eid stack m p]
-  | o-fit [x-out d (v-int x-fit (x-num v1) (x-num v2) #f) code regs eid stack m p]
-  | o-to [x-out d (v-int x-fit (x-num v1) (x-num v2) #t) code regs eid stack m p]
-  | o-sub [x-out d (v-int x-sub (x-num v1) x-num v2) code regs eid stack m p]
-  | o-mul [x-out d (v-int x-mul (x-num v1) x-num v2) code regs eid stack m p]
-  | o-div [x-divmod (x-num v1) (x-num v2); \q; \r; x-out d (v-int q) code regs eid stack m p]
-  | o-mod [x-divmod (x-num v1) (x-num v2); \q; \r; x-out d (v-int r) code regs eid stack m p]
+  | o-add [x-out d (x-arith 0 v1 v2) code regs eid stack m p]
+  | o-fit [x-out d (x-fit v1 (x-num v2) #f) code regs eid stack m p]
+  | o-to [x-out d (x-fit v1 (x-num v2) #t) code regs eid stack m p]
+  | o-sub [x-out d (x-arith 1 v1 v2) code regs eid stack m p]
+  | o-mul [x-out d (x-arith 2 v1 v2) code regs eid stack m p]
+  | o-div [x-out d (x-arith 3 v1 v2) code regs eid stack m p]
+  | o-mod [x-out d (x-arith 4 v1 v2) code regs eid stack m p]
+  | o-flt [
+        str-f64 x-str v1; \found; \x;
+        x-run code regs eid (cons (x-truth found) cons (v-flt x) stack) m p]
   | o-dmod [
-        x-divmod (x-num v1) (x-num v2); \q; \r;
-        x-run code regs eid (cons (v-int q) cons (v-int r) stack) m p]
-  | o-lt [x-out d (x-truth < (x-num v1) x-num v2) code regs eid stack m p]
-  | o-gt [x-out d (x-truth > (x-num v1) x-num v2) code regs eid stack m p]
+        x-run code regs eid (cons (x-arith 3 v1 v2) cons (x-arith 4 v1 v2) stack) m p]
+  | o-lt [x-out d (x-truth x-less v1 v2) code regs eid stack m p]
+  | o-gt [x-out d (x-truth x-less v2 v1) code regs eid stack m p]
   | o-eq [x-out d (x-truth = (x-bare v1) x-bare v2) code regs eid stack m p]
   | o-not [x-out d (x-truth = v1 v-int 0) code regs eid stack m p]
   | o-and [x-out d (x-truth and (x-true v1) x-true v2) code regs eid stack m p]
@@ -5863,6 +6207,8 @@
 \x-ref [v st envs -> #match {
     v-none ["-" st]
   | v-int [n -> ("#%d" n) st]
+  | v-nat [n -> ("#%du" n) st]
+  | v-flt [x -> ("#f%016x" f64-bits x) st]
   | v-str [s -> ("\"%s" base64 s) st]
   | #else [x -> #match {
         some [n -> ("@%d" n) st]
@@ -6061,7 +6407,7 @@
         "mov" "add" "sub" "mul" "div" "mod" "lt" "gt" "eq" "not" "dmod" "clos" "print" "pop"
         "and" "or" "fmt" "new" "get" "fld" "read" "file" "len" "char" "fail" "slice" "mark"
         "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"
-        "keep" "kept" "native" "fit" "to"];
+        "keep" "kept" "native" "fit" "to" "flt"];
     ll-inline];
 \ll-declare [c ->
     if done c [] [
@@ -6604,6 +6950,9 @@
 \ll-arg [q i p -> #match {
     a-none ["null"]
   | a-num [n -> print "  store %%V { i64 1, i64 %d, i64 0 }, ptr %%k%d" n p; "%%k%d" p]
+    #; "(the two kinds of number that are not the first)"
+  | a-nat [n -> print "  store %%V { i64 9, i64 %d, i64 0 }, ptr %%k%d" n p; "%%k%d" p]
+  | a-flt [n -> print "  store %%V { i64 10, i64 %d, i64 0 }, ptr %%k%d" n p; "%%k%d" p]
   | a-str [s -> print "  call void @parles_text(ptr @s%d.%d.%d)" q i p; "@s%d.%d.%d" q i p]
   | a-reg [n -> print "  %s = getelementptr %%V, ptr %%r, i64 %d" (ll-name p i) n; ll-name p i]
   | a-disp [links n ->

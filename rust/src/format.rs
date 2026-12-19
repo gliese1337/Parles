@@ -13,12 +13,26 @@
 //! | `o`        | i64      | octal (likewise)                         |
 //! | `c`        | i64      | the character with that code point       |
 //! | `s`        | str      | the string                               |
+//! | `f`        | f64      | decimal, with a fraction                 |
+//! | `e`        | f64      | decimal, with a fraction and an exponent |
+//! | `g`        | f64      | whichever of the two is shorter          |
+//!
+//! (For `i64` read any integer type, and for `f64` either type of number
+//! with a fraction.)
 //!
 //! and `%%` for a percent sign.  The flags are `-` (pad on the right), `0`
 //! (pad numbers with zeros), `+` and space (sign of a positive `d`), and `#`
-//! (`0x`, `0X` or `0` before `x`, `X` or `o`).  The precision is the least
-//! number of digits of a number or the greatest number of characters of a
-//! string.  `*` is not supported.
+//! (`0x`, `0X` or `0` before `x`, `X` or `o`; a dot in `f`, `e` and `g`
+//! even with no digits after it, and the zeros that `g` leaves out).  The
+//! precision is the least number of digits of an integer, the greatest
+//! number of characters of a string, the number of digits after the dot of
+//! `f` and `e` (6 if it is not written), and the number of digits that
+//! count of `g` (6 likewise).  `*` is not supported.
+//!
+//! `f`, `e` and `g` write what C's `printf` writes: the digits are those of
+//! the number itself, rounded to the nearest at the last one (so `%.17g`
+//! writes an `f64`, and `%.9g` an `f32`, so that it can be read back),
+//! `inf` and `nan` for what is no number.
 //!
 //! The compiler reads a format to find the type of the literal; the virtual
 //! machine reads it to do the formatting.
@@ -31,12 +45,18 @@ pub enum Conv {
     Oct,
     Char,
     Str,
+    Fixed,
+    Exp,
+    General,
 }
 
 /// The type of the argument a directive takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgType {
+    /// an integer
     Num,
+    /// a number with a fraction
+    Float,
     Str,
 }
 
@@ -65,6 +85,7 @@ impl Spec {
     pub fn arg(&self) -> ArgType {
         match self.conv {
             Conv::Str => ArgType::Str,
+            Conv::Fixed | Conv::Exp | Conv::General => ArgType::Float,
             _ => ArgType::Num,
         }
     }
@@ -81,8 +102,65 @@ impl Spec {
         }
     }
 
-    /// Formats a number.
+    /// Formats an integer.
     pub fn num(&self, n: i64) -> Result<String, String> {
+        self.whole(n as i128)
+    }
+
+    /// Formats a `u64`.
+    pub fn nat(&self, n: u64) -> Result<String, String> {
+        self.whole(n as i128)
+    }
+
+    /// Formats a number with a fraction.
+    pub fn float(&self, x: f64) -> String {
+        let sign = match () {
+            // (what is no number has no sign of its own)
+            _ if x.is_sign_negative() && !x.is_nan() => "-",
+            _ if self.plus => "+",
+            _ if self.space => " ",
+            _ => "",
+        };
+        if !x.is_finite() {
+            return self.pad(sign, if x.is_nan() { "nan" } else { "inf" }, false);
+        }
+        let x = x.abs();
+        let precision = self.precision.unwrap_or(6);
+        let mut body = match self.conv {
+            Conv::Fixed => format!("{:.*}", precision, x),
+            Conv::Exp => exponent(x, precision).0,
+            _ => {
+                // as many digits that count as the precision says: with an
+                // exponent if that is less than -4 or not less than their
+                // number, and without the zeros at the end
+                let count = precision.max(1);
+                let (with, power) = exponent(x, count - 1);
+                let mut body = if power < -4 || power >= count as i64 {
+                    with
+                } else {
+                    format!("{:.*}", (count as i64 - 1 - power) as usize, x)
+                };
+                if !self.alt && body.contains('.') {
+                    let (digits, rest) = match body.find('e') {
+                        Some(at) => body.split_at(at),
+                        None => (body.as_str(), ""),
+                    };
+                    body = format!("{}{}", digits.trim_end_matches('0').trim_end_matches('.'), rest);
+                }
+                body
+            }
+        };
+        if self.alt && !body.contains('.') {
+            // (a dot even where no digit follows it)
+            let at = body.find('e').unwrap_or(body.len());
+            body.insert(at, '.');
+        }
+        self.pad(sign, &body, self.zero)
+    }
+
+    /// Formats an integer of 64 bits, with or without a sign.
+    fn whole(&self, n: i128) -> Result<String, String> {
+        let bits = n as u64;
         let (sign, mut digits) = match self.conv {
             Conv::Dec => {
                 let sign = match () {
@@ -93,9 +171,9 @@ impl Spec {
                 };
                 (sign, n.unsigned_abs().to_string())
             }
-            Conv::Hex => (if self.alt && n != 0 { "0x" } else { "" }, format!("{:x}", n)),
-            Conv::UpperHex => (if self.alt && n != 0 { "0X" } else { "" }, format!("{:X}", n)),
-            Conv::Oct => (if self.alt { "0" } else { "" }, format!("{:o}", n)),
+            Conv::Hex => (if self.alt && n != 0 { "0x" } else { "" }, format!("{:x}", bits)),
+            Conv::UpperHex => (if self.alt && n != 0 { "0X" } else { "" }, format!("{:X}", bits)),
+            Conv::Oct => (if self.alt { "0" } else { "" }, format!("{:o}", bits)),
             Conv::Char => {
                 let c = u32::try_from(n)
                     .ok()
@@ -104,6 +182,9 @@ impl Spec {
                 return Ok(self.pad("", &c.to_string(), false));
             }
             Conv::Str => return Err("%s: expected a string".to_string()),
+            Conv::Fixed | Conv::Exp | Conv::General => {
+                return Err("expected a number with a fraction to format".to_string())
+            }
         };
         if let Some(precision) = self.precision {
             if precision == 0 && n == 0 {
@@ -128,6 +209,34 @@ impl Spec {
             }
             None => self.pad("", s, false),
         }
+    }
+}
+
+/// A number that is not negative with one digit before the dot,
+/// `precision` digits after it and an exponent of at least two digits, as
+/// `%e` writes it; and the exponent.
+fn exponent(x: f64, precision: usize) -> (String, i64) {
+    let text = format!("{:.*e}", precision, x);
+    let (digits, power) = text.split_once('e').expect("an exponent");
+    let power: i64 = power.parse().expect("a number");
+    (format!("{}e{}{:02}", digits, if power < 0 { '-' } else { '+' }, power.abs()), power)
+}
+
+/// A number with a fraction as `%g` writes it: what is said of one when
+/// the program is stopped.
+pub fn general(x: f64) -> String {
+    match &parse("%g").expect("a format")[..] {
+        [Piece::Arg(spec)] => spec.float(x),
+        _ => unreachable!("one directive"),
+    }
+}
+
+/// A number with a fraction as `%.Ng` writes it, with so many digits that
+/// count.
+pub fn precise(x: f64, digits: usize) -> String {
+    match &parse(&format!("%.{}g", digits)).expect("a format")[..] {
+        [Piece::Arg(spec)] => spec.float(x),
+        _ => unreachable!("one directive"),
     }
 }
 
@@ -199,10 +308,13 @@ pub fn parse(format: &str) -> Result<Vec<Piece>, String> {
             Some('o') => Conv::Oct,
             Some('c') => Conv::Char,
             Some('s') => Conv::Str,
+            Some('f') => Conv::Fixed,
+            Some('e') => Conv::Exp,
+            Some('g') => Conv::General,
             Some(_) => {
                 let directive: String = chars[start..i].iter().collect();
                 return Err(format!(
-                    "Unknown format directive '{}' (the conversions are d i x X o c s; \
+                    "Unknown format directive '{}' (the conversions are d i x X o c s f e g; \
                      write %% for a percent sign)",
                     directive
                 ));
@@ -286,6 +398,58 @@ mod tests {
     }
 
     #[test]
+    fn numbers_with_a_fraction_as_c_prints_them() {
+        let nan = f64::NAN;
+        let inf = f64::INFINITY;
+        for (format, x, want) in [
+            ("%f", 1.5, "1.500000"),
+            ("%.2f", 2.675, "2.67"),
+            ("%.0f", 0.5, "0"),
+            ("%.0f", 1.5, "2"),
+            ("%.0f", 2.5, "2"),
+            ("%#.0f", 2.0, "2."),
+            ("%8.3f", -3.14159, "  -3.142"),
+            ("%-8.3f", 3.14159, "3.142   "),
+            ("%08.3f", -3.14159, "-003.142"),
+            ("%+.1f", 2.0, "+2.0"),
+            ("% .1f", 2.0, " 2.0"),
+            ("%.3f", 1e22, "10000000000000000000000.000"),
+            ("%.20f", 0.1, "0.10000000000000000555"),
+            ("%f", -0.0, "-0.000000"),
+            ("%e", 1234.5678, "1.234568e+03"),
+            ("%.0e", 5e-324, "5e-324"),
+            ("%#.0e", 5.0, "5.e+00"),
+            ("%.2e", 9.995, "9.99e+00"),
+            ("%.2e", 9.996, "1.00e+01"),
+            ("%e", 0.0, "0.000000e+00"),
+            ("%.3e", 1e100, "1.000e+100"),
+            ("%g", 100000.0, "100000"),
+            ("%g", 1000000.0, "1e+06"),
+            ("%g", 0.0001, "0.0001"),
+            ("%g", 0.00001, "1e-05"),
+            ("%g", 0.1, "0.1"),
+            ("%g", 0.0, "0"),
+            ("%#g", 1.5, "1.50000"),
+            ("%.3g", 1234.5, "1.23e+03"),
+            ("%.0g", 2.5, "2"),
+            ("%.17g", 0.1, "0.10000000000000001"),
+            ("%.9g", 0.1f32 as f64, "0.100000001"),
+            ("%10g", 1.5, "       1.5"),
+            ("%g", inf, "inf"),
+            ("%f", -inf, "-inf"),
+            ("%+g", inf, "+inf"),
+            ("%06g", inf, "   inf"),
+            ("%e", nan, "nan"),
+            ("%e", -nan, "nan"),
+            ("%+5g", nan, " +nan"),
+        ] {
+            assert_eq!(one(format).float(x), want, "{} of {}", format, x);
+        }
+        assert_eq!(general(1e300), "1e+300");
+        assert_eq!(precise(1.0 / 3.0, 3), "0.333");
+    }
+
+    #[test]
     fn strings_as_c_prints_them() {
         for (format, s, want) in [
             ("%s", "abc", "abc"),
@@ -307,6 +471,7 @@ mod tests {
         assert_eq!(parse("").unwrap(), vec![]);
         let p = parse("%s is %d%%").unwrap();
         assert_eq!(args(&p), vec![ArgType::Str, ArgType::Num]);
+        assert_eq!(args(&parse("%5.2f%e%g").unwrap()), vec![ArgType::Float; 3]);
         assert_eq!(p.len(), 4);
         for bad in ["%", "50% but", "%q", "%*d", "%5", "%99999d", "%.99999s"] {
             assert!(parse(bad).is_err(), "{}", bad);

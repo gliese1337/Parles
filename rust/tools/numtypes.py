@@ -13,7 +13,7 @@ name of a field.  Nothing else of the text changes, so a program with no written
 its own conversion."""
 import re, sys
 
-TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|#;|#[\[({]|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+', re.S)
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|#;|#[\[({]|[-+]?\d[\d_]*\.\d[^\s\[\]{}()\\!|:;."]*|[\[\]{}()\\!|:;.]|[^\s\[\]{}()\\!|:;."]+', re.S)
 OLD, NEW = 'num', 'i64'
 
 def tokens(src):

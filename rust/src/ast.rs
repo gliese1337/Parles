@@ -14,6 +14,11 @@ pub struct Word {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lit {
     Num(i64),
+    /// A number that only `u64` has, or one of that type (the type checker
+    /// says which numbers are: `set_types`).
+    Nat(u64),
+    /// A number with a fraction, as the 64 bits of an `f64`.
+    Float(u64),
     Str(String),
     /// A string with printf directives (see format.rs).  It is not a value
     /// but code: it takes one argument for each directive and leaves the

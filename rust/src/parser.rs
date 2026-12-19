@@ -25,7 +25,7 @@ use crate::ast::{
 use crate::data::{builtin_app, BUILTIN_TYPES, RESERVED};
 use crate::modules::{self, Loader, Mark, Scoped, Tag, SEP};
 use crate::format::{self, Piece};
-use crate::types::{FuncType, Kind, StackType, Type, VarSet};
+use crate::types::{article, FuncType, Kind, StackType, Type, VarSet, FLOATS, NUMBERS};
 use crate::Error;
 use std::fmt;
 
@@ -39,6 +39,10 @@ fn syntax<T>(msg: impl Into<String>) -> Result<T> {
 pub(crate) enum Tok {
     ArgArrow,
     Number(i64),
+    /// A number that is not just an integer of 64 signed bits: one that is
+    /// larger, one with a fraction, one with the name of its type after it
+    /// (`42u8`, `1.5f32`).  The last is the word as it was written.
+    Literal(Lit, Option<&'static str>, String),
     Word(String),
     Str(String),
     OpenQuote,
@@ -75,6 +79,7 @@ impl fmt::Display for Tok {
         match self {
             Tok::ArgArrow => write!(f, "->"),
             Tok::Number(n) => write!(f, "{}", n),
+            Tok::Literal(_, _, text) => write!(f, "{}", text),
             Tok::Word(w) => write!(f, "{}", w),
             Tok::Str(s) => write!(f, "{}", s),
             Tok::OpenQuote => write!(f, "["),
@@ -100,26 +105,65 @@ impl fmt::Display for Tok {
     }
 }
 
-/// An integer literal: an optional sign, then digits, which may be separated
-/// by single underscores.  `None` if the word is not a number at all.
-fn integer(wrd: &str) -> Option<Tok> {
-    let (sign, digits) = match wrd.as_bytes().first() {
+/// Digits, which may be separated by single underscores?
+fn digits(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        && !text.starts_with('_')
+        && !text.ends_with('_')
+        && !text.contains("__")
+}
+
+/// A number: an optional sign, then digits, which may be separated by
+/// single underscores; then, for a number with a fraction, a dot and digits,
+/// or `e`, an optional sign and digits, or both (`1.5`, `1e9`, `2.5e-3`);
+/// then, if its type is said, the name of a number type (`42u8`, `1.5f32`,
+/// `1f64`).  `None` if the word is not a number at all.
+fn number(wrd: &str) -> Option<Tok> {
+    let (sign, rest) = match wrd.as_bytes().first() {
         Some(b'-') => ("-", &wrd[1..]),
         Some(b'+') => ("", &wrd[1..]),
         _ => ("", wrd),
     };
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-        || digits.starts_with('_')
-        || digits.ends_with('_')
-        || digits.contains("__")
-    {
+    if !rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
         return None;
     }
-    let text: String = sign.chars().chain(digits.chars().filter(|c| *c != '_')).collect();
-    Some(match text.parse::<i64>() {
-        Ok(n) => Tok::Number(n),
-        Err(_) => Tok::Bad(format!("Number out of range: {}", wrd)),
+    // the name of a type at the end
+    let suffix = NUMBERS.iter().copied().find(|ty| rest.ends_with(ty));
+    let body = &rest[..rest.len() - suffix.map_or(0, str::len)];
+    // the whole part, the fraction and the exponent
+    let (mantissa, exponent) = match body.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (body, None),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (mantissa, None),
+    };
+    let power = exponent.map(|e| e.strip_prefix(['-', '+']).unwrap_or(e));
+    if !digits(whole) || !fraction.map_or(true, digits) || !power.map_or(true, digits) {
+        return None;
+    }
+    let plain = |text: &str| -> String { text.chars().filter(|c| *c != '_').collect() };
+    let float = fraction.is_some() || exponent.is_some() || suffix.is_some_and(|ty| FLOATS.contains(&ty));
+    if float {
+        if suffix.is_some_and(|ty| !FLOATS.contains(&ty)) {
+            return Some(Tok::Bad(format!("A number with a fraction cannot be {}: {}", article(suffix?), wrd)));
+        }
+        // (the nearest number that there is: one too large to be any is
+        // infinite)
+        let text = format!("{}{}", sign, plain(body));
+        return Some(match text.parse::<f64>() {
+            Ok(x) => Tok::Literal(Lit::Float(x.to_bits()), suffix, wrd.to_string()),
+            Err(_) => Tok::Bad(format!("Not a number: {}", wrd)),
+        });
+    }
+    let text = format!("{}{}", sign, plain(whole));
+    Some(match (text.parse::<i64>(), text.parse::<u64>(), suffix) {
+        (Ok(n), _, None) => Tok::Number(n),
+        (Ok(n), _, _) => Tok::Literal(Lit::Num(n), suffix, wrd.to_string()),
+        (_, Ok(n), _) => Tok::Literal(Lit::Nat(n), suffix, wrd.to_string()),
+        _ => Tok::Bad(format!("Number out of range: {}", wrd)),
     })
 }
 
@@ -131,7 +175,7 @@ fn checkword(wrd: &str) -> Tok {
     if wrd == "∀" {
         return Tok::Word("forall".to_string());
     }
-    integer(wrd).unwrap_or_else(|| Tok::Word(wrd.to_string()))
+    number(wrd).unwrap_or_else(|| Tok::Word(wrd.to_string()))
 }
 
 /// The character an escape sequence in a string stands for.
@@ -145,6 +189,11 @@ fn escape(c: char) -> Option<char> {
         '"' => '"',
         _ => return None,
     })
+}
+
+/// Can a dot and digits after the word make it a number with a fraction?
+fn whole(wrd: &str) -> bool {
+    digits(wrd.strip_prefix(['-', '+']).unwrap_or(wrd))
 }
 
 /// Can the character be part of a word?
@@ -218,6 +267,9 @@ pub(crate) fn tokenize(chars: &str) -> Vec<Tok> {
             }
             ';' => Some(Tok::Seq),
             '|' => Some(Tok::Pipe),
+            // a dot between digits is part of a number, if what is before
+            // it can be the start of one: `1.5`, but `v.at 0` and `5.neg`
+            '.' if all.get(at + 1).is_some_and(|c| c.is_ascii_digit()) && whole(&wrd) => None,
             '.' => Some(Tok::Method),
             '\\' => Some(Tok::Lambda),
             // `λ` where a word would begin is another way to write `\`;
@@ -363,7 +415,7 @@ fn skip_node(toks: &[Tok], i: usize) -> std::result::Result<usize, String> {
             }
             _ => return Ok(i + 1),
         },
-        Some(Tok::Word(_) | Tok::Number(_) | Tok::Str(_) | Tok::Bad(_)) => i + 1,
+        Some(Tok::Word(_) | Tok::Number(_) | Tok::Literal(..) | Tok::Str(_) | Tok::Bad(_)) => i + 1,
         // an operator goes alone: what it applied to stays
         Some(
             Tok::Seq | Tok::Pipe | Tok::Method | Tok::Lambda | Tok::Bind | Tok::Type | Tok::ArgArrow,
@@ -1361,6 +1413,9 @@ impl Parser {
                 Tok::Number(n) => line
                     .items
                     .push(Node::Literal(Literal { val: Lit::Num(n), ty: None })),
+                Tok::Literal(val, suffix, _) => {
+                    line.items.push(Node::Literal(Literal { val, ty: suffix.map(Type::atom) }))
+                }
                 Tok::Str(s) => line.items.push(string(&s)?),
                 Tok::OpenQuote
                 | Tok::OpenParen
@@ -1390,7 +1445,7 @@ impl Parser {
                             w.ty = Some(ty);
                             line.items.push(Node::Word(w));
                         }
-                        Some(Node::Literal(mut l)) => {
+                        Some(Node::Literal(mut l)) if l.ty.is_none() => {
                             l.ty = Some(ty);
                             line.items.push(Node::Literal(l));
                         }

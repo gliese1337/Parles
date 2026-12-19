@@ -25,8 +25,8 @@ fn offset(n: i64) -> Arg {
 }
 
 /// The words of arithmetic whose result may not fit the type of what they
-/// are given: the type checker says which type that is (`+:u8`) where it
-/// is not the machine's own.
+/// are given: the type checker says which type that is (`+:u8`, `*:f32`)
+/// where it is not one of the machine's own (`types::narrow`).
 pub const ARITHMETIC: [&str; 6] = ["+", "-", "*", "/", "%", "/%"];
 
 /// The instructions a built-in word expands to, if `name` is one.
@@ -49,8 +49,14 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
             vec![pop(Dest::Reg(0)), pop(Dest::Reg(1)), Instr::new(Dest::Reg(0), op, Arg::Reg(0), Arg::Reg(1)), fit]
         });
     }
-    // the name of an integer type is the word that converts to it
-    if let Some(code) = crate::types::code_of(name) {
+    // the name of a number type is the word that converts to it, and the
+    // bits of a number are had as a conversion is
+    let to = match name {
+        "f64-bits" => Some(crate::types::BITS),
+        "bits-f64" => Some(crate::types::UNBITS),
+        _ => crate::types::code_of(name),
+    };
+    if let Some(code) = to {
         return Some(vec![pop(Dest::Reg(0)), Instr::new(Dest::Stack, Op::To, Arg::Reg(0), offset(code))]);
     }
     Some(match name {
@@ -100,6 +106,8 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
         "read" => vec![Instr::new(Dest::Stack, Op::Read, Arg::Unused, Arg::Unused)],
         "read-file" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::File, 0)],
         "length" => vec![pop(Dest::Reg(0)), unary(Dest::Stack, Op::Len, 0)],
+        // the instruction leaves the number and whether it is one itself
+        "str-f64" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Flt, 0)],
         "char-at" => binary(Dest::Stack, Op::Char),
         "fail" => vec![pop(Dest::Reg(0)), unary(Dest::None, Op::Fail, 0)],
         "capture" => vec![Instr::new(Dest::None, Op::Keep, Arg::Unused, Arg::Unused)],
@@ -168,6 +176,7 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
     // name of the variable says that it is a number's: `types::kind_of`)
     let any = || Type::var("%n");
     let integer = || Type::var("$n");
+    let to = |ty: &str| func("a", vec![any()], "a", vec![Type::atom(ty)]);
     let arith = || func("a", vec![any(), any()], "a", vec![any()]);
     let compare = || func("a", vec![any(), any()], "a", vec![boolean()]);
     let branch = || Type::func(func("a", vec![], "b", vec![]));
@@ -182,13 +191,21 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("%", arith()),
         ("/%", func("a", vec![integer(), integer()], "a", vec![integer(), integer()])),
         // the name of a number type converts a number of any type to it
-        ("i8", func("a", vec![integer()], "a", vec![Type::atom("i8")])),
-        ("i16", func("a", vec![integer()], "a", vec![Type::atom("i16")])),
-        ("i32", func("a", vec![integer()], "a", vec![Type::atom("i32")])),
-        ("i64", func("a", vec![integer()], "a", vec![Type::atom("i64")])),
-        ("u8", func("a", vec![integer()], "a", vec![Type::atom("u8")])),
-        ("u16", func("a", vec![integer()], "a", vec![Type::atom("u16")])),
-        ("u32", func("a", vec![integer()], "a", vec![Type::atom("u32")])),
+        ("i8", to("i8")),
+        ("i16", to("i16")),
+        ("i32", to("i32")),
+        ("i64", to("i64")),
+        ("u8", to("u8")),
+        ("u16", to("u16")),
+        ("u32", to("u32")),
+        ("u64", to("u64")),
+        ("f32", to("f32")),
+        ("f64", to("f64")),
+        // the number that a string is written as, under whether it is one;
+        // the 64 bits of a number, and the number of 64 bits
+        ("str-f64", func("a", vec![Type::atom("str")], "a", vec![Type::atom("f64"), boolean()])),
+        ("f64-bits", func("a", vec![Type::atom("f64")], "a", vec![Type::atom("u64")])),
+        ("bits-f64", func("a", vec![Type::atom("u64")], "a", vec![Type::atom("f64")])),
         ("<", compare()),
         (">", compare()),
         // any two values of one type can be compared

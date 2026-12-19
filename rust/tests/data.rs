@@ -210,6 +210,42 @@ fn cases() -> Vec<(String, Want)> {
         (p(&[], r##"\x -129 : i8; \y 70000 : i16; 1"##), Fails("Type error: The number -129 is not an i8: -128 to 127")),
         (p(&[], r##"+ (1 : u8) (2 : i8)"##), Fails("Type error: Cannot unify i8 with u8")),
         (p(&[], r##"\double [x -> + x x]; double (5 : u8); double (7 : i16)"##), Fails("Type error: Cannot unify i16 with u8")),
+        // u64, and the types of numbers with a fraction
+        (p(&[], r##"\x 18446744073709551615; x"##), Fails("Type error: The number 18446744073709551615 is not an i64: -9223372036854775808 to 9223372036854775807")),
+        (p(&[], r##"\x 18446744073709551615 : u64; - x 1u64"##), Gives("(R -> R u64)", "[18446744073709551614]", "")),
+        (p(&[], r##"\x -1 : u64; x"##), Fails("Type error: The number -1 is not a u64: 0 to 18446744073709551615")),
+        (p(&[], r##"300u8"##), Fails("Type error: The number 300 is not a u8: 0 to 255")),
+        (p(&[], r##"1.5 2.5e-1 1e3 -0.5 1_000.25 7f32"##), Gives("(R -> R f32 f64 f64 f64 f64 f64)", "[1.5, 0.25, 1e+03, -0.5, 1000.25, 7.0]", "")),
+        (p(&[], r##"0.1f32 1e40f32 1e999 1.5e300"##), Gives("(R -> R f64 f64 f32 f32)", "[0.10000000149011612, inf, inf, 1.5e+300]", "")),
+        (p(&[], r##"+ 1 1.5"##), Fails("Type error: Cannot unify f64 with i64")),
+        (p(&[], r##"\x 5 : f64; x"##), Fails("Type error: Cannot unify i64 with f64")),
+        (p(&[], r##"\x 1.5 : u8; x"##), Fails("Type error: Cannot unify f64 with u8")),
+        (p(&[], r##"+ 1.5 "a""##), Fails("Type error: Cannot unify str with f64")),
+        (p(&[], r##"/% 7.5 2.0"##), Fails("Type error: Cannot unify f64 with i64")),
+        (p(&[], r##"+ (1.5 : f32) (2.5 : f64)"##), Fails("Type error: Cannot unify f64 with f32")),
+        (p(&[], r##"\double [x -> + x x]; double 1.5; double 2"##), Fails("Type error: Cannot unify i64 with f64")),
+        (p(&[], r##"\double [x -> + x x]; double 1.5f64 double 0.1f32"##), Fails("Type error: Cannot unify f64 with f32")),
+        (p(&[], r##"\double [x -> + x x]; double 0.1f32"##), Gives("(R -> R f32)", "[0.20000000298023224]", "")),
+        (p(&[], r##""%d" 1.5"##), Fails("Type error: Cannot unify f64 with i64")),
+        (p(&[], r##""%f" 1"##), Fails("Type error: Cannot unify i64 with f64")),
+        (p(&[], r##""%.2f %e %g %g" 2.675 1234.5 0.0001 1e-5"##), Gives("(R -> R str)", "['2.67 1.234500e+03 0.0001 1e-05']", "")),
+        (p(&[], r##"f64 7 f32 7u8 u64 7.9 i8 -7.9 f64 0.5f32"##), Gives("(R -> R f64 i8 u64 f32 f64)", "[7.0, 7.0, 7, -7, 0.5]", "")),
+        (p(&[], r##"u8 300.5"##), Gives("(R -> R u8)", "VM: u8: 300.5 is not one (0 to 255)", "")),
+        (p(&[], r##"- 1u64 2"##), Gives("(R -> R u64)", "VM: integer overflow", "")),
+        (p(&[], r##"= 0.0 -0.0 = (/ 0.0 0.0) / 0.0 0.0 < 1.5 2.5"##), Gives("(R -> R bool bool bool)", "[1, 0, 1]", "")),
+        (p(&[], r##"% 5.5 2.0 % -5.5 2.0 / 1.0 0.0"##), Gives("(R -> R f64 f64 f64)", "[1.5, 0.5, inf]", "")),
+        (p(&[], r##"#{1.5 "a" -0.0 "b" 0.0 "c"}"##), Gives("(R -> R (map f64 str))", "[#{-0.0 'b' 0.0 'c' 1.5 'a'}]", "")),
+        (p(&[], r##"str-f64 "2.5" str-f64 "x" f64-bits 1.0 bits-f64 4611686018427387904"##), Gives("(R -> R f64 u64 f64 bool f64 bool)", "[1, 2.5, 0, 0.0, 4607182418800017408, 2.0]", "")),
+        // a dot between digits is part of a number; any other calls a word
+        (p(&[], r##"\neg [x -> - 0 x]; 5.neg #[1 2].at 1 #(1.5 2).#0"##), Gives("(R -> R f64 i64 i64)", "[-5, 2, 1.5]", "")),
+        (p(&[], r##"1.5u8"##), Fails("Syntax error: A number with a fraction cannot be a u8: 1.5u8")),
+        (p(&[], r##"99999999999999999999"##), Fails("Syntax error: Number out of range: 99999999999999999999")),
+        // a number type that a use inside words kept from an earlier pass
+        // settles is the type of the arithmetic in them
+        (
+            p(&[], r##"\a [w -> \b [x -> \c [y -> \d [z -> if > z 250 [+ z 10] [d + z 100]]; if < y 1 [d u8 100] [c - y 1]]; if < x 1 [c 0] [b - x 1]]; if < w 1 [b 0] [a - w 1]]; a 0"##),
+            Gives("(R -> R u8)", "VM: integer overflow", ""),
+        ),
         // what the type of numbers was called
         (
             p(&[], r##"5 : num"##),

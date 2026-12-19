@@ -42,7 +42,7 @@ fn cases() -> Vec<(&'static str, Want)> {
         // ---- escapes, and strings that are not well formed
         (r##""a\tb\\c\"d\ne\0f""##, Gives("(R -> R str)", "['a\\tb\\\\c\"d\\ne\\x00f']", "")),
         (r##""\q""##, Fails("Syntax error: Unknown escape in a string: \\q")),
-        (r##""50% but""##, Fails("Syntax error: Unknown format directive '% b' (the conversions are d i x X o c s; write %% for a percent sign)")),
+        (r##""50% but""##, Fails("Syntax error: Unknown format directive '% b' (the conversions are d i x X o c s f e g; write %% for a percent sign)")),
         (r##""%""##, Fails("Syntax error: Unfinished format directive '%' at the end of a string (write %% for a percent sign)")),
         (r##""abc"##, Fails("Syntax error: Unclosed String")),
         // ---- formatting that fails at run time
