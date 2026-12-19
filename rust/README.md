@@ -1937,6 +1937,132 @@ Not built, and not measured: anything on a machine whose bytes are in the
 other order (the constants in LLVM code are written for the order of
 x86-64 and AArch64).
 
+## Foreign words
+
+`#foreign name ["symbol"] : type;` makes a C function a word, and `#library
+[static] "name";` names a library that the program needs (Part 2 of
+`ffi-design.md`; the language is described in "Calling C" in the README at
+the top). The types a foreign word can take and give are the ten number
+types, `bool` and `str`; pointers and structs are the next steps.
+
+**In the compilers** (`src/foreign.rs`; the section "foreign words" of
+`parlesc.par`). Both statements are dealt with in the tokens of a file,
+before modules and the parser see them (`foreign::expand`, `fx-expand`). A
+foreign word becomes the definition of a word with its declared type, whose
+body is one word of the compiler's own that says all there is to say of
+the function: its C name, how many parameters C names (`-` if all), the
+result (`-` if none), and the arguments, C's first parameter first:
+
+    #foreign printf : (A f64 ... str -> A i32);
+    \printf : (A f64 str -> A i32) [:c printf 1 i32 str f64]
+
+So everything that is true of a definition is true of a foreign word with
+nothing more written: it is in scope from its statement on, a module keeps
+it or exports it, a definition of the same name is another word of that
+name, and it can be passed about in a quote. (`ffi-design.md` has a foreign
+word in scope in the whole program, as a word with a `#type` declaration
+is; this is the one place where what was built differs from it on purpose,
+because such a word can have only one definition, and one C function at
+several types is several.) What is wrong with the statement itself is said
+here, as a syntax error that begins `#foreign name:`. The type checker gives
+the word inside the type that it says (`own_word`), and the code generator
+makes it the instruction `ccall`, whose argument is that text until the
+statements outside the brackets have been run and the code that is left is
+known; then the functions still called are numbered in the order they are
+met in (`foreign::number`, `fx-num-quots`), and the program has a line for
+each (see `src/program.rs`).
+
+`#library` becomes a word that does nothing, a statement of its own at the
+start of the file's tokens (so it parts no group of definitions); the
+libraries of a program are the ones found in its tree, each once, in the
+order of their kinds and names (`foreign::libraries`, `fx-libs`). A library
+that is a file is written as the path from where the compiler runs.
+
+**On the machine** (`src/vm/ffi.rs`). The libraries are loaded at the first
+call, with `dlopen`: `NAME` as `libNAME.so`, in the directories of
+`PARLES_LIBRARY_PATH` and then where the system looks, and then as the
+first `libNAME.so.*` in those and the system's directories (the plain name
+is not there without the package that a C compiler needs, and for `libm`
+it is a text for the linker). A function is found with `dlsym` in those
+libraries, then in what the machine itself is linked with, then in `libm`.
+It is called through one type that fits every function on x86-64 with the
+System V conventions: six integers, eight numbers with a fraction, and 16
+places on the stack for what finds no register, in order, the function
+being called as one that takes `...` (which costs nothing, and is what a
+function that does take `...` needs). Each argument goes where C would put
+one of its type, an `f32` as its 32 bits; the result is cut to the width of
+its type, so a C function that leaves the rest of the register as it was
+does no harm. A function that needs more than the 16 places is not called
+(`the machine gives a C function 6 integers and ...`). On any other system
+the machine says that it cannot call C. A library that is asked for as an
+archive is taken as the shared one, with a note on standard error; one
+that is a file `.a` cannot be called into, and the machine says so.
+
+**In a compiled program** (`llvm.rs`, `foreign`). Each C function is
+declared once by its name, `declare void @"\01pow"(...)`: whatever its
+type, since the type is said where it is called, which lets one function
+be called at several; and with the name as it is written, since the code
+has functions of its own called `add` and `pop`. For each line of the table
+there is a function `@cN` that takes the arguments from the stack through
+the library (`parles_c_int`, `parles_c_f64`, `parles_c_f32`,
+`parles_c_str`), calls the C function directly with its real types
+(`signext` and `zeroext` on the integers narrower than a register, the
+named parameters and `...` where C names not all), has `errno` noted
+(`parles_c_end`) and pushes the result (`parles_c_push...`); `ccall #N` is
+`call void @cN()`. The libraries are comment lines at the head of the code
+(`; library m`, `; library static z`, `; library file lib/x.a`), which
+`native.rs` reads when the compiler makes the program by itself (`-lm`;
+`-Bstatic -lz -Bdynamic`; the file), looking in the directories of
+`PARLES_LIBRARY_PATH` first. With `parlesc --llvm` and clang they are
+`-l` on clang's command line.
+
+What the program prints and what C prints come out in the order they were
+printed: the program's own output is written before a C function is
+called, and C's (`fflush`) before the program next prints.
+
+**Before `main`** a call is `Initialisation error: only main, and what it
+calls, can call C functions`, in both compilers; `errno` there is 0.
+
+What was measured (against cb1caba, "FLoating-point support"):
+
+* `tests/ffi/`: a C library with a function of every type, called with
+  the edges of each type, more arguments than the registers hold of either
+  kind and of both by turns, functions with `...`, strings both ways, a
+  function without a result, `errno`, and C's printing between the
+  program's. The program prints what a C program making the same calls
+  prints: on the machine; compiled by clang at `-O0` and `-O2` with the
+  shared library and with its archive; with no shared library at all
+  (`-static`); made by `parlesc -o` alone with the library shared, `static`
+  and as a file (the dynamic section has `libffitest.so` in the first case
+  only), and by the compiler in Parles made a program, which writes the
+  same bytes.
+* `tools/fuzz/gen_ffi.py`: 2,060 C functions of random types, each called
+  four times, 8,240 calls: the machine and the programs made at `-O0` and
+  `-O2` print what C prints, with none different.
+* The two compilers write the same program and the same LLVM code for the
+  test program, for 2 of those sets of 250 functions, and for the cases of
+  `tests/ffi.rs` (the same message for those that are refused); and the
+  same program or message for all but 3 of 8,692 mutations of seeds about
+  foreign words (`gen_mutate.py`, group `foreign`, alone and mixed with
+  the groups about overloaded words, declared types and numbers). The 3
+  are refused by both; what differs is how a number that is not settled is
+  shown in `No ... fits`, which is so at cb1caba for words that are not
+  foreign.
+* The compiler of before and this one write the same code and say the same
+  of 38,008 fragments and 4,500 programs of the collections of before.
+* A debug build on the 8,692 mutations: no panic.
+* How long a call takes, from a loop of 2,000,000 calls of `labs` against
+  the same loop without: about 100 ns on the machine and 20 ns in a
+  compiled program. The compiler in Parles compiling itself takes 5% longer
+  (14.8 s against 14.1 s).
+
+Not built, and said in `ffi-design.md`: the options of "Static linking"
+(`-L`, `--static-library`, `-static`, `--shared-library`: with clang a
+whole static program was made and ran, see above, and `PARLES_LIBRARY_PATH`
+does what `-L` would); the machine calling C on AArch64 and on Windows;
+pointers, structs and callbacks. Not measured: anything on another system
+than x86-64 Linux.
+
 ## The Python implementation
 
 Parles was first implemented in Python: a compiler and a machine for

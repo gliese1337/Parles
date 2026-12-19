@@ -460,3 +460,53 @@ fn the_object_file_is_what_clang_writes() {
     assert!(compared >= 30);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The libraries that a program names (`#library`) are what it is linked
+/// with: the shared library, its archive if that is what is asked for, a
+/// file.  (The C side is that of `tests/ffi.rs`, built with `cc` or what
+/// `CC` names; without a C compiler nothing is tested.)
+#[test]
+fn the_libraries_of_a_program_are_linked() {
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    if !Command::new(&cc).arg("--version").output().is_ok_and(|out| out.status.success()) {
+        eprintln!("there is no C compiler ({}): nothing is tested", cc);
+        return;
+    }
+    let dir = directory("libraries");
+    let source = here().join("tests/ffi");
+    let run = |command: &mut Command| {
+        let out = command.output().expect("the command runs");
+        assert!(out.status.success(), "{:?}: {}", command, String::from_utf8_lossy(&out.stderr));
+    };
+    run(Command::new(&cc).args(["-O2", "-fPIC", "-shared"]).arg(source.join("ffitest.c")).arg("-o").arg(dir.join("libffitest.so")));
+    run(Command::new(&cc).args(["-O2", "-fPIC", "-c"]).arg(source.join("ffitest.c")).arg("-o").arg(dir.join("t.o")));
+    run(Command::new("ar").arg("rcs").arg(dir.join("libffitest.a")).arg(dir.join("t.o")));
+    run(Command::new(&cc).arg(source.join("ffimain.c")).arg(dir.join("libffitest.a")).arg("-o").arg(dir.join("cmain")));
+    let (status, wanted, _) = piped(&mut Command::new(dir.join("cmain")), b"");
+    assert_eq!(status, Some(3));
+    let text = std::fs::read_to_string(source.join("ffi.par")).unwrap();
+    let asked = "#library \"ffitest\";";
+    assert!(text.contains(asked));
+    let archive = format!("#library \"{}\";", dir.join("libffitest.a").display());
+    for (how, statement, needed) in
+        [("shared", asked, true), ("static", "#library static \"ffitest\";", false), ("file", archive.as_str(), false)]
+    {
+        let program = dir.join(format!("{}.par", how));
+        std::fs::write(&program, text.replace(asked, statement)).unwrap();
+        let made = dir.join(how);
+        let (status, _, errors) =
+            piped(parlesc(&dir).arg("-o").arg(&made).arg(&program).env("PARLES_LIBRARY_PATH", &dir), b"");
+        assert_eq!((status, errors.as_str()), (Some(0), ""), "{}", how);
+        let (status, printed, errors) = piped(Command::new(&made).env("LD_LIBRARY_PATH", &dir), b"");
+        assert_eq!((status, printed.as_str(), errors.as_str()), (Some(3), wanted.as_str(), ""), "{}", how);
+        // the shared library is needed when the program runs, and only then
+        let (status, _, _) = piped(Command::new(&made).env_remove("LD_LIBRARY_PATH"), b"");
+        assert_eq!(status == Some(3), !needed, "{} without the library", how);
+    }
+    // a library that is nowhere: the linker says so
+    let program = dir.join("shared.par");
+    let (status, _, errors) = piped(parlesc(&dir).arg("-o").arg(dir.join("none")).arg(&program).env_remove("PARLES_LIBRARY_PATH"), b"");
+    assert_eq!(status, Some(1));
+    assert!(errors.contains("unable to find library -lffitest"), "{}", errors);
+    let _ = std::fs::remove_dir_all(&dir);
+}

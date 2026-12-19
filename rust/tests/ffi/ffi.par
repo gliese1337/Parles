@@ -1,0 +1,61 @@
+#; "Foreign words of every type, called with what the edges of the types are: tests/ffi.rs
+    builds the library and has C make the same calls (tests/ffi/ffimain.c)."
+#library "ffitest";
+#foreign t_i8 : (A i8 -> A i8);
+#foreign t_i16 : (A i16 -> A i16);
+#foreign t_i32 : (A i32 -> A i32);
+#foreign t_i64 : (A i64 -> A i64);
+#foreign t_u8 : (A u8 -> A u8);
+#foreign t_u16 : (A u16 -> A u16);
+#foreign t_u32 : (A u32 -> A u32);
+#foreign t_u64 : (A u64 -> A u64);
+#foreign t_f32 : (A f32 -> A f32);
+#foreign t_f64 : (A f64 -> A f64);
+#foreign t_not : (A bool -> A bool);
+#foreign t_big : (A i64 -> A bool);
+#foreign wrap "t_str" : (A str -> A str);
+#foreign t_count : (A i32 -> A);
+#foreign t_counted : (A -> A i64);
+#foreign t_mix : (A bool str u8 f32 i64 f64 i32 -> A f64);
+#foreign t_ten : (A i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 -> A i64);
+#foreign t_tenf : (A f64 f64 f64 f64 f64 f64 f64 f64 f64 f64 -> A f64);
+#foreign t_turns : (A f32 f64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 -> A f64);
+#foreign t_narrow : (A u16 i16 u8 i8 u16 i16 u8 i8 -> A i32);
+#; "one function at several types is several words, which can have one name"
+#foreign sum "t_sum" : (A ... i32 -> A i64);
+#foreign sum "t_sum" : (A i64 i64 i64 ... i32 -> A i64);
+#foreign sum8 "t_sum" : (A i64 i64 i64 i64 i64 i64 i64 i64 ... i32 -> A i64);
+#foreign sumf "t_sumf" : (A f64 f64 ... i32 -> A f64);
+#foreign sumf10 "t_sumf" : (A f64 f64 f64 f64 f64 f64 f64 f64 f64 f64 ... i32 -> A f64);
+#foreign join "t_join" : (A u32 f64 str i32 ... str -> A str);
+#foreign t_fail : (A i32 -> A i32);
+#foreign t_say : (A str -> A);
+\b [x -> if x [1] [0]];
+\main [argv argc ->
+    print "%d %d %d %d" (t_i8 5) (t_i8 127) (t_i8 -128) t_i8 -1;
+    print "%d %d %d" (t_i16 32767) (t_i16 -32768) t_i16 -2;
+    print "%d %d %d" (t_i32 2147483647) (t_i32 -2147483648) t_i32 -2;
+    print "%d %d" (t_i64 9223372036854775806) t_i64 -9223372036854775808;
+    print "%d %d %d" (t_u8 0) (t_u8 254) t_u8 255;
+    print "%d %d %d %d" (t_u16 65534) (t_u16 65535) (t_u32 4294967294) t_u32 4294967295;
+    print "%d %d" (t_u64 18446744073709551614) t_u64 18446744073709551615;
+    print "%.9g %.9g %.17g %.17g" (t_f32 1.0) (t_f32 -1e30) (t_f64 1.0) t_f64 -1e300;
+    print "%d %d %d %d" (b t_not #t) (b t_not #f) (b t_big 256) b t_big 257;
+    print "%s %s" (wrap "") wrap "héllo";
+    t_count 5;
+    t_count -2;
+    print "%d" t_counted;
+    print "%.17g" t_mix -7 0.25 1000000000000 1.5 200 "four" #t;
+    print "%d" t_ten 1 2 3 4 5 6 7 8 9 10;
+    print "%.17g" t_tenf 1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5;
+    print "%.17g" t_turns 1 1.0 2 2.0 3 3.0 4 4.0 5 5.0 6 6.0 7 7.0 8 8.0 9.0 10.0;
+    print "%d" t_narrow -128 255 -32768 65535 -1 1 -2 2;
+    print "%d %d %d" (sum 0) (sum 3 10 -20 1099511627776) sum8 8 1 2 3 4 5 6 7 8;
+    print "%.17g %.17g" (sumf 2 0.5 0.25) sumf10 10 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.5;
+    print join "%%d-%%s-%%.2f-%%u" 7 "x" 2.5 4000000000;
+    \failed t_fail 34;
+    print "%d %d" failed errno;
+    print "before";
+    t_say "hello";
+    print "after";
+    3]

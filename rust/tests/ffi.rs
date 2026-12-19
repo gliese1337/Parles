@@ -1,0 +1,348 @@
+//! Foreign words: C functions called from a program (`src/foreign.rs`,
+//! `src/vm/ffi.rs`, and `foreign` in `src/llvm.rs`).
+//!
+//! `tests/ffi/ffitest.c` is a small C library with a function of every type
+//! that a foreign word can have; `tests/ffi/ffi.par` calls each with what
+//! the edges of the types are, and `tests/ffi/ffimain.c` makes the same
+//! calls from C.  The test builds the library with the C compiler of the
+//! machine (`cc`, or what the environment variable `CC` names) and wants
+//! the program to print what the C program prints: on the machine, and,
+//! where there is a clang of LLVM 18 or later (see `tests/llvm.rs`), as a
+//! binary linked with the shared library, with its archive, and with no
+//! shared library at all.  Without a C compiler, and on a system where the
+//! machine cannot call C, the tests that need one say so and do nothing.
+
+use parles::llvm::llvm;
+use parles::parser::Mode;
+use parles::vm::{load_program, run_main, Program, Stop};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn here() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("parles-ffi-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn ran(command: &mut Command) -> (Option<i32>, String, String) {
+    let out = command.stdin(Stdio::null()).output().expect("the command runs");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The C compiler, if the machine can call C here and there is one.
+fn cc() -> Option<String> {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        eprintln!("the machine does not call C functions on this system: nothing is tested");
+        return None;
+    }
+    let name = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    match Command::new(&name).arg("--version").output() {
+        Ok(out) if out.status.success() => Some(name),
+        _ => {
+            eprintln!("there is no C compiler ({}): nothing is tested", name);
+            None
+        }
+    }
+}
+
+/// The clang to use, if there is one of LLVM 18 or later, and the library
+/// that the crate builds.
+fn clang() -> Option<(String, PathBuf)> {
+    let name = std::env::var("PARLES_CLANG").unwrap_or_else(|_| "clang".to_string());
+    let out = Command::new(&name).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let major: u32 = text.split("version ").nth(1)?.split('.').next()?.trim().parse().ok()?;
+    let library = Path::new(env!("CARGO_BIN_EXE_parlesc")).parent()?.join("libparles.a");
+    (major >= 18 && library.exists()).then_some((name, library))
+}
+
+fn must(command: &mut Command) {
+    let (status, _, errors) = ran(command);
+    assert_eq!(status, Some(0), "{:?}: {}", command, errors);
+}
+
+#[test]
+fn foreign_words_do_what_c_does() {
+    let Some(cc) = cc() else { return };
+    let dir = scratch("calls");
+    let source = here().join("tests/ffi");
+    let lib = dir.join("libffitest.so");
+    let archive = dir.join("libffitest.a");
+    must(Command::new(&cc).args(["-O2", "-fPIC", "-shared"]).arg(source.join("ffitest.c")).arg("-o").arg(&lib));
+    must(Command::new(&cc).args(["-O0", "-fPIC", "-c"]).arg(source.join("ffitest.c")).arg("-o").arg(dir.join("t.o")));
+    must(Command::new("ar").arg("rcs").arg(&archive).arg(dir.join("t.o")));
+    must(Command::new(&cc).arg(source.join("ffimain.c")).arg(&archive).arg("-o").arg(dir.join("cmain")));
+    let (status, wanted, _) = ran(&mut Command::new(dir.join("cmain")));
+    assert_eq!(status, Some(3));
+    assert!(wanted.lines().count() > 20, "{}", wanted);
+
+    // on the machine
+    let program = dir.join("ffi.code");
+    let (status, code, errors) = ran(Command::new(env!("CARGO_BIN_EXE_parlesc")).arg(source.join("ffi.par")));
+    assert_eq!(status, Some(0), "{}", errors);
+    std::fs::write(&program, &code).unwrap();
+    let (status, printed, errors) =
+        ran(Command::new(env!("CARGO_BIN_EXE_parlesvm")).arg(&program).env("PARLES_LIBRARY_PATH", &dir));
+    assert_eq!((status, printed.as_str(), errors.as_str()), (Some(3), wanted.as_str(), ""), "on the machine");
+    // (and it says so if the library is not there)
+    let (status, _, errors) =
+        ran(Command::new(env!("CARGO_BIN_EXE_parlesvm")).arg(&program).env_remove("PARLES_LIBRARY_PATH"));
+    assert_eq!(status, Some(1));
+    assert!(errors.starts_with("VM: the library ffitest was not found"), "{}", errors);
+
+    // as programs of the system
+    let Some((clang, library)) = clang() else {
+        eprintln!("no clang of LLVM 18 or later: the compiled programs are not tested");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let ll = dir.join("ffi.ll");
+    let (status, code, errors) =
+        ran(Command::new(env!("CARGO_BIN_EXE_parlesc")).arg("--llvm").arg(source.join("ffi.par")));
+    assert_eq!(status, Some(0), "{}", errors);
+    assert!(code.starts_with("; library ffitest\n"), "the code says what the program is linked with");
+    std::fs::write(&ll, &code).unwrap();
+    let system = ["-lpthread", "-ldl", "-lm"];
+    for level in ["-O0", "-O2"] {
+        // with the shared library
+        let shared = dir.join("shared");
+        must(Command::new(&clang)
+            .args([level, "-Wno-override-module"])
+            .arg(&ll)
+            .arg(&library)
+            .arg("-o")
+            .arg(&shared)
+            .arg("-L")
+            .arg(&dir)
+            .arg("-lffitest")
+            .args(system));
+        let (status, printed, errors) = ran(Command::new(&shared).env("LD_LIBRARY_PATH", &dir));
+        assert_eq!((status, printed.as_str(), errors.as_str()), (Some(3), wanted.as_str(), ""), "shared, {}", level);
+        // with its archive
+        let fixed = dir.join("archive");
+        must(Command::new(&clang)
+            .args([level, "-Wno-override-module"])
+            .arg(&ll)
+            .arg(&library)
+            .arg(&archive)
+            .arg("-o")
+            .arg(&fixed)
+            .args(system));
+        let (status, printed, errors) = ran(&mut Command::new(&fixed));
+        assert_eq!((status, printed.as_str(), errors.as_str()), (Some(3), wanted.as_str(), ""), "archive, {}", level);
+    }
+    // with no shared library at all, where the C library has an archive
+    let whole = dir.join("static");
+    let (status, _, _) = ran(Command::new(&clang)
+        .args(["-O1", "-static", "-Wno-override-module"])
+        .arg(&ll)
+        .arg(&library)
+        .arg(&archive)
+        .arg("-o")
+        .arg(&whole)
+        .args(system));
+    if status == Some(0) {
+        let (status, printed, errors) = ran(&mut Command::new(&whole));
+        assert_eq!((status, printed.as_str(), errors.as_str()), (Some(3), wanted.as_str(), ""), "static");
+    } else {
+        eprintln!("no program without shared libraries can be made here: that is not tested");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a program does on the machine: what it prints, what is said, its
+/// status.
+fn on_machine(src: &str) -> (Option<i32>, String, String) {
+    let dir = scratch("one");
+    let code = parles::compile(src).expect("the program compiles").serialize();
+    let program = dir.join("p.code");
+    std::fs::write(&program, code).unwrap();
+    let out = ran(Command::new(env!("CARGO_BIN_EXE_parlesvm")).arg(&program).env_remove("PARLES_LIBRARY_PATH"));
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+#[test]
+fn the_c_library_is_there_without_asking() {
+    if cc().is_none() {
+        return;
+    }
+    let src = r#"
+        #foreign pow : (A f64 f64 -> A f64);
+        #foreign strlen : (A str -> A u64);
+        #foreign getenv : (A str -> A str);
+        #foreign puts : (A str -> A i32);
+        #foreign printf : (A f64 i32 ... str -> A i32);
+        #foreign c-open "open" : (A i32 str -> A i32);
+        \main [argv argc ->
+            print "%g %d %s" (pow 2.0 10.0) (strlen "héllo") getenv "PARLES_FFI_TEST";
+            drop puts "C in between";
+            \n printf "%%d and %%.3f\n" 42 2.5;
+            print "%d" n;
+            \fd c-open "/no/such/file" 0;
+            print "%d %d" fd errno;
+            0]"#;
+    let dir = scratch("libc");
+    let program = dir.join("p.code");
+    std::fs::write(&program, parles::compile(src).unwrap().serialize()).unwrap();
+    let (status, printed, errors) =
+        ran(Command::new(env!("CARGO_BIN_EXE_parlesvm")).arg(&program).env("PARLES_FFI_TEST", "set"));
+    let wanted = "1024 6 set\nC in between\n42 and 2.500\n13\n-1 2\n";
+    assert_eq!((status, printed.as_str(), errors.as_str()), (Some(0), wanted, ""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_stops_a_call() {
+    if cc().is_none() {
+        return;
+    }
+    for (src, said) in [
+        (r#"#foreign nosuch_fn : (A -> A i32); \main [argv argc -> i64 nosuch_fn]"#, "VM: the C function nosuch_fn is not in the program's libraries\n"),
+        (
+            r#"#library "nosuchlib"; #foreign abs : (A i32 -> A i32); \main [argv argc -> i64 abs -3]"#,
+            "VM: the library nosuchlib was not found: there is no libnosuchlib.so and no libnosuchlib.so.* where libraries are looked for (PARLES_LIBRARY_PATH adds a directory)\n",
+        ),
+        (
+            r#"#library "x.a"; #foreign abs : (A i32 -> A i32); \main [argv argc -> i64 abs -3]"#,
+            "VM: the library x.a is an archive, which the machine cannot call into: it needs a shared library (.so)\n",
+        ),
+        (r#"#foreign getenv : (A str -> A str); \main [argv argc -> length getenv "PARLES_NO_SUCH_VARIABLE"]"#, "VM: a C function gave no string: a null pointer\n"),
+        (r#"#foreign strlen : (A str -> A u64); \main [argv argc -> i64 strlen "a%cb" 0]"#, "VM: a string with a 0 character in it cannot be given to a C function\n"),
+        (
+            r#"#foreign f "abs" : (A i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 -> A i32); \main [argv argc -> i64 f 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23]"#,
+            "VM: the machine gives a C function 6 integers and 8 numbers with a fraction in registers and 16 arguments more: abs takes more\n",
+        ),
+    ] {
+        let (status, printed, errors) = on_machine(src);
+        assert_eq!((status, printed.as_str(), errors.as_str()), (Some(1), "", said), "{}", src);
+    }
+    // a library that is asked for as an archive: the machine takes the shared one, and says so
+    let (status, _, errors) =
+        on_machine(r#"#library static "m"; #foreign cbrt : (A f64 -> A f64); \main [argv argc -> i64 cbrt 27.0]"#);
+    assert_eq!(status, Some(3));
+    assert_eq!(errors, "parlesvm: the library m is asked for as an archive; the machine uses the shared library\n");
+}
+
+/// The compiler in Parles, compiled by the one in Rust.
+fn compiler() -> Program {
+    let source = std::fs::read_to_string(here().join("../selfhost/parlesc.par")).unwrap();
+    let text = parles::compile(&source).expect("the compiler in Parles compiles").serialize();
+    load_program(&text).expect("the compiled compiler loads")
+}
+
+fn selfhosted(compiler: &Program, src: &str, llvm: bool) -> Result<String, String> {
+    let mut out = Vec::new();
+    let mut args = vec!["parlesc.code".to_string(), "-".to_string()];
+    if llvm {
+        args.push("--llvm".to_string());
+    }
+    match run_main(compiler, &args, &mut src.as_bytes(), &mut out) {
+        Ok(_) => Ok(String::from_utf8(out).expect("the output is text")),
+        Err(Stop::Failed(message)) => Err(message),
+        Err(Stop::Fault(message)) => Err(format!("VM: {}", message)),
+    }
+}
+
+fn rust(src: &str, as_llvm: bool) -> Result<String, String> {
+    let compiled = parles::compile_file(src, Mode::Program, "", &mut |_| Err("no files".to_string()))
+        .map_err(|e| e.to_string())?;
+    if as_llvm {
+        llvm(&compiled, false).map_err(|e| e.to_string())
+    } else {
+        Ok(format!("{}\n", compiled.serialize()))
+    }
+}
+
+const FITS: &str = "(the types are i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool str)";
+
+/// What is said of a program that is refused, and programs that are not.
+fn cases() -> Vec<(&'static str, Option<String>)> {
+    let no = |message: &str| Some(message.to_string());
+    vec![
+        ("#foreign", no("Syntax error: #foreign: expected the name of a word, saw 'EOF'")),
+        ("#foreign 5 : (A -> A)", no("Syntax error: #foreign: expected the name of a word, saw '5'")),
+        ("#foreign #x : (A -> A)", no("Syntax error: #foreign: expected the name of a word, saw '#x'")),
+        ("#foreign f (A -> A)", no("Syntax error: #foreign f: expected ':' and the type of the word in brackets, saw '('")),
+        ("#foreign f : i32", no("Syntax error: #foreign f: expected ':' and the type of the word in brackets, saw 'i32'")),
+        ("#foreign f \"g\"", no("Syntax error: #foreign f: expected ':' and the type of the word in brackets, saw 'EOF'")),
+        ("#foreign f : (A i32 -> A", no("Syntax error: #foreign f: the type of the word is not closed")),
+        ("#foreign f : (i32 -> i32)", no("Syntax error: #foreign f: the type of a foreign word is a function type on one stack, as (A i32 -> A i32)")),
+        ("#foreign f : (A i32)", no("Syntax error: #foreign f: the type of a foreign word is a function type on one stack, as (A i32 -> A i32)")),
+        ("#foreign f : (A -> A -> A)", no("Syntax error: #foreign f: the type of a foreign word is a function type on one stack, as (A i32 -> A i32)")),
+        ("#foreign f : (A i32 -> B i32)", no("Syntax error: #foreign f: a foreign word leaves the stack that it takes from, and at most one result on it")),
+        ("#foreign f : (A -> A i32 i32)", no("Syntax error: #foreign f: a foreign word leaves the stack that it takes from, and at most one result on it")),
+        ("#foreign f : (A num -> A)", Some(format!("Syntax error: #foreign f: C has no type num {}", FITS))),
+        ("#foreign f : (A -> A 'a)", Some(format!("Syntax error: #foreign f: C has no type 'a {}", FITS))),
+        ("#foreign f : (A (vec u8) -> A)", no("Syntax error: #foreign f: a type in brackets cannot be given to C yet (pointers and callbacks are to come)")),
+        ("#foreign f : (A ... i32 ... -> A)", no("Syntax error: #foreign f: ... is written once, among what the word takes")),
+        ("#foreign f : (A . i32 -> A)", no("Syntax error: #foreign f: ... is written once, among what the word takes")),
+        ("#foreign f : (A i32 -> A .)", no("Syntax error: #foreign f: ... is written once, among what the word takes")),
+        ("#foreign f : (A str f32 ... i32 -> A)", no("Syntax error: #foreign f: where C names no parameter it takes no f32 (the types there are i32 i64 u32 u64 f64 str)")),
+        ("#foreign f \"a-b\" : (A -> A)", no("Syntax error: #foreign f: a-b is not the name of a C function")),
+        ("#foreign f \"9a\" : (A -> A)", no("Syntax error: #foreign f: 9a is not the name of a C function")),
+        ("#library 5", no("Syntax error: #library: expected the name of a library in quotes, saw '5'")),
+        ("#library static", no("Syntax error: #library: expected the name of a library in quotes, saw 'EOF'")),
+        ("#library \"a b\"", no("Syntax error: #library: \"a b\" is not the name of a library")),
+        ("\\main [argv argc -> #foreign]", no("Syntax error: #foreign: expected the name of a word, saw ']'")),
+        ("\\foreign [#library]", no("Syntax error: #library: expected the name of a library in quotes, saw ']'")),
+        // a C function cannot be called before main is
+        (
+            "#foreign abs : (A i32 -> A i32); \\x abs -3; \\main [argv argc -> i64 x]",
+            no("Initialisation error: only main, and what it calls, can call C functions"),
+        ),
+        // the type of a foreign word is the type of a word
+        ("#foreign abs : (A i32 -> A i32); \\main [argv argc -> i64 abs \"a\"]", no("Type error: Cannot unify str with i32")),
+        (
+            "#foreign abs : (A i32 -> A i32); \\main [argv argc -> i64 abs 3000000000]",
+            no("Type error: The number 3000000000 is not an i32: -2147483648 to 2147483647"),
+        ),
+        ("#mod m { #foreign hidden \"labs\" : (A i64 -> A i64); }; \\main [argv argc -> m::hidden -4]", no("Type error: Unbound word: m::hidden")),
+        // what compiles: the libraries, each once and in order; words in modules; one name for two words
+        ("#library static \"z\"; #library \"q/libq.a\"; #library \"m\"; #library \"m\"; \\main [argv argc -> 0]", None),
+        ("#mod m { #export #foreign abs : (A i32 -> A i32); #foreign hidden \"labs\" : (A i64 -> A i64); #export \\twice [x -> hidden hidden x]; }; \\main [argv argc -> + (i64 m::abs -3) m::twice -4]", None),
+        ("#foreign labs : (A i64 -> A i64); \\labs [s -> \"<%s>\" s]; \\main [argv argc -> print labs \"x\"; labs -4]", None),
+        ("#foreign printf : (A ... str -> A i32); #foreign printf : (A i64 ... str -> A i32); #foreign printf : (A f64 str ... str -> A i32); \\main [argv argc -> drop printf \"a\\n\"; drop printf \"%%ld\\n\" 5; drop printf \"%%s %%g\\n\" \"x\" 2.5; 0]", None),
+        ("#foreign f : (A bool i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 str -> A bool); #foreign g \"f\" : (A -> A str); #foreign h : (A -> A); \\main [argv argc -> h; print g; if f \"s\" 2.5 1.5 8 7 6 5 4 3 2 1 #t [1] [0]]", None),
+        ("\\e errno; \\main [argv argc -> i64 e]", None),
+        ("#foreign time : (A i64 -> A i64); \\unused [time 0]; \\main [argv argc -> 0]", None),
+    ]
+}
+
+#[test]
+fn what_is_said_of_a_foreign_word() {
+    for (src, said) in cases() {
+        match (rust(src, false), said) {
+            (Err(message), Some(said)) => assert_eq!(message, said, "{}", src),
+            (Ok(_), None) => {}
+            (got, _) => panic!("{}: {:?}", src, got),
+        }
+    }
+    // the lines of a program: the libraries, the functions that are still called
+    let text = rust("#library static \"z\"; #library \"q/libq.a\"; #library \"m\"; #library \"m\"; \\main [argv argc -> 0]", false).unwrap();
+    assert!(text.starts_with("1\nl d m\nl f q/libq.a\nl s z\n"), "{}", text);
+    let text = rust("#foreign time : (A i64 -> A i64); #foreign pow : (A f64 f64 -> A f64); \\unused [time 0]; \\main [argv argc -> i64 pow 2.0 3.0]", false).unwrap();
+    assert!(text.contains("\nf pow - f64 f64 f64\n") && !text.contains("time"), "{}", text);
+}
+
+#[test]
+fn the_compiler_in_parles_writes_the_same() {
+    let compiler = compiler();
+    let whole = std::fs::read_to_string(here().join("tests/ffi/ffi.par")).unwrap();
+    let mut sources: Vec<String> = cases().into_iter().map(|(src, _)| src.to_string()).collect();
+    sources.push(whole);
+    for src in &sources {
+        for as_llvm in [false, true] {
+            assert_eq!(selfhosted(&compiler, src, as_llvm), rust(src, as_llvm), "{} (LLVM code: {})", src, as_llvm);
+        }
+    }
+}

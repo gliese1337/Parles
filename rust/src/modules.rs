@@ -874,7 +874,8 @@ impl Flattener<'_, '_> {
             Err(_) => return syntax(format!("{}: the file {} cannot be read", what, path)),
         };
         self.files.insert(path.to_string(), None);
-        let mut frame = Frame::new(strip_comments(tokenize(&source)), path.to_string());
+        let toks = crate::foreign::expand(strip_comments(tokenize(&source)), path)?;
+        let mut frame = Frame::new(toks, path.to_string());
         let node = self.node();
         let canon = self.canon(format!("{}{}", stem(path), SEP));
         frame.begin(node, "", false, canon);

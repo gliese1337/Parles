@@ -3012,6 +3012,15 @@ impl Checker {
 
     /// The stack effect of a word that the parser put into the program.
     fn own_word(&mut self, word: &str) -> Check<FuncType> {
+        // a C function: the word says its type; a library: nothing happens
+        if word.starts_with(crate::foreign::WORD) {
+            let row = self.fresh();
+            return crate::foreign::effect(word, &row)
+                .ok_or_else(|| format!("Internal compiler error: no C function in {}", word));
+        }
+        if word.starts_with(crate::foreign::LIBRARY) {
+            return Ok(self.identity());
+        }
         if word == START {
             // (also what the first statement after a definition starts
             // with: there the ground is known already)
@@ -6265,6 +6274,8 @@ fn set_types(
                     None => Node::nothing(),
                 }
             }
+            // (the call of a C function is a word of the code generator's)
+            Node::Word(w) if w.val.starts_with(crate::foreign::WORD) => {}
             Node::Word(w) if w.val.starts_with(':') => *node = Node::nothing(),
             Node::Sequence(s) => {
                 work.push(&mut s.left);

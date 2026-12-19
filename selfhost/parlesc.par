@@ -48,7 +48,7 @@
     "length" #t  "char-at" #t  "fail" #t  "slice" #t  "at" #t  "get" #t  "has" #t  "put" #t
     "done" #t  "next" #t  "size" #t  "iter" #t  "capture" #t  "captured" #t  "native" #t
     "i8" #t  "i16" #t  "i32" #t  "i64" #t  "u8" #t  "u16" #t  "u32" #t  "u64" #t  "f32" #t  "f64" #t
-    "str-f64" #t  "f64-bits" #t  "bits-f64" #t};
+    "str-f64" #t  "f64-bits" #t  "bits-f64" #t  "errno" #t};
 #; "the character that a letter after a backslash stands for in a string"
 \escapes #{110 10  116 9  114 13  48 0  92 92  34 34};
 #; "the operations that LLVM code does by itself, each a function of the
@@ -448,6 +448,152 @@
     nil [rev out]
   | cons [t rest -> if = t t-comment [skip-nodes 1 out rest] [strip (cons t out) rest]]}];
 \strip-comments [toks -> if among t-comment toks [strip nil toks] [toks]];
+
+#; "---------------------------------------------------------------- foreign words
+    (foreign.rs)
+
+    #foreign name [\"symbol\"] : (A arguments -> A result) is a word that is a
+    C function; #library [static] \"name\" a library that the program needs.
+    Before anything else is done with the tokens of a file, the first
+    becomes the definition of a word whose body is one word of the
+    compiler's own, :c and then the C name, how many of the parameters C
+    names (- if it names them all), the type of the result (- if there is
+    none) and the types of the arguments, C's first parameter first; and
+    the second becomes a word, :l and then a letter (d: a library that the
+    linker looks for, s: one that must be its archive, f: a file) and the
+    name, which is a statement of its own at the start of the tokens."
+
+\fx-types [cons "i8" cons "i16" cons "i32" cons "i64" cons "u8" cons "u16" cons "u32" cons "u64"
+           cons "f32" cons "f64" cons "bool" cons "str" nil];
+\fx-types-said ["i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool str"];
+\fx-wide [w -> or = w "i32" or = w "i64" or = w "u32" or = w "u64" or = w "f64" = w "str"];
+\fx-is-call [w -> if > w.length 2 [and (= 58 w.char-at 0) and (= 99 w.char-at 1) = 32 w.char-at 2] [#f]];
+#; "is it a name that C could have given a function?"
+\fx-c-char [c first ->
+    or (= c 95) or (and > c 96 < c 123) or (and > c 64 < c 91) and (not first) is-digit c];
+\fx-c-name [s i -> if < i s.length [if fx-c-char (s.char-at i) (= i 0) [fx-c-name s + i 1] [#f]] [> i 0]];
+#; "is there a space or a character that is no character in a name?"
+\fx-blank [s i -> if < i s.length [if or (< (s.char-at i) 33) = 127 s.char-at i [#t] [fx-blank s + i 1]] [#f]];
+\fx-count [x k -> #match {nil [k] | cons [h t -> fx-count x (if = h x [+ k 1] [k]) t]}];
+\fx-show-next [#match {nil ["EOF"] | cons [t rest -> tok-show t]}];
+#; "the tokens before the first arrow, and those after it"
+\fx-split [before -> #match {
+    nil [none]
+  | cons [t rest -> if = t t-arrow [some #((rev before) rest)] [fx-split (cons t before) rest]]}];
+\fx-row [#match {
+    nil [none]
+  | cons [t rest -> #match {t-word [w -> if among w fx-types [none] [some w]] | #else [x -> none]} t]}];
+\fx-known [name t -> #match {
+    t-word [w -> if among w fx-types [w] [fx-no-type name t]]
+  | #else [x -> fx-no-type name t]} t];
+\fx-no-type [name t -> syntax "#foreign %s: C has no type %s (the types are %s)" name (tok-show t) fx-types-said];
+\fx-once [name -> syntax "#foreign %s: ... is written once, among what the word takes" name];
+#; "What a foreign word takes, from the tokens after its row: the types,
+    the top one (C's first parameter) first, and how many of them were
+    before the dots, or -1."
+\fx-takes [name args dots -> #match {
+    nil [args dots]
+  | cons [t rest ->
+        if = t t-dot [
+            if (if < dots 0 [if head-is t-dot rest [head-is t-dot tail rest] [#f]] [#f])
+                [fx-takes name args (len args) tail tail rest] [fx-once name]
+        ] [fx-takes name (cons (fx-known name t) args) dots rest]]}];
+\fx-narrow [#match {nil [none] | cons [a t -> if fx-wide a [fx-narrow t] [some a]]}];
+#; "the word that says what a foreign word is, from the tokens of its type
+    between the brackets; the row, and the types of what it takes, the top
+    last, and of what it leaves"
+\fx-function [name symbol inside ->
+    \shape [syntax "#foreign %s: the type of a foreign word is a function type on one stack, as (A i32 -> A i32)" name];
+    #match {
+        none [shape]
+      | some [sides ->
+            if not = 1 fx-count t-arrow 0 inside [shape] [
+                \takes #0 sides;
+                \leaves #1 sides;
+                #match {
+                    none [shape]
+                  | some [under -> #match {
+                        none [shape]
+                      | some [left ->
+                            if or (not = under left) > (len leaves) 2 [
+                                syntax "#foreign %s: a foreign word leaves the stack that it takes from, and at most one result on it" name
+                            ] [
+                                fx-takes name nil -1 tail takes; \args; \dots;
+                                if among t-dot leaves [fx-once name] [
+                                    \result #match {nil [nil] | cons [t rest -> cons (fx-known name t) nil]} tail leaves;
+                                    #match {
+                                        some [a -> syntax
+                                            "#foreign %s: where C names no parameter it takes no %s (the types there are i32 i64 u32 u64 f64 str)"
+                                            name a]
+                                      | none [
+                                            \fixed if < dots 0 ["-"] ["%d" - (len args) dots];
+                                            \said join " " cons symbol cons fixed
+                                                cons (#match {nil ["-"] | cons [r t -> r]} result) args;
+                                            (cat ":c " said) under (rev args) result]
+                                    } if < dots 0 [none] [fx-narrow take dots rev args]]]]
+                    } fx-row leaves]
+                } fx-row takes]]
+    } fx-split nil inside];
+\fx-words [#match {nil [nil] | cons [w t -> cons (t-word w) fx-words t]}];
+#; "the tokens of a type up to its closing bracket, the last first, and
+    those after it"
+\fx-inside [name acc -> #match {
+    nil [syntax "#foreign %s: the type of the word is not closed" name]
+  | cons [t rest ->
+        if = t t-cp [acc rest]
+        [if or = t t-op or = t t-oq or = t t-ob or = t t-ot or = t t-ov = t t-om [
+            syntax "#foreign %s: a type in brackets cannot be given to C yet (pointers and callbacks are to come)" name
+        ] [fx-inside name (cons t acc) rest]]]}];
+#; "libs and out are the words of the libraries and the other tokens so
+    far, the last first"
+\fx-foreign [name symbol toks pth libs out ->
+    if (if head-is t-colon toks [head-is t-op tail toks] [#f]) [
+        fx-inside name nil tail tail toks; \inside; \rest;
+        if not fx-c-name symbol 0 [syntax "#foreign %s: %s is not the name of a C function" name symbol] [
+            fx-function name symbol rev inside; \word; \row; \args; \result;
+            fx-go rest pth libs
+                (cons t-cq cons (t-word word) cons t-oq cons t-cp
+                    rev-onto (cons (t-word row) cons t-arrow
+                        rev-onto (cons (t-word row) cons t-op cons t-colon cons (t-word name) cons t-lam out)
+                            fx-words args)
+                        fx-words result)]
+    ] [syntax "#foreign %s: expected ':' and the type of the word in brackets, saw '%s'" name
+        fx-show-next if head-is t-colon toks [tail toks] [toks]]];
+\fx-library [toks pth libs out ->
+    \fixed head-is (t-word "static") toks;
+    #match {
+        nil [syntax "#library: expected the name of a library in quotes, saw 'EOF'"]
+      | cons [t rest -> #match {
+            t-str [name ->
+                if or (= name "") fx-blank name 0 [syntax "#library: \"%s\" is not the name of a library" name] [
+                    \file or (> (char-from 47 name 0) -1) or (ends-with name ".a") ends-with name ".so";
+                    \word if file ["%sf %s" ":l " file-path pth name] ["%s%s %s" ":l " (if fixed ["s"] ["d"]) name];
+                    #; "(the statement's own end goes with it)"
+                    fx-go (if head-is t-seq rest [tail rest] [rest]) pth (cons t-seq cons (t-word word) libs) out]]
+          | #else [x -> syntax "#library: expected the name of a library in quotes, saw '%s'" tok-show t]} t]
+    } if fixed [tail toks] [toks]];
+\fx-go [toks pth libs out -> #match {
+    nil [libs out]
+  | cons [t rest ->
+        if = t t-word "#library" [fx-library rest pth libs out]
+        [if = t t-word "#foreign" [#match {
+            nil [syntax "#foreign: expected the name of a word, saw 'EOF'"]
+          | cons [t2 rest2 -> #match {
+                t-word [name ->
+                    if starts-with 35 name [syntax "#foreign: expected the name of a word, saw '%s'" name]
+                    [#match {
+                        cons [t3 rest3 -> #match {
+                            t-str [symbol -> fx-foreign name symbol rest3 pth libs out]
+                          | #else [x -> fx-foreign name name rest2 pth libs out]} t3]
+                      | nil [fx-foreign name name rest2 pth libs out]} rest2]]
+              | #else [x -> syntax "#foreign: expected the name of a word, saw '%s'" tok-show t2]} t2]
+        } rest]
+        [fx-go rest pth libs cons t out]]]} toks];
+\fx-expand [toks pth ->
+    if or (among (t-word "#foreign") toks) among (t-word "#library") toks [
+        fx-go toks pth nil nil; \libs; \out;
+        rev-onto (rev out) libs
+    ] [toks]];
 
 #; "---------------------------------------------------------------- modules
     (modules.rs)
@@ -901,7 +1047,7 @@
                 \src read-file fpath;
                 fs-new-node fs-file-set fpath -1 fs; \node; \fs2;
                 fs-canon (cat (stem fpath) "::") fs2; \canon; \fs3;
-                fl-go (strip-comments tokenize src) fpath (cons (mo-new node "" #f canon #{}) nil) #{}
+                fl-go (fx-expand (strip-comments tokenize src) fpath) fpath (cons (mo-new node "" #f canon #{}) nil) #{}
                     fs-outer-set (cons (sframe stmt pth opn mods) fs3.fs-outer) fs3
             ] [
                 fl-imported
@@ -1081,7 +1227,7 @@
       | t-unclosed [syntax "Unclosed String"]
       | #else [x -> x rest]} t]}];
 
-\reserved [w -> or = w "#type" or = w "#struct" or = w "#match" = w "#else"];
+\reserved [w -> or = w "#type" or = w "#struct" or = w "#match" or = w "#else" or = w "#foreign" = w "#library"];
 \is-value-var [w -> starts-with 39 w];
 \plain-name [t what -> #match {
     t-word [w ->
@@ -1733,7 +1879,7 @@
 #; "pth is the file that src is, or nothing: the files that a program with
     modules imports are looked for from there"
 \parse [src prog pth ->
-    \toks strip-comments tokenize src;
+    \toks fx-expand (strip-comments tokenize src) pth;
     if has-modules toks [
         fl-flatten toks pth; \flat; \imports;
         parse-toks flat prog pmods #t tb-new nil nil imports
@@ -3312,6 +3458,8 @@
         "f32" (to "f32")  "f64" (to "f64")
         #; "the number that a string is written as, under whether it is one;
             the 64 bits of a number, and the number of 64 bits"
+        #; "C's errno as the last call of a C function left it"
+        "errno" (b-word 1 nil 1 (one c-atom "i32") one 1)
         "str-f64" (b-word 1 (one string) 1 (cons bool one c-atom "f64") one 1)
         "f64-bits" (b-word 1 (one c-atom "f64") 1 (one c-atom "u64") one 1)
         "bits-f64" (b-word 1 (one c-atom "u64") 1 (one c-atom "f64") one 1)
@@ -4163,6 +4311,14 @@
 \own-word [w en st ->
     \t st.tc-top;
     \kind w.char-at 1;
+    #; "a C function: the word says its type; a library: nothing happens"
+    if = kind 99 [
+        tc-fresh st; \r; \st1;
+        \said split-words (w.slice 3 w.length) 0 0;
+        \result nth 2 said;
+        (eff (cstk r map [a -> c-atom a] tail tail tail said) (cstk r if = result "-" [nil] [cons (c-atom result) nil])) #t st1
+    ] [if = kind 108 [identity st; \e; \st2; e #t st2] [own-word2 w kind t en st]]];
+\own-word2 [w kind t en st ->
     if = kind 94 [
         #; "(also what the first statement after a definition starts with:
             there the ground is known already)"
@@ -5175,6 +5331,7 @@
         "read-file" un d-stack "file"
         "length" un d-stack "len"
         #; "the instruction leaves the number and whether it is one itself"
+        "errno" (cons (ins d-stack "errno" a-none a-none) nil)
         "str-f64" un d-none "flt"
         #; "the bits of a number are had as a conversion is"
         "f64-bits" (cons (i-pop d-reg 0) cons (ins d-stack "to" (a-reg 0) (a-num 11)) nil)
@@ -5266,7 +5423,11 @@
                 some [code -> code]
               | none [#match {
                     some [at -> cons (i-pop d-reg 0) cons (ins d-stack "at" (a-reg 0) (a-num at)) nil]
-                  | none [type-error "Unbound word: %s" w]} item-word w]} find w st.cs-ops]]
+                  | none [
+                        #; "a C function: the instruction takes its arguments from the
+                            stack and leaves its result there itself"
+                        if fx-is-call w [cons (ins d-none "ccall" (a-str w.slice 3 w.length) a-none) nil]
+                                        [type-error "Unbound word: %s" w]]} item-word w]} find w st.cs-ops]]
     } find w d.d-ctors]
   } find w st.cs-sym];
 
@@ -5492,7 +5653,7 @@
   | o-clos | o-print | o-call | o-pop | o-and | o-or | o-fmt | o-new | o-get | o-fld | o-jtag | o-read
   | o-len | o-char | o-fail | o-slice | o-mark | o-tup | o-vec | o-map | o-at | o-key | o-has | o-put
   | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file | o-keep | o-kept | o-native | o-fit | o-to
-  | o-flt};
+  | o-flt | o-ccall | o-errno};
 #type xins {xins dst xop arg arg};
 #type xquot {xquot i64 i64 i64 (list xins)};
 #; "a call that is under way: the code still to run, the registers and
@@ -5897,7 +6058,7 @@
     "slice" o-slice  "mark" o-mark  "tup" o-tup  "vec" o-vec  "map" o-map  "at" o-at  "key" o-key
     "has" o-has  "put" o-put  "size" o-size  "iter" o-iter  "done" o-done  "next" o-next
     "args" o-args  "exit" o-exit  "file" o-file  "keep" o-keep  "kept" o-kept  "native" o-native
-    "fit" o-fit  "to" o-to  "flt" o-flt}];
+    "fit" o-fit  "to" o-to  "flt" o-flt  "ccall" o-ccall  "errno" o-errno}];
 \x-decode [ops -> #match {
     nil [nil]
   | cons [i t -> #match {ins [d op a1 a2 ->
@@ -6137,6 +6298,8 @@
   | o-keep [x-stop "only main, and what it calls, can capture"]
   | o-kept [x-stop "only main, and what it calls, can captured"]
   | o-native [x-stop "only main, and what it calls, can native"]
+  | o-ccall [x-stop "only main, and what it calls, can call C functions"]
+  | o-errno [x-out d (v-int 0) code regs eid stack m p]
   | o-fail [fail "Initialisation failed: %s" x-str v1]
   | o-args [#match {
         cons [i rest -> #match {xins [d2 op2 b1 b2 -> (some x-arg b1 regs eid m) m]} i]
@@ -6362,17 +6525,17 @@
     the objects, the quotations that can still be called, and one that
     calls main, which is the one to start in.  A program without a main is
     one quotation that does nothing."
-\x-initialise [quots entry d ll ->
+\x-initialise [quots entry d ll libs ->
     \all x-numbered 0 #{} quots;
     \p xprog (x-decoded x-opcodes (iter all) #{}) (x-ctor-table #{} d.d-clist) d.d-fields;
     x-enter entry 0 nil #{} 0 nil (mach #{} 0 nil nil 0 x-spare) p; \found; \m;
     #match {
-        none [write-program ll #f 0 d nil cons (quot 0 0 0 nil) nil]
+        none [write-program ll #f 0 d libs nil cons (quot 0 0 0 nil) nil]
       | some [mv ->
             x-object mv (shot #{} #{} 0 nil #{} #{} #{}) (x-reached mv m.x-envs p); \n; \st;
             \live x-live (members iter st.s-quots) #{} all;
             \places x-places (iter live) 0 #{};
-            write-program ll #f live.size d
+            write-program ll #f live.size d libs
                 (append (x-values iter st.s-envs) x-obj-lines places rev st.s-objs)
                 (append (x-kept (iter live) all places) cons (quot 1 0 0
                     cons (ins d-none "args" a-none a-none)
@@ -6407,7 +6570,7 @@
         "mov" "add" "sub" "mul" "div" "mod" "lt" "gt" "eq" "not" "dmod" "clos" "print" "pop"
         "and" "or" "fmt" "new" "get" "fld" "read" "file" "len" "char" "fail" "slice" "mark"
         "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"
-        "keep" "kept" "native" "fit" "to" "flt"];
+        "keep" "kept" "native" "fit" "to" "flt" "ccall" "errno"];
     ll-inline];
 \ll-declare [c ->
     if done c [] [
@@ -6991,6 +7154,9 @@
         print "  switch i64 %%g%d, label %%bad [" i;
         ll-cases 0 (+ i 1) rest;
         print "  ]"] [
+    if = op "ccall" [
+        print "  call void @c%d()" ll-offset a1;
+        print "  br label %%i%d" + i 1] [
     if = op "call" [
         \x ll-arg q i 1 a1;
         print "  %%f%d = call ptr @parles_callee(ptr %s, ptr %%pe)" i x;
@@ -7007,7 +7173,7 @@
         \to ll-dest i op d;
         print "  call void @%s%s(ptr %s, ptr %s, ptr %s)" (if ll-here.has op [""] ["parles_op_"]) op to x y;
         ll-after op d;
-        print "  br label %%i%d" + i 1]]]]]}];
+        print "  br label %%i%d" + i 1]]]]]]}];
 \ll-code [q i n rsize -> #match {
     nil []
   | cons [h t -> ll-ins q i n rsize t h; ll-code q (+ i 1) n rsize t]}];
@@ -7057,9 +7223,97 @@
         print "@l%d = private constant { ptr, i64, [%d x i8] } { ptr %s, i64 %d, [%d x i8] c\"%s\" }"
             k n (ll-line-name k) n n text;
         ll-lines (+ k 1) t]}];
+#; "The libraries, for whatever links the program: lines that say them."
+\ll-libs [#match {
+    nil []
+  | cons [l t ->
+        \kind l.char-at 0;
+        print "; library %s%s" (if = kind 115 ["static "] [if = kind 102 ["file "] [""]]) l.slice 2 l.length;
+        ll-libs t]}];
+#; "The C functions that a program calls (llvm.rs, foreign).  The type of
+    the code that C has for a type of the language, and what is said of an
+    integer narrower than a register where it is handed over."
+\ll-c-type [a ->
+    if or = a "i8" = a "u8" ["i8"] [if or = a "i16" = a "u16" ["i16"] [if or = a "i32" = a "u32" ["i32"]
+    [if = a "bool" ["i1"] [if = a "f32" ["float"] [if = a "f64" ["double"] [if = a "str" ["ptr"] ["i64"]]]]]]]];
+\ll-c-said [a ->
+    if or = a "i8" or = a "i16" = a "i32" ["signext "]
+    [if or = a "u8" or = a "u16" or = a "u32" = a "bool" ["zeroext "] [""]]];
+#; "each function is declared once by its name, whatever its type"
+\ll-c-declare [seen -> #match {
+    nil []
+  | cons [f t ->
+        \symbol nth 0 split-words f 0 0;
+        if seen.has symbol [ll-c-declare seen t] [
+            print "declare void @\"\\01%s\"(...)" symbol;
+            ll-c-declare (seen.put symbol #t) t]]}];
+#; "takes each argument from the stack, C's first parameter first: what
+    the function is then given, the last first"
+\ll-c-args [k given -> #match {
+    nil [given]
+  | cons [a t ->
+        \c ll-c-type a;
+        if = c "double" [print "  %%a%d = call double @parles_c_f64()" k]
+        [if = c "float" [print "  %%a%d = call float @parles_c_f32()" k]
+        [if = c "ptr" [print "  %%a%d = call ptr @parles_c_str()" k]
+        [if = c "i64" [print "  %%a%d = call i64 @parles_c_int()" k] [
+            print "  %%v%d = call i64 @parles_c_int()" k;
+            print "  %%a%d = trunc i64 %%v%d to %s" k k c]]]];
+        ll-c-args (+ k 1) (cons ("%s %s%%a%d" c (ll-c-said a) k) given) t]}];
+#; "for each line of the table a function that takes the arguments, calls
+    the C function, has errno noted and leaves the result on the stack"
+\ll-c-functions [n -> #match {
+    nil []
+  | cons [f t ->
+        \said split-words f 0 0;
+        \symbol nth 0 said;
+        \fixed nth 1 said;
+        \result nth 2 said;
+        \args tail tail tail said;
+        print "define internal void @c%d() {" n;
+        print "  call void @parles_c_begin()";
+        \given join ", " rev ll-c-args 0 nil args;
+        #; "(where C names not all its parameters, the type of the function
+            is said: the ones it names, and dots)"
+        \shape if = fixed "-" [""]
+            ["(%s) " join ", " append (map [a -> ll-c-type a] take (to-num fixed 0 0) args) cons "..." nil];
+        if = result "-" [
+            print "  call void %s@\"\\01%s\"(%s)" shape symbol given;
+            print "  call void @parles_c_end()"
+        ] [
+            \c ll-c-type result;
+            \how ll-c-said result;
+            print "  %%r = call %s%s %s@\"\\01%s\"(%s)" how c shape symbol given;
+            print "  call void @parles_c_end()";
+            if = c "double" [print "  call void @parles_c_push_f64(double %%r)"]
+            [if = c "float" [print "  call void @parles_c_push_f32(float %%r)"]
+            [if = c "ptr" [print "  call void @parles_c_push_str(ptr %%r)"] [
+                \code if = result "bool" [0] [int-code result];
+                if = c "i64" [print "  call void @parles_c_push(i64 %%r, i64 %d)" code] [
+                    print "  %%w = %s %s %%r to i64" (if = how "signext " ["sext"] ["zext"]) c;
+                    print "  call void @parles_c_push(i64 %%w, i64 %d)" code]]]]];
+        print "  ret void";
+        print "}";
+        ll-c-functions (+ n 1) t]}];
+\ll-foreign [funcs ->
+    if empty funcs [] [
+        print "declare void @parles_c_begin()";
+        print "declare i64 @parles_c_int()";
+        print "declare double @parles_c_f64()";
+        print "declare float @parles_c_f32()";
+        print "declare ptr @parles_c_str()";
+        print "declare void @parles_c_end()";
+        print "declare void @parles_c_push(i64, i64)";
+        print "declare void @parles_c_push_f64(double)";
+        print "declare void @parles_c_push_f32(float)";
+        print "declare void @parles_c_push_str(ptr)";
+        ll-c-declare #{} funcs;
+        ll-c-functions 0 funcs]];
 #; "frag: a fragment, not a program; entry: the quotation to start in"
-\ll-program [frag entry lines quots ->
+\ll-program [frag entry libs funcs lines quots ->
+    ll-libs libs;
     ll-head;
+    ll-foreign funcs;
     \k ll-lines 0 lines;
     ll-quots 0 quots;
     print "@parles_program = constant { i64, i64, i64, ptr, ptr, ptr, ptr } { i64 3, i64 %d, i64 %d, ptr @d%d, ptr %s, ptr @parles_call, ptr @parles_payload }"
@@ -7086,13 +7340,51 @@
         cons (#match {cinfo [name id type tag fields -> "d %s %d%s" name tag ctor-fields d fields]} c)
             ctor-lines d t]}];
 \print-lines [#match {nil [] | cons [line t -> print line; print-lines t]}];
+#; "The libraries that a program names, from the words that say them (:l);
+    a list of strings in order without the ones that are there twice."
+\fx-libs [node acc -> #match {
+    n-word [w type ->
+        if (if > w.length 2 [and (= 58 w.char-at 0) and (= 108 w.char-at 1) = 32 w.char-at 2] [#f])
+            [cons (w.slice 3 w.length) acc] [acc]]
+  | n-seq [kind l r -> fx-libs r fx-libs l acc]
+  | n-scope [kind args body -> #match {none [acc] | some [b -> fx-libs b acc]} body]
+  | n-match [arms -> fx-libs-arms arms acc]
+  | n-typed [inner type -> fx-libs inner acc]
+  | #else [x -> acc]} node];
+\fx-libs-arms [arms acc -> #match {
+    nil [acc]
+  | cons [a t -> #match {arm [ctor args body ->
+        fx-libs-arms t #match {none [acc] | some [b -> fx-libs b acc]} body]} a]} arms];
+\fx-unique [#match {
+    nil [nil]
+  | cons [h t -> if head-is h t [fx-unique t] [cons h fx-unique t]]}];
+#; "Gives the C functions that the code calls their numbers, in the order
+    they are met in, and each call the number in place of what the function
+    is: the quotations, and what the functions are, by number."
+\fx-num-code [code m funcs out -> #match {
+    nil [(rev out) m funcs]
+  | cons [i t -> #match {ins [d op a1 a2 ->
+        if = op "ccall" [#match {
+            a-str [said ->
+                if m.has said [fx-num-code t m funcs cons (ins d op (a-num m.get said) a2) out]
+                    [fx-num-code t (m.put said m.size) (cons said funcs) cons (ins d op (a-num m.size) a2) out]]
+          | #else [x -> internal "a call of no C function"]} a1]
+        [fx-num-code t m funcs cons i out]]} i]} code];
+\fx-num-quots [quots m funcs out -> #match {
+    nil [(rev out) rev funcs]
+  | cons [q t -> #match {quot [r v s code ->
+        fx-num-code code m funcs nil; \code2; \m2; \funcs2;
+        fx-num-quots t m2 funcs2 cons (quot r v s code2) out]} q]} quots];
 #; "Prints a program: the quotation to start in, the constructors, the
     lines of the initialised values and the quotations; or, if ll, all of
     that as LLVM code.  frag: it is a fragment."
-\write-program [ll frag entry d lines quots ->
-    if ll [ll-program frag entry (append (ctor-lines d d.d-clist) lines) quots] [
+\write-program [ll frag entry d libs lines quots0 ->
+    fx-num-quots quots0 #{} nil nil; \quots; \funcs;
+    if ll [ll-program frag entry libs funcs (append (ctor-lines d d.d-clist) lines) quots] [
         print "%d" entry;
         print-lines ctor-lines d d.d-clist;
+        print-lines map [l -> cat "l " l] libs;
+        print-lines map [f -> cat "f " f] funcs;
         print-lines lines;
         print-quots quots]];
 #; "The words that the parser put into a program, once it has been
@@ -7137,6 +7429,9 @@
             (if is-gone renamed [none] [number-uses (merge renamed) 0; \numbered; \k; some numbered])
                 fwd counts.vs-over]} code); \merged0; \fwd; \over;
     typecheck merged0 d fwd over; \entry; \res;
+    #; "the libraries that the program asks for: each once, in the order of
+        their kinds and names"
+    \libs fx-unique sort-strs #match {none [nil] | some [node -> fx-libs node nil]} merged0;
     \merged #match {none [none] | some [node -> some settled-node res node]} merged0;
     #match {
         f-func [vars usage access body ->
@@ -7147,7 +7442,7 @@
             \main; \popped; \st;
             \start quot (+ lsize 2) csize 0 rev main;
             \quots append (rev st.cs-quots) cons start nil;
-            if prog [x-initialise quots st.cs-done d ll] [write-program ll #t st.cs-done d nil quots]]
+            if prog [x-initialise quots st.cs-done d ll libs] [write-program ll #t st.cs-done d libs nil quots]]
       | #else [x -> internal "the program is a function"]
     } flatten (#match {none [none] | some [m -> some mark own-words entry m]} merged)];
 

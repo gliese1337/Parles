@@ -367,7 +367,11 @@ mod imp {
         /// files and the library: what `clang` tells it, and to leave out what
         /// the program does not use (`--gc-sections`) and what is for a
         /// debugger (`--strip-debug`).
-        fn arguments(&self, objects: &[PathBuf], library: &Path, out: &Path) -> Vec<String> {
+        ///
+        /// `wanted` are the libraries that the program names (`; library`
+        /// lines at the head of its code): they are looked for where
+        /// `PARLES_LIBRARY_PATH` says, and then where the system's are.
+        fn arguments(&self, objects: &[PathBuf], library: &Path, out: &Path, wanted: &[String]) -> Vec<String> {
             let text = |path: PathBuf| path.to_string_lossy().into_owned();
             let mut arguments: Vec<String> = [
                 "-z", "relro", "--hash-style=gnu", "--eh-frame-hdr", "-m", self.emulation, "-pie",
@@ -380,6 +384,11 @@ mod imp {
             arguments.push(text(self.libc.join("Scrt1.o")));
             arguments.push(text(self.libc.join("crti.o")));
             arguments.push(text(self.gcc.join("crtbeginS.o")));
+            if let Ok(list) = std::env::var("PARLES_LIBRARY_PATH") {
+                for dir in list.split(':').filter(|dir| !dir.is_empty()) {
+                    arguments.push(format!("-L{}", dir));
+                }
+            }
             for dir in &self.libraries {
                 arguments.push(format!("-L{}", dir.display()));
             }
@@ -387,6 +396,17 @@ mod imp {
                 arguments.push(text(object.clone()));
             }
             arguments.push(text(library.to_path_buf()));
+            // (after the code that uses them; a library that must be its
+            // archive is looked for as an archive only)
+            for line in wanted {
+                match line.split_once(' ') {
+                    Some(("static", name)) => {
+                        arguments.extend(["-Bstatic".to_string(), format!("-l{}", name), "-Bdynamic".to_string()])
+                    }
+                    Some(("file", path)) => arguments.push(path.to_string()),
+                    _ => arguments.push(format!("-l{}", line)),
+                }
+            }
             let libraries = [
                 "-lpthread", "-ldl", "-lm", "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed", "-lc", "-lgcc",
                 "--as-needed", "-lgcc_s", "--no-as-needed",
@@ -494,7 +514,14 @@ mod imp {
             objects.push(object);
             pass("load");
         }
-        let linked = llvm.link(&system.arguments(&objects, &library, out));
+        // the libraries that the program names: the lines at the head of
+        // its code that say them (`llvm.rs`)
+        let wanted: Vec<String> = code
+            .lines()
+            .map_while(|line| line.strip_prefix("; library "))
+            .map(str::to_string)
+            .collect();
+        let linked = llvm.link(&system.arguments(&objects, &library, out, &wanted));
         pass("linker");
         linked
     }

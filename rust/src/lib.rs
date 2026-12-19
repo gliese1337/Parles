@@ -35,6 +35,7 @@ pub mod builtins;
 pub mod codegen;
 pub mod compiler;
 pub mod data;
+pub mod foreign;
 pub mod format;
 pub mod llvm;
 pub mod modules;

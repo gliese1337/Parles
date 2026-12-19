@@ -266,6 +266,11 @@ struct Runtime {
     formats: HashMap<usize, (Rc<Text>, Vec<Piece>)>,
     /// what an argument that is nowhere is
     none: Value,
+    /// the C side: `errno` as the last call left it, whether C has been
+    /// called since the program last printed, and the strings that the
+    /// call under way is given
+    c: super::ffi::State,
+    strings: Vec<std::ffi::CString>,
 }
 
 static mut RT: *mut Runtime = std::ptr::null_mut();
@@ -435,6 +440,8 @@ unsafe fn start(desc: &ProgramDesc, args: Vec<String>, floor: usize) -> ! {
         kept: None,
         formats: HashMap::new(),
         none: Value::None,
+        c: super::ffi::State::default(),
+        strings: Vec::new(),
     }));
     (desc.call)(code, Rc::into_raw(genv));
     let rt = rt();
@@ -622,6 +629,11 @@ op!(parles_op_pop, |rt, a, b| pop()?);
 op!(parles_op_print, |rt, a, b| {
     if rt.init {
         return Err(initialising("print"));
+    }
+    if rt.c.called {
+        // (what C printed before this comes before it)
+        rt.c.called = false;
+        super::ffi::flush_c();
     }
     match &mut rt.kept {
         Some(kept) => writeln!(kept, "{}", a),
@@ -867,6 +879,135 @@ op!(parles_op_args, |rt, a, b| {
 op!(parles_op_exit, |rt, a, b| finish(int(a)? as i32));
 op!(parles_op_fit, |rt, a, b| fit(a, int(b)?, false)?);
 op!(parles_op_to, |rt, a, b| fit(a, int(b)?, true)?);
+op!(parles_op_errno, |rt, a, b| Value::Int(rt.c.errno as i64));
+// (a compiled program calls C by itself: see below)
+op!(parles_op_ccall, |rt, a, b| return Err("a call of no C function".to_string()));
+
+// What the code of a compiled program does around a call of a C function
+// (`llvm.rs`, `foreign`): it takes each argument from the stack as what C
+// is given, calls the function, and hands over what the function gave.
+
+/// Before the arguments are taken: what the program printed is written.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_begin() {
+    let rt = rt();
+    if rt.init {
+        fault(&initialising("call C functions"));
+    }
+    if rt.out.flush().is_err() {
+        fault("cannot write what the program printed");
+    }
+}
+
+/// The integer or the boolean on top of the stack.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_int() -> u64 {
+    match pop() {
+        Ok(Value::Int(n)) => n as u64,
+        Ok(Value::Nat(n)) => n,
+        Ok(v) => fault(&format!("expected a number to give to a C function, found {}", v)),
+        Err(message) => fault(&message),
+    }
+}
+
+/// The number with a fraction on top of the stack.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_f64() -> f64 {
+    match pop() {
+        Ok(Value::Float(x)) => x,
+        Ok(v) => fault(&format!("expected a number to give to a C function, found {}", v)),
+        Err(message) => fault(&message),
+    }
+}
+
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_f32() -> f32 {
+    parles_c_f64() as f32
+}
+
+/// The string on top of the stack as C has strings; it is there until the
+/// call is over.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_str() -> *const c_char {
+    let made = match pop() {
+        Ok(Value::Str(s)) => super::ffi::c_string(&s),
+        Ok(v) => Err(format!("expected a string to give to a C function, found {}", v)),
+        Err(message) => Err(message),
+    };
+    match made {
+        Ok(text) => {
+            let rt = rt();
+            rt.strings.push(text);
+            rt.strings.last().expect("it was put there").as_ptr()
+        }
+        Err(message) => fault(&message),
+    }
+}
+
+/// Straight after the call: C's `errno` is noted.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_end() {
+    let errno = super::ffi::errno();
+    let rt = rt();
+    rt.c.errno = errno;
+    rt.c.called = true;
+    rt.strings.clear();
+}
+
+/// The integer that C gave, of the type whose number is `code` (0: a
+/// boolean), goes on the stack.
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_push(n: u64, code: i64) {
+    let ty = if code == 0 { "bool" } else { crate::types::coded(code).unwrap_or("i64") };
+    push(super::ffi::integer(ty, n));
+}
+
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_push_f64(x: f64) {
+    push(Value::Float(x));
+}
+
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_push_f32(x: f32) {
+    push(Value::Float(x as f64));
+}
+
+/// The string that C gave, copied, goes on the stack.
+///
+/// # Safety
+/// The program is running, and `at` is null or where a C string is.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_push_str(at: *const c_char) {
+    match super::ffi::string(at) {
+        Ok(value) => push(value),
+        Err(message) => fault(&message),
+    }
+}
+
 op!(parles_op_flt, |rt, a, b| {
     let (number, found) = float_of(text(a)?);
     push(number);

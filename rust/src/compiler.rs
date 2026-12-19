@@ -27,6 +27,9 @@ pub struct Compiled {
     /// What the initialisation of a program made (nothing, for a fragment
     /// and for a program without a `main`).
     pub image: Image,
+    /// the C functions that the code calls, by number, and the libraries
+    /// that the program names
+    pub foreign: crate::foreign::Table,
 }
 
 impl Compiled {
@@ -37,6 +40,7 @@ impl Compiled {
             out.push_str(&ctor.serialize());
             out.push('\n');
         }
+        out.push_str(&self.foreign.serialize());
         out.push_str(&self.image.serialize());
         let quots: Vec<String> = self.prog.iter().map(|q| q.serialize()).collect();
         out.push_str(&quots.join("\n"));
@@ -135,6 +139,7 @@ pub fn compile_file(
             None
         }
     };
+    let libs = crate::foreign::libraries(ast.as_ref());
     let (ty, main) = typecheck(
         &mut ast,
         &builtin_env(typetable()),
@@ -149,15 +154,18 @@ pub fn compile_file(
     timer.pass("flatten");
     let quots = codegen(&func, &data)?;
     timer.pass("codegen");
-    let (prog, entry) = link(quots)?;
+    let (mut prog, entry) = link(quots)?;
     timer.pass("link");
     let ctors = data.defs();
     if mode == Mode::Fragment {
-        return Ok(Compiled { ty, prog, entry, ctors, main, image: Image::default() });
+        let foreign = crate::foreign::Table { funcs: crate::foreign::number(&mut prog)?, libs };
+        return Ok(Compiled { ty, prog, entry, ctors, main, image: Image::default(), foreign });
     }
-    let (prog, entry, image) = initialised(prog, entry, &ctors)?;
+    let (mut prog, entry, image) = initialised(prog, entry, &ctors)?;
     timer.pass("initialise");
-    Ok(Compiled { ty, prog, entry, ctors, main, image })
+    // (the C functions that what is left of the code calls)
+    let foreign = crate::foreign::Table { funcs: crate::foreign::number(&mut prog)?, libs };
+    Ok(Compiled { ty, prog, entry, ctors, main, image, foreign })
 }
 
 /// Runs the initialisation of a program.  Returns the program that begins

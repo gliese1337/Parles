@@ -1585,7 +1585,7 @@ pub fn parse_as(input: &str, mode: Mode) -> Result<Program> {
 /// Parses a program or a fragment that is the file at `path` (empty if it
 /// is no file), with the files it imports, which `loader` reads.
 pub fn parse_file(input: &str, mode: Mode, path: &str, loader: &mut Loader) -> Result<Program> {
-    let mut toks = strip_comments(tokenize(input));
+    let mut toks = crate::foreign::expand(strip_comments(tokenize(input)), path)?;
     let mut imports = Vec::new();
     let modular = modules::has_modules(&toks);
     if modular {

@@ -102,6 +102,20 @@
 //! o p N item           a cursor that is N places through a vector or a map
 //! ```
 //!
+//! A program that calls C functions (`foreign.rs`) has, after the lines of
+//! its constructors, a line for each library that it names and a line for
+//! each function that its code still calls:
+//!
+//! ```text
+//! l d m                    a library that is looked for (s: as an archive; f: a file)
+//! f pow - f64 f64 f64      function 0: the C name, how many parameters C names
+//! f printf 1 i32 str f64     (- for all), the result (- for none), the arguments
+//! ```
+//!
+//! and `n = ccall #N` calls function N: it pops the arguments, C's first
+//! parameter first, and pushes the result if there is one.  `s = errno` is
+//! C's `errno` as the last such call left it.
+//!
 //! An environment is the variables that a call left for the closures made
 //! during it.  Its number says when it was made: the machine numbers
 //! environments as it makes them, the global one being 0, and the functions
@@ -259,6 +273,14 @@ pub enum Op {
     /// written as, pushed under whether it is one at all (and 0 is pushed
     /// if not).
     Flt,
+    /// Calls the C function whose number in the program's table of foreign
+    /// functions is the argument (until the program is whole the argument
+    /// is what the function is: `foreign::number`).  The arguments are
+    /// popped from the stack, C's first parameter first, and the result, if
+    /// there is one, is pushed.
+    Ccall,
+    /// C's `errno` as the last `ccall` left it.
+    Errno,
     /// Makes a program of the system, or an object file: the first argument
     /// is the name of the file to write and the second the LLVM code.
     /// Popped from the stack are the name that the code goes by, how fast
@@ -268,7 +290,7 @@ pub enum Op {
     Native,
 }
 
-const OPS: [(Op, &str); 50] = [
+const OPS: [(Op, &str); 52] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -319,6 +341,8 @@ const OPS: [(Op, &str); 50] = [
     (Op::Fit, "fit"),
     (Op::To, "to"),
     (Op::Flt, "flt"),
+    (Op::Ccall, "ccall"),
+    (Op::Errno, "errno"),
 ];
 
 impl Op {

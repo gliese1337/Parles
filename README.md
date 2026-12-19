@@ -783,6 +783,49 @@ A file sees nothing of the files that import it: only the built-in words and wha
 
 The compiler reads the files that a program imports and writes one program: `parlesc draw.par` (see "Running"). `read-file`, of type `(A str -> A str)`, is what there is for a program to do the same: what is in the file of that name, as a string. Like `read` it is for `main` and what `main` calls, and a file that cannot be read stops the program.
 
+Calling C
+=====
+
+A _foreign word_ is a word that is a C function. It has a declared type and no body:
+
+    #library "m";
+    #foreign pow    : (A f64 f64 -> A f64);
+    #foreign ldexp  : (A i32 f64 -> A f64);
+    #foreign getenv : (A str -> A str);
+    #foreign c-write "write" : (A u64 str i32 -> A i64);
+    #foreign printf : (A f64 ... str -> A i32);
+
+    \main [argv argc ->
+        print "%g %g" (pow 2.0 10.0) ldexp 1.5 4;
+        drop printf "%%.3f seconds\n" 2.5;
+        0]
+
+The type is written as every type is, the top of the stack last, and C's first parameter is the top of the stack; so a call reads as it does in C, `ldexp x exp` for `double ldexp(double x, int exp)`, and the type lists the parameters the other way round, `(A i32 f64 -> A f64)`. A string after the name is the name that C has for the function, where that is not the name of the word (C names that Parles has taken, such as `read`). The two rows are the same and there is at most one result.
+
+| Parles | C |
+|---|---|
+| `i8` ... `u64` | `int8_t` ... `uint64_t` (`int` is `i32`; `long` and `size_t` are `i64` and `u64` on Linux) |
+| `f32`, `f64` | `float`, `double` |
+| `bool` | `bool` |
+| `str`, given | `const char *`: a copy that ends in a 0, there until the function returns; a string with a 0 character in it stops the program |
+| `str`, given back | `char *` that C keeps: it is copied; a null pointer, or bytes that are not UTF-8, stop the program |
+| no result | `void` |
+
+`...` stands where C's own `...` is: after it (nearer the top) are the parameters that C names, before it one shape of what follows, of the types `i32 i64 u32 u64 f64 str` (C would make anything smaller one of these). Another shape is another foreign word of the same C function, which can have the same name, as any two words of different types can (see "Overloaded Words"):
+
+    #foreign printf : (A ... str -> A i32);
+    #foreign printf : (A i64 str ... str -> A i32);
+
+(A percent sign in a format for C is written twice: a string with a directive in it is a format of Parles.)
+
+`#library "name";` says that the program needs the library `libname`: the shared library, or its archive if there is no shared one. `#library static "name";` asks for the archive, and a name with a `/` in it, or that ends in `.a` or `.so`, is a file, looked for from the file it is written in as an import is. A library counts for the whole program wherever it is written. The C library and `libm` need no statement.
+
+A foreign word is a definition like any other: it is in scope from its statement on, belongs to the module it is written in, and is exported with `#export #foreign ...`. It cannot be called before `main` is (`Initialisation error: only main, and what it calls, can call C functions`): the compiler runs what is outside the brackets, and what a C function did there could not be written into the program. `errno`, of type `(A -> A i32)`, is C's `errno` as the last call of a foreign word left it.
+
+Where a library is looked for: `parlesvm` loads the shared library when the program first calls a C function, from the directories that the environment variable `PARLES_LIBRARY_PATH` names (separated by colons) and then from the system's; `parlesc -o` links the program with it, looking in the same places; and with `parlesc --llvm` the libraries are named to `clang` as for a C program (`-lname`). `parlesvm` calls C on x86-64 Linux only, for now.
+
+Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. Pointers, C structs and functions given to C are not there yet. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
+
 Comments
 =====
 

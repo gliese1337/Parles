@@ -59,7 +59,14 @@ pub fn ops(name: &str) -> Option<Vec<Instr>> {
     if let Some(code) = to {
         return Some(vec![pop(Dest::Reg(0)), Instr::new(Dest::Stack, Op::To, Arg::Reg(0), offset(code))]);
     }
+    // a C function: the instruction takes its arguments from the stack and
+    // leaves its result there itself
+    if let Some(function) = name.strip_prefix(crate::foreign::WORD) {
+        let said = Arg::Const(Lit::Str(function.to_string()));
+        return Some(vec![Instr::new(Dest::None, Op::Ccall, said, Arg::Unused)]);
+    }
     Some(match name {
+        "errno" => vec![Instr::new(Dest::Stack, Op::Errno, Arg::Unused, Arg::Unused)],
         "+" => binary(Dest::Stack, Op::Add),
         "-" => binary(Dest::Stack, Op::Sub),
         "*" => binary(Dest::Stack, Op::Mul),
@@ -203,6 +210,8 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("f64", to("f64")),
         // the number that a string is written as, under whether it is one;
         // the 64 bits of a number, and the number of 64 bits
+        // C's errno as the last call of a C function left it
+        ("errno", func("a", vec![], "a", vec![Type::atom("i32")])),
         ("str-f64", func("a", vec![Type::atom("str")], "a", vec![Type::atom("f64"), boolean()])),
         ("f64-bits", func("a", vec![Type::atom("f64")], "a", vec![Type::atom("u64")])),
         ("bits-f64", func("a", vec![Type::atom("u64")], "a", vec![Type::atom("f64")])),

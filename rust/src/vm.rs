@@ -59,6 +59,7 @@ use std::io::{Read, Write};
 use std::ops::Deref;
 use std::rc::Rc;
 
+pub mod ffi;
 pub mod rt;
 
 /// A string.
@@ -1190,6 +1191,8 @@ pub struct Program {
     pub ctors: Vec<CtorDef>,
     /// what the program's initialisation made, if the compiler ran it
     pub image: Image,
+    /// the C functions that it calls and the libraries that it names
+    pub foreign: crate::foreign::Table,
 }
 
 /// For each instruction of a quotation, and for the place after the last:
@@ -1230,7 +1233,8 @@ fn endings(instrs: &[Instr]) -> Vec<bool> {
 /// goes to `out`.  Returns the final stack, top first.
 pub fn run<W: Write>(prog: &[Quotation], entry: usize, out: &mut W) -> Result<Vec<Value>, String> {
     let image = Image::default();
-    execute(prog, entry, &[], image, &mut std::io::empty(), out, &mut false, Mode::Fragment)
+    let none = crate::foreign::Table::default();
+    execute(prog, entry, &[], image, &none, &mut std::io::empty(), out, &mut false, Mode::Fragment)
         .map(End::stack)
 }
 
@@ -1240,7 +1244,7 @@ pub fn run_program<W: Write>(program: &Program, out: &mut W) -> Result<Vec<Value
     let (quots, ctors) = (&program.quots, &program.ctors);
     let mut failed = false;
     let image = program.image.clone();
-    execute(quots, program.entry, ctors, image, &mut std::io::empty(), out, &mut failed, Mode::Fragment)
+    execute(quots, program.entry, ctors, image, &program.foreign, &mut std::io::empty(), out, &mut failed, Mode::Fragment)
         .map(End::stack)
 }
 
@@ -1255,7 +1259,7 @@ pub fn run_main<R: Read, W: Write>(
 ) -> Result<i64, Stop> {
     let mut failed = false;
     let (quots, ctors) = (&program.quots, &program.ctors);
-    execute(quots, program.entry, ctors, program.image.clone(), input, out, &mut failed, Mode::Main(args))
+    execute(quots, program.entry, ctors, program.image.clone(), &program.foreign, input, out, &mut failed, Mode::Main(args))
         .map(|end| match end {
             End::Exit(status) => status,
             _ => 0,
@@ -1274,7 +1278,7 @@ pub fn run_main_once<R: Read, W: Write>(
     let mut failed = false;
     let image = std::mem::take(&mut program.image);
     let (quots, ctors) = (&program.quots, &program.ctors);
-    execute(quots, program.entry, ctors, image, input, out, &mut failed, Mode::Main(args))
+    execute(quots, program.entry, ctors, image, &program.foreign, input, out, &mut failed, Mode::Main(args))
         .map(|end| match end {
             End::Exit(status) => status,
             _ => 0,
@@ -1297,7 +1301,8 @@ pub fn initialise(
     let mut failed = false;
     let image = Image::default();
     let (input, out) = (&mut std::io::empty(), &mut std::io::sink());
-    execute(prog, entry, ctors, image, input, out, &mut failed, Mode::Initialise)
+    let none = crate::foreign::Table::default();
+    execute(prog, entry, ctors, image, &none, input, out, &mut failed, Mode::Initialise)
         .map(|end| match end {
             End::Main(image, main) => Some((image, main)),
             _ => None,
@@ -1323,7 +1328,7 @@ pub fn run_with<R: Read, W: Write>(
 ) -> Result<Vec<Value>, Stop> {
     let mut failed = false;
     let (quots, ctors) = (&program.quots, &program.ctors);
-    execute(quots, program.entry, ctors, program.image.clone(), input, out, &mut failed, Mode::Fragment)
+    execute(quots, program.entry, ctors, program.image.clone(), &program.foreign, input, out, &mut failed, Mode::Fragment)
         .map(End::stack)
         .map_err(|message| if failed { Stop::Failed(message) } else { Stop::Fault(message) })
 }
@@ -1379,11 +1384,14 @@ fn execute<W: Write>(
     entry: usize,
     ctors: &[CtorDef],
     image: Image,
+    foreign: &crate::foreign::Table,
     input: &mut dyn Read,
     out: &mut W,
     failed: &mut bool,
     mode: Mode,
 ) -> Result<End, String> {
+    // the C side of the program
+    let mut c = ffi::State::default();
     // a program is being initialised until it comes to its `args`
     let mut init = !matches!(mode, Mode::Fragment);
     // what the program has printed since it said `capture`
@@ -1540,6 +1548,11 @@ fn execute<W: Write>(
                 if init {
                     return Err(initialising("print", mode));
                 }
+                if c.called {
+                    // (what C printed before this comes before it)
+                    c.called = false;
+                    ffi::flush_c();
+                }
                 match &mut kept {
                     Some(kept) => writeln!(kept, "{}", v1),
                     None => writeln!(out, "{}", v1),
@@ -1547,6 +1560,24 @@ fn execute<W: Write>(
                 .map_err(|e| e.to_string())?;
                 Value::None
             }
+            Op::Ccall => {
+                if init {
+                    return Err(initialising("call C functions", mode));
+                }
+                let at = usize::try_from(int(&v1)?).map_err(|_| "no such C function")?;
+                let count = foreign.funcs.get(at).map_or(0, |func| func.args.len());
+                if stack.len() < count {
+                    return Err("stack underflow".to_string());
+                }
+                // (the top of the stack is C's first parameter)
+                let mut args = stack.split_off(stack.len() - count);
+                args.reverse();
+                // (what the program printed before this comes before what C prints)
+                out.flush().map_err(|e| e.to_string())?;
+                stack.extend(c.call(foreign, at, &args)?);
+                Value::None
+            }
+            Op::Errno => Value::Int(c.errno as i64),
             Op::Keep => {
                 if init {
                     return Err(initialising("capture", mode));
@@ -2262,12 +2293,23 @@ pub fn load_program(text: &str) -> Result<Program, LoadError> {
     let mut quots: Vec<Quotation> = Vec::new();
     let mut ctors: Vec<CtorDef> = Vec::new();
     let mut image = Image::default();
+    let mut foreign = crate::foreign::Table::default();
     for (i, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("d ") {
+        if let Some(function) = line.strip_prefix("f ") {
+            let function = crate::foreign::Func::parse(function);
+            foreign.funcs.push(function.ok_or_else(|| invalid(i + 2, format!("invalid C function: {}", line)))?);
+        } else if let Some(library) = line.strip_prefix("l ") {
+            match library.split_once(' ') {
+                Some((kind, name)) if ["d", "s", "f"].contains(&kind) => {
+                    foreign.libs.push((kind.as_bytes()[0] as char, name.to_string()))
+                }
+                _ => return Err(invalid(i + 2, format!("invalid library: {}", line))),
+            }
+        } else if line.starts_with("d ") {
             ctors.push(parse_ctor(line).map_err(|m| invalid(i + 2, m))?);
         } else if line.starts_with("e ") {
             image.envs.push(parse_env(line).map_err(|m| invalid(i + 2, m))?);
@@ -2296,7 +2338,7 @@ pub fn load_program(text: &str) -> Result<Program, LoadError> {
     if entry >= quots.len() {
         return Err(LoadError::Invalid(format!("no quotation {} to start in", entry)));
     }
-    Ok(Program { quots, entry, ctors, image })
+    Ok(Program { quots, entry, ctors, image, foreign })
 }
 
 #[cfg(test)]

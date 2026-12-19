@@ -1,0 +1,186 @@
+"""C functions of random types, a program that calls them as foreign words, and a C program that
+makes the same calls: what the three print must be the same.
+
+    python3 gen_ffi.py DIR COUNT SEED                                   writes DIR/lib.c, main.c, prog.par
+    python3 gen_ffi.py DIR COUNT SEED --check PARLESC PARLESVM [LIBRARY [CLANG]]
+                                                                        and builds and runs them
+
+COUNT functions are made.  Each takes up to 22 arguments of the types that a foreign word can
+have, in any order (so more than the registers hold, of either kind, by turns), some after `...`,
+and gives back a number worked out from all of them, as one of those types.  Each is called
+with what the edges of its types are, and with numbers taken at random.
+
+With --check the library is built with `cc` (or what the environment variable CC names), shared;
+the C program says what is wanted; the program is run on the machine, and, if LIBRARY (the
+library that the crate builds) is given, as a binary made of its LLVM code by CLANG (`clang` if
+it is not given; of LLVM 18 or later) at `-O0` and at `-O2`.  Exits with status 1 if anything
+differs."""
+import os, random, struct, subprocess, sys
+
+INTS = {'i8': (-2**7, 2**7 - 1), 'i16': (-2**15, 2**15 - 1), 'i32': (-2**31, 2**31 - 1), 'i64': (-2**63, 2**63 - 1),
+        'u8': (0, 2**8 - 1), 'u16': (0, 2**16 - 1), 'u32': (0, 2**32 - 1), 'u64': (0, 2**64 - 1)}
+C = {'i8': 'int8_t', 'i16': 'int16_t', 'i32': 'int32_t', 'i64': 'int64_t', 'u8': 'uint8_t', 'u16': 'uint16_t',
+     'u32': 'uint32_t', 'u64': 'uint64_t', 'f32': 'float', 'f64': 'double', 'bool': 'bool', 'str': 'const char *'}
+TYPES = list(C)
+WIDE = ['i32', 'i64', 'u32', 'u64', 'f64', 'str']
+WORDS = ['', 'a', 'hello', 'two words', 'x-y_z', 'longer than the others, by far']
+
+def single(x): return struct.unpack('f', struct.pack('f', x))[0]
+
+def value(rnd, t):
+    """a value of the type: as Python has it"""
+    if t in INTS:
+        lo, hi = INTS[t]
+        return rnd.choice([lo, hi, 0, 1, hi - 1, lo + 1, rnd.randint(lo, hi), rnd.randint(max(lo, -99), min(hi, 99))])
+    if t == 'bool': return rnd.random() < 0.5
+    if t == 'str': return rnd.choice(WORDS)
+    x = rnd.choice([0.0, 1.5, -2.25, 1e10, -1e-10, 0.1, rnd.uniform(-1000, 1000), float(rnd.randint(-50, 50))])
+    return single(x) if t == 'f32' else x
+
+def in_c(t, v):
+    if t in INTS:
+        if t == 'u64': return '%dull' % v
+        if t == 'i64': return '(-9223372036854775807ll - 1)' if v == -2**63 else '%dll' % v
+        if t == 'u32': return '%du' % v
+        return '(-2147483647 - 1)' if v == -2**31 else '%d' % v
+    if t == 'bool': return 'true' if v else 'false'
+    if t == 'str': return '"%s"' % v
+    return ('(float)%r' if t == 'f32' else '%r') % v
+
+def in_parles(t, v):
+    if t in INTS: return '%d' % v
+    if t == 'bool': return '#t' if v else '#f'
+    if t == 'str': return '"%s"' % v
+    return repr(v) if any(c in repr(v) for c in '.e') else repr(v) + '.0'
+
+def function(rnd, n):
+    """its name, the types of its arguments, how many of them C names (or None), the type of its result"""
+    count = rnd.choice([0, 1, 2, 3, 5, 8, 12, 16, 22])
+    while True:
+        fixed = None
+        args = [rnd.choice(TYPES) for _ in range(count)]
+        if count and rnd.random() < 0.25:
+            fixed = rnd.randint(1, count)
+            args = args[:fixed] + [rnd.choice(WIDE) for _ in range(count - fixed)]
+        # (the machine has 16 places for what finds no register)
+        floats = sum(t in ('f32', 'f64') for t in args)
+        if max(0, floats - 8) + max(0, count - floats - 6) <= 16: break
+    result = rnd.choice(TYPES + [None])
+    return 'f%d' % n, args, fixed, result
+
+def c_function(name, args, fixed, result):
+    named = args if fixed is None else args[:fixed]
+    params = ', '.join('%s a%d' % (C[t], i) for i, t in enumerate(named)) or 'void'
+    if fixed is not None: params += ', ...'
+    lines = ['%s %s(%s) {' % (C[result] if result else 'void', name, params), '    double acc = 0;']
+    if fixed is not None:
+        lines.append('    va_list rest;')
+        lines.append('    va_start(rest, a%d);' % (fixed - 1))
+        for i in range(fixed, len(args)):
+            lines.append('    %s a%d = va_arg(rest, %s);' % (C[args[i]], i, C[args[i]]))
+        lines.append('    va_end(rest);')
+    for i, t in enumerate(args):
+        term = 'strlen(a%d)' % i if t == 'str' else '(a%d ? 1 : 0)' % i if t == 'bool' else 'a%d' % i
+        lines.append('    acc += %d * (double)%s;' % (i + 1, term))
+    if result is None: lines.append('    noted = acc;')
+    elif result == 'str':
+        lines.append('    static char made[64];')
+        lines.append('    snprintf(made, sizeof made, "<%.9g>", acc);')
+        lines.append('    return made;')
+    elif result == 'bool': lines.append('    return ((int64_t)fmod(fabs(acc), 1000)) & 1;')
+    elif result == 'f64': lines.append('    return acc / 3;')
+    elif result == 'f32': lines.append('    return (float)(acc / 3);')
+    else: lines.append('    return (%s)(int64_t)fmod(acc, %d);' % (C[result], 100 if result in ('i8', 'i16', 'u8') else 100000))
+    lines.append('}')
+    return '\n'.join(lines)
+
+def prototype(name, args, fixed, result):
+    named = args if fixed is None else args[:fixed]
+    params = ', '.join(C[t] for t in named) or 'void'
+    if fixed is not None: params += ', ...'
+    return '%s %s(%s);' % (C[result] if result else 'void', name, params)
+
+def foreign(name, args, fixed, result):
+    listed = list(reversed(args))
+    if fixed is not None: listed.insert(len(args) - fixed, '...')
+    return '#foreign %s : (%s -> A%s);' % (name, ' '.join(['A'] + listed), ' ' + result if result else '')
+
+def calls(rnd, name, args, fixed, result):
+    """a call in C and the same in Parles, each a statement that prints what is given back"""
+    values = [value(rnd, t) for t in args]
+    # (where C names no parameter, what is given must be of the very type that is taken)
+    cast = lambda i, t: '(%s)%s' % (C[t], in_c(t, values[i])) if fixed is not None and i >= fixed else in_c(t, values[i])
+    c = '%s(%s)' % (name, ', '.join(cast(i, t) for i, t in enumerate(args)))
+    p = ' '.join([name] + [in_parles(t, v) for t, v in zip(args, values)])
+    if result is None: return '%s; printf("%%.17g\\n", noted_now());' % c, '%s; print "%%.17g" noted_now' % p
+    if result == 'str': return 'printf("%%s\\n", %s);' % c, 'print %s' % p
+    if result == 'bool': return 'printf("%%d\\n", %s);' % c, 'print if (%s) ["1"] ["0"]' % p
+    if result == 'f64': return 'printf("%%.17g\\n", %s);' % c, 'print "%%.17g" %s' % p
+    if result == 'f32': return 'printf("%%.9g\\n", %s);' % c, 'print "%%.9g" %s' % p
+    if result == 'u64': return 'printf("%%llu\\n", (unsigned long long)%s);' % c, 'print "%%d" %s' % p
+    return 'printf("%%lld\\n", (long long)%s);' % c, 'print "%%d" %s' % p
+
+def write(dir, count, seed):
+    rnd = random.Random(seed)
+    funcs = [function(rnd, n) for n in range(count)]
+    head = '#include <math.h>\n#include <stdarg.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n'
+    lib = [head, 'static double noted;', 'double noted_now(void) { return noted; }'] + [c_function(*f) for f in funcs]
+    main = [head, 'double noted_now(void);'] + [prototype(*f) for f in funcs] + ['int main(void) {']
+    prog = ['#library "gen";', '#foreign noted_now : (A -> A f64);'] + [foreign(*f) for f in funcs] + ['\\main [argv argc ->']
+    for f in funcs:
+        for _ in range(4):
+            c, p = calls(rnd, *f)
+            main.append('    ' + c)
+            prog.append('    ' + p + ';')
+    main += ['    return 0;', '}']
+    prog.append('    0]')
+    for name, lines in (('lib.c', lib), ('main.c', main), ('prog.par', prog)):
+        with open(os.path.join(dir, name), 'w') as out: out.write('\n'.join(lines) + '\n')
+
+def run(command, **more):
+    done = subprocess.run(command, capture_output=True, **more)
+    return done.returncode, done.stdout.decode(errors='replace'), done.stderr.decode(errors='replace')
+
+def must(command):
+    status, _, errors = run(command)
+    if status != 0: sys.exit('%s: %s' % (' '.join(command), errors))
+
+def main(argv):
+    if len(argv) < 3: sys.exit(__doc__)
+    dir, count, seed = argv[0], int(argv[1]), int(argv[2])
+    os.makedirs(dir, exist_ok=True)
+    write(dir, count, seed)
+    if '--check' not in argv: return
+    rest = argv[argv.index('--check') + 1:]
+    parlesc, vm = rest[0], rest[1]
+    library = rest[2] if len(rest) > 2 else None
+    clang = rest[3] if len(rest) > 3 else 'clang'
+    cc = os.environ.get('CC', 'cc')
+    at = lambda name: os.path.join(dir, name)
+    must([cc, '-O1', '-fPIC', '-shared', at('lib.c'), '-o', at('libgen.so'), '-lm'])
+    must([cc, at('main.c'), at('libgen.so'), '-o', at('cmain'), '-lm'])
+    env = dict(os.environ, LD_LIBRARY_PATH=dir + ':' + os.environ.get('LD_LIBRARY_PATH', ''), PARLES_LIBRARY_PATH=dir)
+    wanted = run([at('cmain')], env=env)
+    status, code, errors = run([parlesc, at('prog.par')])
+    if status != 0: sys.exit('the program does not compile: ' + errors)
+    with open(at('prog.code'), 'w') as out: out.write(code)
+    got = {'the machine': run([vm, at('prog.code')], env=env)}
+    if library:
+        status, code, errors = run([parlesc, '--llvm', at('prog.par')])
+        with open(at('prog.ll'), 'w') as out: out.write(code)
+        for level in ('-O0', '-O2'):
+            must([clang, level, '-Wno-override-module', at('prog.ll'), library, at('libgen.so'), '-o', at('prog'),
+                  '-lpthread', '-ldl', '-lm'])
+            got['compiled ' + level] = run([at('prog')], env=env)
+    bad = 0
+    for how, said in got.items():
+        if said != wanted:
+            bad += 1
+            want, have = wanted[1].split('\n'), said[1].split('\n')
+            first = next((i for i, (a, b) in enumerate(zip(want, have)) if a != b), min(len(want), len(have)))
+            print('%s: line %d is %r, wanted %r; status %d, %s' % (how, first + 1, have[first:first + 1], want[first:first + 1], said[0], said[2].strip()))
+    print('%d functions, %d lines, %s: %d different' % (count, len(wanted[1].split('\n')) - 1, ', '.join(got), bad))
+    sys.exit(1 if bad else 0)
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

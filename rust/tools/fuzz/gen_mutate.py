@@ -629,6 +629,20 @@ str-f64 "1.5" ; f64-bits 1.5 ; bits-f64 4609434218613702656
 \n 7 ; \m 7.0 ; "%d %g" n m ; u64 n ; i64 m
 \neg [x -> - 0.0 x] ; 1.5.neg ; #(1.5 2).#0 ; 5.f64
 """,
+    # foreign words: C functions and the libraries they are in (the mutations are for the compilers
+    # only: one that still compiles may call a C function with what it does not take)
+    'foreign': r"""
+#foreign abs : (A i32 -> A i32) ; abs -3
+#foreign pow : (A f64 f64 -> A f64) ; #library "m" ; pow 2.0 10.0
+#foreign c-len "strlen" : (A str -> A u64) ; c-len "four"
+#foreign printf : (A f64 i32 ... str -> A i32) ; printf "%%d %%g" 1 2.5
+#foreign labs : (A i64 -> A i64) ; \labs [s -> "<%s>" s] ; labs -4 ; labs "x"
+#library static "z" ; #library "x" ; #foreign f : (A bool u8 f32 -> A str) ; f 1.5 2 #t
+#foreign srand : (A u32 -> A) ; #foreign rand : (A -> A i32) ; srand 1 ; rand ; errno
+\twice [f x -> call f call f x] ; #foreign fabs : (A f64 -> A f64) ; twice [fabs] -1.5
+#foreign sum "t_sum" : (A ... i32 -> A i64) ; #foreign sum "t_sum" : (A i64 i64 ... i32 -> A i64) ; sum 0 ; sum 2 5 6
+\use [#foreign time : (A i64 -> A i64) ; time 0] ; errno
+""",
 }
 
 # the groups whose seeds are programs and not fragments

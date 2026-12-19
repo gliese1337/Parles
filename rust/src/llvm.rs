@@ -175,11 +175,11 @@ declare i32 @parles_run(ptr, i32, ptr)
 
 /// The operations that are functions of the library, in the order of
 /// `program::Op`.
-const OPS: [&str; 46] = [
+const OPS: [&str; 48] = [
     "mov", "add", "sub", "mul", "div", "mod", "lt", "gt", "eq", "not", "dmod", "clos", "print", "pop",
     "and", "or", "fmt", "new", "get", "fld", "read", "file", "len", "char", "fail", "slice", "mark",
     "tup", "vec", "map", "at", "key", "has", "put", "size", "iter", "done", "next", "args", "exit",
-    "keep", "kept", "native", "fit", "to", "flt",
+    "keep", "kept", "native", "fit", "to", "flt", "ccall", "errno",
 ];
 
 /// The operations that the code does by itself, each a function that
@@ -763,6 +763,121 @@ fn argument(arg: &Arg, name: &str, k: &str, s: &str, out: &mut Vec<String>) -> S
     }
 }
 
+/// What the library does around a call of a C function (`vm/rt.rs`).
+const FOREIGN: &str = "\
+declare void @parles_c_begin()
+declare i64 @parles_c_int()
+declare double @parles_c_f64()
+declare float @parles_c_f32()
+declare ptr @parles_c_str()
+declare void @parles_c_end()
+declare void @parles_c_push(i64, i64)
+declare void @parles_c_push_f64(double)
+declare void @parles_c_push_f32(float)
+declare void @parles_c_push_str(ptr)
+";
+
+/// The type of the code that C has for a type of the language, and what is
+/// said of an integer narrower than a register where it is handed over
+/// (functions that a C compiler made count on it).
+fn c_type(ty: &str) -> (&'static str, &'static str) {
+    match ty {
+        "i8" => ("i8", "signext "),
+        "i16" => ("i16", "signext "),
+        "i32" => ("i32", "signext "),
+        "u8" => ("i8", "zeroext "),
+        "u16" => ("i16", "zeroext "),
+        "u32" => ("i32", "zeroext "),
+        "bool" => ("i1", "zeroext "),
+        "f32" => ("float", ""),
+        "f64" => ("double", ""),
+        "str" => ("ptr", ""),
+        _ => ("i64", ""),
+    }
+}
+
+/// The C functions that a program calls: each is declared once by its
+/// name (whatever its type: the type is said where it is called, so that
+/// one function can be called at several, and the name is as it is
+/// written, whatever the code itself calls its own), and for each line of
+/// the table there is a function `@cN` that takes the arguments from the
+/// stack, C's first parameter first, calls the function, has `errno` noted
+/// and leaves the result on the stack.
+fn foreign(funcs: &[crate::foreign::Func], out: &mut Vec<String>) {
+    if funcs.is_empty() {
+        return;
+    }
+    out.extend(FOREIGN.lines().map(str::to_string));
+    let mut declared: Vec<&str> = Vec::new();
+    for func in funcs {
+        if !declared.contains(&func.symbol.as_str()) {
+            declared.push(&func.symbol);
+            out.push(format!("declare void @\"\\01{}\"(...)", func.symbol));
+        }
+    }
+    for (n, func) in funcs.iter().enumerate() {
+        out.push(format!("define internal void @c{}() {{", n));
+        out.push("  call void @parles_c_begin()".to_string());
+        let mut given: Vec<String> = Vec::new();
+        for (k, ty) in func.args.iter().enumerate() {
+            let (c, said) = c_type(ty);
+            match c {
+                "double" => out.push(format!("  %a{} = call double @parles_c_f64()", k)),
+                "float" => out.push(format!("  %a{} = call float @parles_c_f32()", k)),
+                "ptr" => out.push(format!("  %a{} = call ptr @parles_c_str()", k)),
+                "i64" => out.push(format!("  %a{} = call i64 @parles_c_int()", k)),
+                _ => {
+                    out.push(format!("  %v{} = call i64 @parles_c_int()", k));
+                    out.push(format!("  %a{} = trunc i64 %v{} to {}", k, k, c));
+                }
+            }
+            given.push(format!("{} {}%a{}", c, said, k));
+        }
+        // (where C names not all its parameters, the type of the function
+        // is said: the ones it names, and dots)
+        let shape = match func.fixed {
+            Some(fixed) => {
+                let mut named: Vec<&str> = func.args.iter().take(fixed).map(|ty| c_type(ty).0).collect();
+                named.push("...");
+                format!("({}) ", named.join(", "))
+            }
+            None => String::new(),
+        };
+        let call = |result: &str| {
+            format!("call {} {}@\"\\01{}\"({})", result, shape, func.symbol, given.join(", "))
+        };
+        match func.result.as_deref() {
+            None => {
+                out.push(format!("  {}", call("void")));
+                out.push("  call void @parles_c_end()".to_string());
+            }
+            Some(ty) => {
+                let (c, said) = c_type(ty);
+                let result = format!("{}{}", said, c);
+                out.push(format!("  %r = {}", call(result.trim_end())));
+                out.push("  call void @parles_c_end()".to_string());
+                match c {
+                    "double" => out.push("  call void @parles_c_push_f64(double %r)".to_string()),
+                    "float" => out.push("  call void @parles_c_push_f32(float %r)".to_string()),
+                    "ptr" => out.push("  call void @parles_c_push_str(ptr %r)".to_string()),
+                    _ => {
+                        let code = if ty == "bool" { 0 } else { crate::types::code_of(ty).unwrap_or(4) };
+                        if c == "i64" {
+                            out.push(format!("  call void @parles_c_push(i64 %r, i64 {})", code));
+                        } else {
+                            let wider = if said == "signext " { "sext" } else { "zext" };
+                            out.push(format!("  %w = {} {} %r to i64", wider, c));
+                            out.push(format!("  call void @parles_c_push(i64 %w, i64 {})", code));
+                        }
+                    }
+                }
+            }
+        }
+        out.push("  ret void".to_string());
+        out.push("}".to_string());
+    }
+}
+
 /// The offset of a jump, which the compiler always writes as a number.
 fn offset(arg: &Arg) -> Result<i64, Error> {
     match arg {
@@ -803,6 +918,12 @@ fn instruction(q: usize, i: usize, quot: &Quotation, out: &mut Vec<String>) -> R
                 out.push(format!("    i64 {}, label %i{}", tag, i + 1 + tag));
             }
             out.push("  ]".to_string());
+            return Ok(());
+        }
+        // (a C function: see `foreign`)
+        Op::Ccall => {
+            out.push(format!("  call void @c{}()", offset(arg1)?));
+            out.push(format!("  br label %i{}", next));
             return Ok(());
         }
         Op::Call => {
@@ -915,11 +1036,21 @@ fn line_name(n: usize) -> String {
 /// its end.
 pub fn llvm(compiled: &Compiled, fragment: bool) -> Result<String, Error> {
     let mut out: Vec<String> = Vec::new();
+    // the libraries, for whatever links the program (`native.rs` reads
+    // these lines; with clang they are `-l` on its command line)
+    for (kind, name) in &compiled.foreign.libs {
+        out.push(match kind {
+            's' => format!("; library static {}", name),
+            'f' => format!("; library file {}", name),
+            _ => format!("; library {}", name),
+        });
+    }
     out.extend(HEAD.lines().map(str::to_string));
     for op in OPS {
         out.push(format!("declare void @parles_op_{}(ptr, ptr, ptr)", op));
     }
     out.extend(INLINE.lines().map(str::to_string));
+    foreign(&compiled.foreign.funcs, &mut out);
     // the lines of the constructors and of the initialised values
     let mut lines: Vec<String> = compiled.ctors.iter().map(|ctor| ctor.serialize()).collect();
     lines.extend(compiled.image.envs.iter().map(|env| env.to_string()));

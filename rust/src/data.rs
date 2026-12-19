@@ -24,7 +24,7 @@ use crate::Error;
 use std::collections::HashMap;
 
 /// The words that are syntax.  They cannot be bound.
-pub const RESERVED: [&str; 4] = ["#type", "#struct", "#match", "#else"];
+pub const RESERVED: [&str; 6] = ["#type", "#struct", "#match", "#else", "#foreign", "#library"];
 
 /// The types that are built in.
 pub const BUILTIN_TYPES: [&str; 12] =

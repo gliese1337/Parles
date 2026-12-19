@@ -1,0 +1,399 @@
+//! Foreign words: C functions that a program calls (`ffi-design.md`, Part 2).
+//!
+//! ```text
+//! #library "m";
+//! #foreign pow : (A f64 f64 -> A f64);
+//! #foreign c-write "write" : (A u64 str i32 -> A i64);
+//! #foreign printf : (A f64 ... str -> A i32);
+//! ```
+//!
+//! A foreign word is a word with a declared type and no body.  Its type is
+//! written as every type is, the top of the stack last, and C's first
+//! parameter is the top of the stack: `double ldexp(double x, int exp)` is
+//! `(A i32 f64 -> A f64)`, called `ldexp x exp`.  `...` stands between the
+//! parameters that C names (after it) and one shape of the rest (before
+//! it).
+//!
+//! Here, before anything else is done with the tokens of a file (`expand`),
+//! the statement becomes the definition of a word whose body is one word of
+//! the compiler's own, which says all there is to say of the function
+//! (`WORD`):
+//!
+//! ```text
+//! \pow : (A f64 f64 -> A f64) [:c pow - f64 f64 f64]
+//! ```
+//!
+//! So a foreign word is in scope, belongs to a module, is exported and is
+//! one of several words of a name exactly as a definition is.  The type
+//! checker gives the word inside the type that it says (`effect`); the code
+//! generator makes it an instruction, `ccall`, whose argument is the same
+//! text until the program is whole, and then the number of a line of the
+//! program's table of foreign functions (`number`).
+//!
+//! `#library` becomes a word too, which is a statement of its own at the
+//! start of the file's tokens and does nothing (`LIBRARY`); the libraries
+//! of a program are the ones found in its tree (`libraries`).
+//!
+//! How a call is made by the machine is in `vm/ffi.rs`, and by a compiled
+//! program in `llvm.rs` (`foreign`).
+
+use crate::ast::Node;
+use crate::parser::Tok;
+use crate::program::{Arg, Op, Quotation};
+use crate::types::{FuncType, StackType, Type, NUMBERS};
+use crate::ast::Lit;
+use crate::Error;
+
+/// What the word that is the body of a foreign word begins with.  After it,
+/// with a space between: the C name, how many of the parameters C names
+/// (`-` if it names them all), the type of the result (`-` if there is
+/// none), and the types of the arguments, C's first parameter first.
+pub const WORD: &str = ":c ";
+
+/// What the word that a `#library` becomes begins with.  After it, a letter
+/// (`d` a library that the linker looks for, `s` one that must be its
+/// archive, `f` a file) and the name.
+pub const LIBRARY: &str = ":l ";
+
+/// A C function, as a program calls it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Func {
+    pub symbol: String,
+    /// with `...`: how many parameters C names
+    pub fixed: Option<usize>,
+    pub result: Option<String>,
+    /// the types of the arguments, C's first parameter first
+    pub args: Vec<String>,
+}
+
+/// The foreign functions of a program, by number, and its libraries: the
+/// kind of each (see `LIBRARY`) and its name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Table {
+    pub funcs: Vec<Func>,
+    pub libs: Vec<(char, String)>,
+}
+
+impl Func {
+    /// The function that a word says (without `WORD`), or a line of a
+    /// program (without its `f `).
+    pub fn parse(text: &str) -> Option<Func> {
+        let mut parts = text.split(' ');
+        let symbol = parts.next()?.to_string();
+        let fixed = match parts.next()? {
+            "-" => None,
+            n => Some(n.parse().ok()?),
+        };
+        let result = match parts.next()? {
+            "-" => None,
+            ty => Some(ty.to_string()),
+        };
+        let args: Vec<String> = parts.map(str::to_string).collect();
+        let known = |ty: &String| TYPES.contains(&ty.as_str());
+        if symbol.is_empty() || !args.iter().all(known) || !result.iter().all(known) {
+            return None;
+        }
+        Some(Func { symbol, fixed, result, args })
+    }
+
+    /// The same text again.
+    pub fn text(&self) -> String {
+        let mut out = format!(
+            "{} {} {}",
+            self.symbol,
+            self.fixed.map_or("-".to_string(), |n| n.to_string()),
+            self.result.as_deref().unwrap_or("-")
+        );
+        for arg in &self.args {
+            out.push(' ');
+            out.push_str(arg);
+        }
+        out
+    }
+}
+
+impl Table {
+    pub fn is_empty(&self) -> bool {
+        self.funcs.is_empty() && self.libs.is_empty()
+    }
+
+    /// The lines of a program that say this, each with its end: the
+    /// libraries (`l d m`), then the functions (`f pow - f64 f64 f64`).
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        for (kind, name) in &self.libs {
+            out.push_str(&format!("l {} {}\n", kind, name));
+        }
+        for func in &self.funcs {
+            out.push_str(&format!("f {}\n", func.text()));
+        }
+        out
+    }
+}
+
+/// The types that C has a type for, so far.
+pub const TYPES: [&str; 12] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str"];
+
+/// The types that can be given where C names no parameter: C would make
+/// anything smaller one of these.
+const WIDE: [&str; 6] = ["i32", "i64", "u32", "u64", "f64", "str"];
+
+fn syntax<T>(message: String) -> Result<T, Error> {
+    Err(Error::Syntax(message))
+}
+
+fn shown(tok: Option<&Tok>) -> String {
+    tok.map_or("EOF".to_string(), |tok| tok.to_string())
+}
+
+/// Is it a name that C could have given a function?
+fn c_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The tokens of a file with each `#foreign` made a definition and each
+/// `#library` a word at the start (see the top of this file).  `path` is
+/// the file, from which a library that is a file is looked for; empty if
+/// the tokens are of no file.
+pub(crate) fn expand(toks: Vec<Tok>, path: &str) -> Result<Vec<Tok>, Error> {
+    let is = |tok: &Tok, word: &str| matches!(tok, Tok::Word(w) if w == word);
+    if !toks.iter().any(|tok| is(tok, "#foreign") || is(tok, "#library")) {
+        return Ok(toks);
+    }
+    let mut libs: Vec<Tok> = Vec::new();
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if is(&toks[i], "#library") {
+            i += 1;
+            let fixed = toks.get(i).is_some_and(|tok| is(tok, "static"));
+            if fixed {
+                i += 1;
+            }
+            let name = match toks.get(i) {
+                Some(Tok::Str(name)) => name.clone(),
+                other => {
+                    return syntax(format!("#library: expected the name of a library in quotes, saw '{}'", shown(other)))
+                }
+            };
+            i += 1;
+            if name.is_empty() || name.chars().any(|c| (c as u32) < 33 || c as u32 == 127) {
+                return syntax(format!("#library: \"{}\" is not the name of a library", name));
+            }
+            let file = name.contains('/') || name.ends_with(".a") || name.ends_with(".so");
+            let word = if file {
+                format!("{}f {}", LIBRARY, crate::modules::file_path(path, &name))
+            } else {
+                format!("{}{} {}", LIBRARY, if fixed { 's' } else { 'd' }, name)
+            };
+            libs.push(Tok::Word(word));
+            libs.push(Tok::Seq);
+            // (the statement's own end goes with it)
+            if toks.get(i) == Some(&Tok::Seq) {
+                i += 1;
+            }
+            continue;
+        }
+        if !is(&toks[i], "#foreign") {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let name = match toks.get(i) {
+            Some(Tok::Word(name)) if !name.starts_with('#') => name.clone(),
+            other => return syntax(format!("#foreign: expected the name of a word, saw '{}'", shown(other))),
+        };
+        i += 1;
+        let symbol = match toks.get(i) {
+            Some(Tok::Str(symbol)) => {
+                i += 1;
+                symbol.clone()
+            }
+            _ => name.clone(),
+        };
+        if toks.get(i) != Some(&Tok::Type) || toks.get(i + 1) != Some(&Tok::OpenParen) {
+            let saw = if toks.get(i) == Some(&Tok::Type) { toks.get(i + 1) } else { toks.get(i) };
+            return syntax(format!(
+                "#foreign {}: expected ':' and the type of the word in brackets, saw '{}'",
+                name,
+                shown(saw)
+            ));
+        }
+        i += 2;
+        // the type, up to its closing bracket
+        let start = i;
+        while i < toks.len() && toks[i] != Tok::CloseParen {
+            let open = matches!(
+                toks[i],
+                Tok::OpenParen | Tok::OpenQuote | Tok::OpenBlock | Tok::OpenTuple | Tok::OpenVector | Tok::OpenMap
+            );
+            if open {
+                return syntax(format!(
+                    "#foreign {}: a type in brackets cannot be given to C yet (pointers and callbacks are to come)",
+                    name
+                ));
+            }
+            i += 1;
+        }
+        let inside = &toks[start..i.min(toks.len())];
+        if i >= toks.len() {
+            return syntax(format!("#foreign {}: the type of the word is not closed", name));
+        }
+        i += 1;
+        if !c_name(&symbol) {
+            return syntax(format!("#foreign {}: {} is not the name of a C function", name, symbol));
+        }
+        let func = function(&name, &symbol, inside)?;
+        // \name : (A args -> A result) [:c ...]
+        let row = match inside.first() {
+            Some(Tok::Word(row)) => row.clone(),
+            _ => unreachable!("the type has a row"),
+        };
+        out.extend([Tok::Lambda, Tok::Word(name), Tok::Type, Tok::OpenParen, Tok::Word(row.clone())]);
+        out.extend(func.args.iter().rev().map(|ty| Tok::Word(ty.clone())));
+        out.extend([Tok::ArgArrow, Tok::Word(row)]);
+        out.extend(func.result.iter().map(|ty| Tok::Word(ty.clone())));
+        out.extend([Tok::CloseParen, Tok::OpenQuote, Tok::Word(format!("{}{}", WORD, func.text())), Tok::CloseQuote]);
+    }
+    libs.extend(out);
+    Ok(libs)
+}
+
+/// The function that the tokens of a foreign word's type, between its
+/// brackets, say.
+fn function(name: &str, symbol: &str, inside: &[Tok]) -> Result<Func, Error> {
+    let shape = || {
+        syntax(format!(
+            "#foreign {}: the type of a foreign word is a function type on one stack, as (A i32 -> A i32)",
+            name
+        ))
+    };
+    let arrows = inside.iter().filter(|tok| **tok == Tok::ArgArrow).count();
+    let Some(arrow) = inside.iter().position(|tok| *tok == Tok::ArgArrow) else { return shape() };
+    if arrows != 1 {
+        return shape();
+    }
+    let (takes, leaves) = (&inside[..arrow], &inside[arrow + 1..]);
+    let row = |side: &[Tok]| match side.first() {
+        Some(Tok::Word(row)) if !TYPES.contains(&row.as_str()) && !NUMBERS.contains(&row.as_str()) => {
+            Some(row.clone())
+        }
+        _ => None,
+    };
+    let (Some(under), Some(left)) = (row(takes), row(leaves)) else { return shape() };
+    if under != left || leaves.len() > 2 {
+        return syntax(format!(
+            "#foreign {}: a foreign word leaves the stack that it takes from, and at most one result on it",
+            name
+        ));
+    }
+    let known = |tok: &Tok| match tok {
+        Tok::Word(ty) if TYPES.contains(&ty.as_str()) => Ok(ty.clone()),
+        other => syntax(format!(
+            "#foreign {}: C has no type {} (the types are {})",
+            name,
+            other,
+            TYPES.join(" ")
+        )),
+    };
+    // what it takes, the top last, and where the dots are
+    let mut args: Vec<String> = Vec::new();
+    let mut dots: Option<usize> = None;
+    let mut at = 1;
+    while at < takes.len() {
+        if takes[at] == Tok::Method {
+            let three = takes.get(at + 1) == Some(&Tok::Method) && takes.get(at + 2) == Some(&Tok::Method);
+            if !three || dots.is_some() {
+                return syntax(format!("#foreign {}: ... is written once, among what the word takes", name));
+            }
+            dots = Some(args.len());
+            at += 3;
+        } else {
+            args.push(known(&takes[at])?);
+            at += 1;
+        }
+    }
+    if leaves.contains(&Tok::Method) {
+        return syntax(format!("#foreign {}: ... is written once, among what the word takes", name));
+    }
+    let result = match leaves.get(1) {
+        Some(tok) => Some(known(tok)?),
+        None => None,
+    };
+    if let Some(dots) = dots {
+        if let Some(narrow) = args[..dots].iter().find(|ty| !WIDE.contains(&ty.as_str())) {
+            return syntax(format!(
+                "#foreign {}: where C names no parameter it takes no {} (the types there are {})",
+                name,
+                narrow,
+                WIDE.join(" ")
+            ));
+        }
+    }
+    let fixed = dots.map(|dots| args.len() - dots);
+    args.reverse();
+    Ok(Func { symbol: symbol.to_string(), fixed, result, args })
+}
+
+/// The type of the word that is the body of a foreign word, on the row
+/// `row`.
+pub fn effect(word: &str, row: &str) -> Option<FuncType> {
+    let func = Func::parse(word.strip_prefix(WORD)?)?;
+    let top: Vec<Type> = func.args.iter().rev().map(|ty| Type::atom(ty)).collect();
+    let left: Vec<Type> = func.result.iter().map(|ty| Type::atom(ty)).collect();
+    Some(FuncType { input: StackType::new(row, top), output: StackType::new(row, left) })
+}
+
+/// The libraries that a program asks for: each once, in the order of their
+/// kinds and names.
+pub fn libraries(node: Option<&Node>) -> Vec<(char, String)> {
+    let mut found: Vec<(char, String)> = Vec::new();
+    let mut work: Vec<&Node> = node.into_iter().collect();
+    while let Some(node) = work.pop() {
+        match node {
+            Node::Word(w) => {
+                if let Some((kind, name)) = w.val.strip_prefix(LIBRARY).and_then(|rest| rest.split_once(' ')) {
+                    found.extend(kind.chars().next().map(|kind| (kind, name.to_string())));
+                }
+            }
+            Node::Sequence(s) => work.extend([&*s.left, &*s.right]),
+            Node::Scope(s) => work.extend(s.body.as_deref()),
+            Node::Match(m) => work.extend(m.arms.iter().filter_map(|arm| arm.body.body.as_deref())),
+            Node::Typed(t) => work.push(&t.node),
+            Node::Literal(_) | Node::Build(_) => {}
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Gives the foreign functions that the code calls their numbers, in the
+/// order they are met in, and each call the number in place of the text.
+pub fn number(prog: &mut [Quotation]) -> Result<Vec<Func>, Error> {
+    let mut funcs: Vec<Func> = Vec::new();
+    for quot in prog {
+        for instr in &mut quot.instrs {
+            if instr.op != Op::Ccall {
+                continue;
+            }
+            let func = match &instr.arg1 {
+                Arg::Const(Lit::Str(text)) => Func::parse(text),
+                _ => None,
+            };
+            let func = func.ok_or_else(|| Error::Internal("a call of no C function".to_string()))?;
+            let at = match funcs.iter().position(|known| *known == func) {
+                Some(at) => at,
+                None => {
+                    funcs.push(func);
+                    funcs.len() - 1
+                }
+            };
+            instr.arg1 = Arg::Const(Lit::Num(at as i64));
+        }
+    }
+    Ok(funcs)
+}
