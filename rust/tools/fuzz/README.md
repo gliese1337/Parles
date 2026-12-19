@@ -81,6 +81,8 @@ nothing.
 | `dump.rs` | an example program that prints syntax trees, for comparing two parsers on `gen_soup.py`'s output (instructions inside) |
 | `llvmdiff.py PARLESC PARLESVM LIBRARY [--fragment] FILE...` | the programs that do something else as a binary made of their LLVM code (`parlesc --llvm`, `clang`, the library `target/release/libparles.a`) than on the machine: in what they print, in what they say when they are stopped, or in their status. Needs a `clang` of LLVM 18 or later (`--clang` names it); or, with `-` for the library, neither: the binary is the one that a `parlesc` built with the feature `native` makes by itself (`parlesc -o`). `--opt -O0` is for the other ways the code is made |
 
+| `gen_ints.py COUNT SEED [--check PARLESC PARLESVM]` | programs of arithmetic and conversions on the integer types, some of it before `main`, and what each should print and how it should end, worked out with Python's integers; with `--check`, the programs that the compiler and the machine do something else with |
+
 All of them exit with status 1 if they found something.
 
 ## Changing what the type checker accepts

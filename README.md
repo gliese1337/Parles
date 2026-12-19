@@ -194,6 +194,18 @@ Whatever else would stop a program stops the compiler there with the same words:
 
 Three things follow. What is worked out there is worked out once, when the program is compiled, however often it is run: a table that takes a second to build costs the program nothing. Statements that never end are a program that is never compiled, since the compiler runs them for as long as they take. And the compiled program holds the values as they were when the last statement had run, and of those only what `main` can still get at: the code of the statements is not in it, nor is a table that was only looked things up in on the way.
 
+Numbers
+-----
+
+The types of numbers are the integers of C: `i8`, `i16`, `i32`, `i64`, `u8`, `u16` and `u32` (`u64`, `f32` and `f64` are to come). A number written in a program is of whichever of them its use needs, and `i64` if nothing says:
+
+    \x 200 : u8
+    + x 55                          _255, a u8_
+    + x 56                          _stops the program: integer overflow_
+    \y 300 : u8                     _error: The number 300 is not a u8: 0 to 255_
+
+Arithmetic and comparison are on two numbers of one type, and there is no silent conversion: `+ x 1` makes the `1` a `u8`, and `+ x y` with `y : i16` is a type error. The name of a type is the word that converts to it, `i64 x` or `x.i64`, which stops the program if the number is not one of the type (`u8 256`). A word such as `\double [x -> + x x]` is a word of one number type, the one its uses give it. See "Number types" in `rust/README.md`.
+
 Declaring the type of a word
 -----
 

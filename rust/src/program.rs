@@ -244,6 +244,14 @@ pub enum Op {
     /// What was kept, as a string: every line with its end.  What the
     /// program prints from here on is written again.
     Kept,
+    /// The number in the first argument, if it is a number of the integer
+    /// type whose number (`types::code_of`) is the second; the program is
+    /// stopped if it is not.  This is what follows arithmetic on a type
+    /// narrower than the machine's numbers: the result overflowed.
+    Fit,
+    /// The same, for a number that is converted to the type: the program is
+    /// stopped with the number and the type.
+    To,
     /// Makes a program of the system, or an object file: the first argument
     /// is the name of the file to write and the second the LLVM code.
     /// Popped from the stack are the name that the code goes by, how fast
@@ -253,7 +261,7 @@ pub enum Op {
     Native,
 }
 
-const OPS: [(Op, &str); 47] = [
+const OPS: [(Op, &str); 49] = [
     (Op::Mov, "mov"),
     (Op::Add, "add"),
     (Op::Sub, "sub"),
@@ -301,6 +309,8 @@ const OPS: [(Op, &str); 47] = [
     (Op::Keep, "keep"),
     (Op::Kept, "kept"),
     (Op::Native, "native"),
+    (Op::Fit, "fit"),
+    (Op::To, "to"),
 ];
 
 impl Op {

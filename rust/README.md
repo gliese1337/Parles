@@ -1751,15 +1751,95 @@ to the other; argument lists, the fields of a declared type and the final
 stack that `parlesvm` prints are in the order of a call, top first, as they
 always were.
 
-The type of numbers is `i64`: until the types of numbers were to be C's
-(`i8` to `u64`, `f32`, `f64`: see `ffi-design.md`; the others are not built
-yet) it was called `num`, and it is the same type, a signed integer of 64
-bits whose overflow stops the program. `tools/numtypes.py src` rewrites the
+What was the one type of numbers, `num`, is `i64`: the types of numbers are
+to be C's (see "Number types" below, and `ffi-design.md`), and `i64` is the
+same type as `num` was, a signed integer of 64 bits whose overflow stops the
+program. `tools/numtypes.py src` rewrites the
 types of a program (`num` becomes `i64` where a type is written, and a word
 or a variable called `num` is left alone); `msg` does it for a message, and
 `lines` for a file of programs, one to a line. A program that still says
 `num` is told so: `Unknown type: num (the type that was num is i64:
 tools/numtypes.py rewrites a program)`.
+
+## Number types
+
+The types of integers are `i8`, `i16`, `i32`, `i64`, `u8`, `u16` and `u32`
+(`u64` and the floating-point types of `ffi-design.md` are not built yet).
+
+* A number written in a program is of whatever integer type its use needs,
+  and `i64` if nothing says: `\x 200 : u8`, `+ x 55`. One that its type does
+  not have is an error of the compiler, `The number 300 is not a u8: 0 to
+  255` (of several, the least is the one that is said).
+* `+ - * / %`, `<`, `>` and `/%` take two numbers of one type and stay in
+  it: `+ x y` with `x : u8` and `y : i16` is `Cannot unify i16 with u8`. A
+  result that the type does not have stops the program (`integer
+  overflow`), below zero for an unsigned type too.
+* The name of a type is a word that converts a number of any integer type
+  to it, `i64 x`, `x.u8`, and stops the program if the type does not have
+  the number: `u8: 256 is not one (0 to 255)`. (So a definition called `i8`
+  or `u32` is now another word of that name, as one called `+` is.)
+* `%d %x %X %o %c` take a number of any integer type.
+* The type of a number that nothing has settled is one type, to be known
+  later, and not any type: `\double [x -> + x x]` is a word of one number
+  type, the one its uses give it, and `double (5 : u8); double (7 : i16)` is
+  an error. What is still open when the whole program has been gone through
+  is `i64`. In a message such a type is shown as `i64`, so what is said of a
+  number where something else was wanted is what was said when numbers had
+  one type (`Cannot unify str with i64`).
+
+In the type checker a type that is not known yet and can only be a number's
+is a type variable whose name says so (`types::kind_of`: `%` for a number,
+`$` for an integer, which are the same thing until there are floating-point
+types). Such a variable is given no type but a number's, and of two
+variables the one that can stand for more is given the other. It is never
+generalised (`generalizable`), is among the free variables of a type for
+everything but the bookkeeping of `unify` (where a literal of literals of
+numbers would otherwise keep sets of them at every level: `plain`,
+`numbered`), is copied as one (`fresh_map`, `stand_in`), and for an
+overloaded word counts as a number that fits as things are (`l_run`).
+`default_numbers` gives the ones that are left the type `i64` when the
+program has been gone through, before the overloaded uses that are left take
+their first candidates. The compiler in Parles writes such a type as a type
+named `%` of one ordinary variable, which behaves the same (see `numvar`
+there).
+
+In the machine every integer is the number of 64 bits that it was, and the
+width is in the code: arithmetic on a type narrower than that is the
+machine's operation followed by `fit`, which stops the program if the result
+is not a number of the type (`+` on `u8` compiles to `r0 = add r0 r1` and
+`s = fit r0 #5`: the types are numbered in the order above, from 1), and a
+conversion is `to`, which is `fit` with another message. The type checker
+notes the type that it finds for each use of a word of arithmetic and for
+each number written (`note_number`, by the place of the node; in Parles, by
+a number that each use is given before the types are found), and when it is
+done the word says which type it is on if that is not `i64` (`+:u8`), which
+is what the code generator looks up. So the code of a program that has only
+`i64` in it is the code it was.
+
+What was measured (against ea849f2, where `num` became `i64`):
+
+* The compiler on 17,422 generated programs and fragments of before
+  (converted by `numtypes.py`) writes the same code and says the same of all
+  but 2, both mutations of overloaded words inside recursive words three
+  deep: one is refused with another message, one that was refused is now
+  compiled. 728 programs of recursive words in recursive words
+  (`gen_apart.py`, without the ones that call a word `i8` or `i16`): the
+  same code for the 581 that compile, another message for 2 of the others.
+* `tools/fuzz/gen_ints.py` writes programs of arithmetic and conversions on
+  the seven types and works out, with Python's integers, what each should
+  print and how it should end: 4,000 programs (1,997 run to their end,
+  1,459 are stopped by an overflow, a division by zero or a conversion, 229
+  are stopped by the compiler where that happens before `main`, 315 are
+  refused for a number out of range or two types in one operation), none
+  different.
+* The two compilers write the same program and the same LLVM code for 1,500
+  of those, and the same program or message for 3,797 programs and
+  fragments of before; a program made of the code does what the machine
+  does (`llvmdiff.py` with `-`: 900 of them, 769 compile and run, some with
+  `-O0`).
+* How long: the compiler in Parles compiling itself runs 400 million
+  instructions of the machine where it ran 347 million (15% more); `parlesc`
+  on a literal of 100,000 numbers takes what it took (0.8 s).
 
 ## The Python implementation
 

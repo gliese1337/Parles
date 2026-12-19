@@ -31,13 +31,15 @@
 //! where a less polymorphic one is wanted but not the reverse.
 
 use crate::ast::{
-    flat, islet, letchain, node_id, Arm, Lit, Match, Node, Scope, ScopeKind, SeqKind, ARGS, ENTRY,
+    flat, islet, letchain, node_id, Arm, Lit, Literal, Match, Node, Scope, ScopeKind, SeqKind, ARGS, ENTRY,
     EXIT, START, TOP,
 };
-use crate::builtins::{item_word, ITER, SIZE};
+use crate::builtins::{item_word, ARITHMETIC, ITER, SIZE};
 use crate::data::{builtin_app, Data, BUILTIN_TYPES};
 use crate::format::{self, ArgType};
-use crate::types::{FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet};
+use crate::types::{
+    kind_of, range_of, FuncType, Key, Kind, Name, Poly, StackType, Type, TypeApp, VarSet, DEFAULT_NUMBER, INTEGERS,
+};
 use crate::Error;
 use std::cell::{Cell, RefCell};
 use crate::alphavary::{Origins, Overloads};
@@ -610,6 +612,12 @@ pub struct Checker {
     /// another, inside another, is a chain of such variables, and finding
     /// what is free at one end must not mean walking to the other.)
     within: HashMap<Name, VarSet>,
+    /// the variables whose set in `within` is without the variables for the
+    /// types of numbers that were free in the value
+    numbered: HashSet<Name>,
+    /// while the free variables of a value are found for `unify`: whether a
+    /// variable for the type of a number was met, and left out
+    plain: Cell<Option<bool>>,
     /// row variable -> stack
     rsub: HashMap<Name, StackType>,
     /// the variables given a value so far, in order (see `undo`)
@@ -646,6 +654,9 @@ pub struct Checker {
     declared: Declared,
     /// the uses of shared field names that are not settled yet, in the
     /// order they were met
+    /// the variables for the types of numbers that were made (see
+    /// `number`)
+    open_numbers: Vec<Name>,
     pending: Vec<Pending>,
     /// the candidates of each overloaded reference, by the name it was given
     overloads: HashMap<String, Vec<String>>,
@@ -789,6 +800,8 @@ impl Checker {
             count: 0,
             vsub: HashMap::new(),
             within: HashMap::new(),
+            numbered: HashSet::new(),
+            plain: Cell::new(None),
             guessing: Vec::new(),
             most: GUESSED_SIZE,
             outgrown: Cell::new(false),
@@ -808,6 +821,7 @@ impl Checker {
             met: HashSet::new(),
             apart: Vec::new(),
             declared: Declared::default(),
+            open_numbers: Vec::new(),
             pending: Vec::new(),
             overloads: HashMap::new(),
             origins: HashMap::new(),
@@ -924,6 +938,7 @@ impl Checker {
                 self.vsub.remove(&name);
                 if !self.within.is_empty() {
                     self.within.remove(&name);
+                    self.numbered.remove(&name);
                 }
             }
         }
@@ -1195,7 +1210,18 @@ impl Checker {
                             // (left out)
                             break;
                         }
-                        if let Some(vars) = self.within.get(name) {
+                        // (a set that was kept without the variables for
+                        // the types of numbers that there were is of use
+                        // only where they are not wanted: see `unify`)
+                        let kept = match self.within.get(name) {
+                            Some(vars) if !self.numbered.contains(name) => Some(vars),
+                            Some(vars) if self.plain.get().is_some() => {
+                                self.plain.set(Some(true));
+                                Some(vars)
+                            }
+                            _ => None,
+                        };
+                        if let Some(vars) = kept {
                             // what was free in its value, as far as it still is
                             for (kind, var) in vars {
                                 match kind {
@@ -1218,7 +1244,11 @@ impl Checker {
                                 break;
                             }
                             None => {
-                                acc.insert((Kind::Value, name.clone()));
+                                if self.plain.get().is_some() && kind_of(name) != 0 {
+                                    self.plain.set(Some(true));
+                                } else {
+                                    acc.insert((Kind::Value, name.clone()));
+                                }
                                 break;
                             }
                         }
@@ -1317,7 +1347,10 @@ impl Checker {
     /// are free in the type of nothing in scope outside it.
     fn generalizable(&self, f: &FuncType) -> VarSet {
         let mut free = self.free_func(f);
-        free.retain(|(_, name)| self.level_of(name) >= self.level);
+        // (the type of a number that is not known yet is one type, to be
+        // known later, and not any type: see "Number types")
+        let open = |kind: &Kind, name: &Name| *kind == Kind::Value && kind_of(name) != 0;
+        free.retain(|(kind, name)| self.level_of(name) >= self.level && !open(kind, name));
         if cfg!(debug_assertions) && self.scopes.open.len() + self.stood() <= 64 {
             // the definition, which the levels are a quick way to (checked
             // where it is not too slow a way)
@@ -1327,7 +1360,8 @@ impl Checker {
             for use_ in &self.pending {
                 self.pending_vars(use_, &mut bound);
             }
-            let slow: VarSet = self.free_func(f).into_iter().filter(|k| !bound.contains(k)).collect();
+            let slow: VarSet =
+                self.free_func(f).into_iter().filter(|k| !bound.contains(k) && !open(&k.0, &k.1)).collect();
             // (not all the variables were looked for where a type has
             // outgrown what a type may be: see `Checker::outgrew`)
             assert!(free == slow || self.outgrown.get(), "levels disagree with the variables in scope");
@@ -1505,7 +1539,51 @@ impl Checker {
     }
 
     fn fresh_map(&mut self, qvars: &VarSet) -> HashMap<Key, Type> {
-        qvars.iter().map(|k| (k.clone(), Type::Var(self.fresh()))).collect()
+        qvars
+            .iter()
+            .map(|k| {
+                // (a variable for the type of a number stays one)
+                let name = match (k.0, kind_of(&k.1)) {
+                    (Kind::Value, 1) => self.new_number('%'),
+                    (Kind::Value, 2) => self.new_number('$'),
+                    _ => self.fresh(),
+                };
+                (k.clone(), Type::Var(name))
+            })
+            .collect()
+    }
+
+    /// A new variable for the type of a number (`%`) or of an integer
+    /// (`$`).  It is noted: one that has no type when the program has been
+    /// gone through is given the type that numbers have if nothing says.
+    fn new_number(&mut self, prefix: char) -> Name {
+        let name = self.name(prefix);
+        self.open_numbers.push(name.clone());
+        name
+    }
+
+    /// Gives the variables for the types of numbers that have no type yet
+    /// the one that numbers have if nothing says.  Whether any was.
+    fn default_numbers(&mut self) -> Check<bool> {
+        let mut any = false;
+        for name in std::mem::take(&mut self.open_numbers) {
+            let var = Type::Var(name);
+            if matches!(self.vprune(&var), Type::Var(_)) {
+                self.solve(Job::Relate(var, Type::atom(DEFAULT_NUMBER), Relation::Unify))?;
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    /// Notes the type that a number written in the program, or the result
+    /// of a word of arithmetic, has where it is written: `node` is where.
+    /// It is noted as the types of binders are, and found again by
+    /// `set_types`, which stops at a number that its type does not have
+    /// and has the result of arithmetic on a narrow type looked at.
+    fn note_number(&mut self, node: &Node, ty: Type) {
+        let b = Binding::make(ty, true, VarSet::new(), false, FIXED);
+        self.records.push(Record::Binder(number_key(node), b));
     }
 
     /// Replace quantified variables with fresh unknowns.
@@ -1677,15 +1755,49 @@ impl Checker {
     /// Make two value types equal.
     fn unify(&mut self, a: &Type, b: &Type, jobs: &mut Vec<Job>) -> Check<()> {
         let (mut a, mut b) = (self.vprune(a).clone(), self.vprune(b).clone());
+        let mut swapped = false;
         if !matches!(a, Type::Var(_)) && matches!(b, Type::Var(_)) {
             std::mem::swap(&mut a, &mut b);
+            swapped = true;
+        }
+        // A variable that stands for the type of a number (`types::kind_of`)
+        // is given no other type, and of two variables the one that can
+        // stand for more is the one given a value.  What is said of a type
+        // that is no number's is what was said when the type of every
+        // number was the one that the variable is if nothing says.
+        match (&a, &b) {
+            (Type::Var(x), Type::Var(y)) => {
+                // (of two for numbers, the later made is given the earlier:
+                // the many numbers of a long literal then each stand for
+                // one variable, and not each for the one before it)
+                let later = kind_of(x) != 0 && kind_of(y) == kind_of(x) && Checker::number(x) < Checker::number(y);
+                if kind_of(y) < kind_of(x) || later {
+                    std::mem::swap(&mut a, &mut b);
+                }
+            }
+            (Type::Var(x), other) if kind_of(x) != 0 => {
+                if !matches!(other, Type::Atom(name) if INTEGERS.contains(&&**name)) {
+                    let number = Type::atom(DEFAULT_NUMBER);
+                    return if swapped { self.unify(&b, &number, jobs) } else { self.unify(&number, &b, jobs) };
+                }
+            }
+            _ => {}
         }
         match (&a, &b) {
             (Type::Var(x), _) => {
                 if a == b {
                     return Ok(());
                 }
+                // The free variables of the value, but for the variables
+                // for the types of numbers: those are never generalised and
+                // stand for no type with variables in it, so nothing that
+                // is done here with the set needs them, and a literal of
+                // literals of numbers, however deep, has one at each level
+                // (the sets kept in `within` would be the square of that).
+                // Whether there were any is noted with the set.
+                self.plain.set(Some(false));
                 let free = self.free(&b);
+                let numbers = self.plain.replace(None) == Some(true);
                 if free.contains(&(Kind::Value, x.clone())) {
                     return Err(format!(
                         "Recursive type: {} occurs in {}",
@@ -1695,10 +1807,17 @@ impl Checker {
                 }
                 self.lower(&free, self.level_of(x));
                 self.given(x, &free);
+                if numbers {
+                    // (as if one of them were the last variable made)
+                    self.oldest = self.oldest.min(Checker::number(x).unwrap_or(0));
+                }
                 self.trail.push((Kind::Value, x.clone()));
                 self.vsub.insert(x.clone(), b.clone());
                 if matches!(&b, Type::App(a) if !a.args.is_empty()) {
                     self.within.insert(x.clone(), free);
+                    if numbers {
+                        self.numbered.insert(x.clone());
+                    }
                 }
                 Ok(())
             }
@@ -1757,7 +1876,16 @@ impl Checker {
     /// wanted, instantiating polymorphic actual types and checking that
     /// actual types are polymorphic enough for polymorphic expected ones.
     fn subsume(&mut self, actual: &Type, expected: &Type, jobs: &mut Vec<Job>) -> Check<()> {
-        let (a, e) = (self.vprune(actual).clone(), self.vprune(expected).clone());
+        let (mut a, mut e) = (self.vprune(actual).clone(), self.vprune(expected).clone());
+        // (a variable for the type of a number is that type where the other
+        // side is not the type of a number: see `unify`)
+        let number = |t: &Type| matches!(t, Type::Var(x) if kind_of(x) != 0);
+        let other = |t: &Type| !matches!(t, Type::Var(_)) && !matches!(t, Type::Atom(n) if INTEGERS.contains(&&**n));
+        if number(&a) && other(&e) {
+            a = Type::atom(DEFAULT_NUMBER);
+        } else if number(&e) && other(&a) {
+            e = Type::atom(DEFAULT_NUMBER);
+        }
         match (&a, &e) {
             (Type::Var(_), Type::Forall(..)) => self.unify(&a, &e, jobs),
             (_, Type::Forall(..)) => self.check_poly(&a, &e, jobs),
@@ -2147,7 +2275,12 @@ impl Checker {
                     "a row variable is in the stack under it"
                 );
                 assert!(
-                    free.iter().all(|(_, name)| self.level_of(name) <= level) || self.outgrown.get(),
+                    // (but a variable for the type of a number, which is
+                    // never generalised and has no level to speak of: see
+                    // `unify`)
+                    free.iter().all(|(kind, name)| {
+                        self.level_of(name) <= level || (*kind == Kind::Value && kind_of(name) != 0)
+                    }) || self.outgrown.get(),
                     "a variable is above the level of the row it is under"
                 );
             }
@@ -2746,13 +2879,25 @@ impl Checker {
         match node {
             Node::Literal(l) => match &l.val {
                 Lit::Fmt(text) => Ok((self.format_effect(text)?, true)),
-                Lit::Num(_) => Ok((self.produce(Type::atom("i64")), false)),
+                Lit::Num(_) => {
+                    // an integer of whatever integer type its use needs
+                    let ty = Type::Var(self.new_number('$'));
+                    self.note_number(node, ty.clone());
+                    Ok((self.produce(ty), false))
+                }
                 Lit::Str(_) => Ok((self.produce(Type::atom("str")), false)),
             },
             Node::Word(w) if w.val.starts_with(':') => Ok((self.own_word(&w.val)?, true)),
             Node::Word(w) if crate::alphavary::overloaded(&w.val) => {
                 let names = self.overloads.get(&w.val).cloned().unwrap_or_default();
-                Ok((self.overloaded(w, &names)?, true))
+                let effect = self.overloaded(w, &names)?;
+                // (if it turns out to be the word of arithmetic of its name)
+                if ARITHMETIC.contains(&Checker::source_name(&w.val)) {
+                    if let Some(result) = effect.output.top.last() {
+                        self.note_number(node, result.clone());
+                    }
+                }
+                Ok((effect, true))
             }
             Node::Word(w) => {
                 let shared = !self.declared.shared.is_empty()
@@ -2783,6 +2928,14 @@ impl Checker {
                 let t = self.instantiate(&b.quantified, &b.ty);
                 if !b.word {
                     return Ok((self.produce(t), false));
+                }
+                // the type of what a word of arithmetic leaves
+                if place == 0 && ARITHMETIC.contains(&w.val.as_str()) && !self.forward.contains_key(&w.val) {
+                    if let Type::Func(f) = &t {
+                        if let Some(result) = f.output.top.last() {
+                            self.note_number(node, result.clone());
+                        }
+                    }
                 }
                 match t {
                     Type::Func(f) => Ok((Rc::try_unwrap(f).unwrap_or_else(|f| (*f).clone()), true)),
@@ -3385,17 +3538,44 @@ impl Checker {
                     } else if own(self, l, &b) {
                         (&b, &a)
                     } else {
-                        l.bound = true;
+                        // (the type of a number that is not known yet is
+                        // known to be one: a number fits it as things are)
+                        if !(numberish(&a) && numberish(&b)) {
+                            l.bound = true;
+                        }
                         if matches!(a, Type::Var(_)) {
                             (&a, &b)
                         } else {
                             (&b, &a)
                         }
                     };
+                    // (a variable for the type of a number: see `unify`)
+                    let (var, other) = match (var, other) {
+                        (Type::Var(v), Type::Var(o)) if kind_of(o) < kind_of(v) => {
+                            if !self.l_own(l, o) && kind_of(o) == 0 {
+                                l.bound = true;
+                            }
+                            (other, var)
+                        }
+                        // (a variable of the candidate's own stands for the
+                        // number type of the use, not the other way round)
+                        (Type::Var(v), Type::Var(o))
+                            if kind_of(o) == kind_of(v) && kind_of(v) != 0 && !self.l_own(l, v) && self.l_own(l, o) =>
+                        {
+                            (other, var)
+                        }
+                        _ => (var, other),
+                    };
                     let name = match var {
                         Type::Var(name) => name.clone(),
                         _ => unreachable!("one of the two is a variable"),
                     };
+                    if kind_of(&name) != 0
+                        && !matches!(other, Type::Var(_))
+                        && !matches!(other, Type::Atom(n) if INTEGERS.contains(&&**n))
+                    {
+                        return false;
+                    }
                     if !matches!(other, Type::Var(_))
                         && self.l_walk(l, &(Kind::Value, name.clone()), Look::Type(other.clone()))
                     {
@@ -4075,6 +4255,25 @@ impl Checker {
     /// end of the program (`last`) there is nothing left to settle them, and
     /// they are an error.
     fn settle_fields(&mut self, mark: usize, last: bool) -> Check<()> {
+        if last {
+            // what no use has given a number type is given the one that
+            // numbers have if nothing says
+            // (again for as long as something comes of it: a use that is
+            // settled then can have a number of its own)
+            let mut seen = None;
+            loop {
+                self.settle_fields_once(mark, false)?;
+                let now = (self.pending.len(), self.waiting);
+                if seen == Some(now) || !self.default_numbers()? {
+                    break;
+                }
+                seen = Some(now);
+            }
+        }
+        self.settle_fields_once(mark, last)
+    }
+
+    fn settle_fields_once(&mut self, mark: usize, last: bool) -> Check<()> {
         if self.pending.len() <= mark {
             return Ok(());
         }
@@ -4124,7 +4323,9 @@ impl Checker {
                     continue;
                 }
                 let (number, args) = match self.vprune(&self.pending[i].from) {
-                    Type::Var(_) => {
+                    // (a variable for the type of a number is known not to
+                    // be a declared type, a tuple, a vector or a map)
+                    Type::Var(x) if kind_of(x) == 0 => {
                         i += 1;
                         continue;
                     }
@@ -4801,7 +5002,13 @@ impl Checker {
                 || key.0 == Kind::Rigid
                 || self.row_skolems.contains(&key.1);
             if !own && !self.apart[i].renamed.contains_key(&key) {
-                let var = self.name_at('#', level);
+                // (what stands in for the type of a number is one too)
+                let prefix = match (key.0, kind_of(&key.1)) {
+                    (Kind::Value, 1) => '%',
+                    (Kind::Value, 2) => '$',
+                    _ => '#',
+                };
+                let var = self.name_at(prefix, level);
                 self.apart[i].order.push((key.clone(), var.clone()));
                 self.apart[i].renamed.insert(key, Type::Var(var));
             }
@@ -4857,13 +5064,21 @@ impl Checker {
             && lets.iter().all(|b| {
                 b.ty.all_written(|kind, name| {
                     let key = (kind, name.clone());
-                    b.quantified.contains(&key) || free.contains(&key)
+                    // (the type of a number that is not known yet is one
+                    // type wherever the words are used: it stays as it is)
+                    // (the type of a number that is not known yet is one
+                    // type wherever the words are used: it stays as it is)
+                    b.quantified.contains(&key) || free.contains(&key) || (kind == Kind::Value && kind_of(name) != 0)
                 })
             });
         if whole {
             // what is kept has variables of its own (it is put away before
             // the variables it was worked out with are given values)
+            // (those are no numbers of the program: what is kept has no
+            // type until it is used)
+            let open = self.open_numbers.len();
             let renamed = self.fresh_map(&free);
+            self.open_numbers.truncate(open);
             let name = |t: &Type| match t {
                 Type::Var(name) => name.clone(),
                 _ => unreachable!("a variable is renamed to a variable"),
@@ -5331,7 +5546,7 @@ impl Checker {
         let mut top: Vec<Type> = format::args(&pieces)
             .into_iter()
             .map(|arg| match arg {
-                ArgType::Num => Type::atom("i64"),
+                ArgType::Num => Type::Var(self.new_number('$')),
                 ArgType::Str => Type::atom("str"),
             })
             .collect();
@@ -5749,6 +5964,9 @@ impl<'a> Namer<'a> {
                     pieces.push("(".to_string());
                     work.extend(inside(&p.body));
                 }
+                // (the type of a number that is not known yet is shown as
+                // what it is if nothing says)
+                Show::Type(Type::Var(name)) if kind_of(name) != 0 => pieces.push(DEFAULT_NUMBER.to_string()),
                 Show::Type(Type::Var(name)) | Show::Type(Type::Skolem(name)) => {
                     let name = self.name((Kind::Value, name.clone()), "abcdefgh");
                     pieces.push(format!("'{}", name));
@@ -5847,6 +6065,7 @@ pub fn typecheck(
     let effect = checker.infer(node.as_ref()).map_err(Error::Type)?;
     checker.grounded(false).map_err(Error::Type)?;
     checker.settle_fields(0, true).map_err(Error::Type)?;
+    checker.default_numbers().map_err(Error::Type)?;
     checker.grounded(true).map_err(Error::Type)?;
     let effect = checker.resolve_func(&effect);
     let mut types: HashMap<String, Option<Type>> = HashMap::new();
@@ -5925,14 +6144,63 @@ pub fn typecheck(
     Ok((effect, checker.entry.is_some()))
 }
 
+/// The name that the type of a number written at `node` is noted by.
+fn number_key(node: &Node) -> String {
+    format!("\u{0}{}", node as *const Node as usize)
+}
+
+/// A number type with its article.
+fn article(ty: &str) -> String {
+    format!("{} {}", if ty.starts_with('i') { "an" } else { "a" }, ty)
+}
+
+/// A word of arithmetic on a type narrower than the machine's numbers says
+/// which: the code generator has the result looked at (`builtins::ops`).
+fn narrow(w: &mut crate::ast::Word, number: Option<&str>) {
+    if let Some(ty) = number {
+        if ty != DEFAULT_NUMBER && ARITHMETIC.contains(&w.val.as_str()) && range_of(ty).is_some() {
+            w.val = format!("{}:{}", w.val, ty);
+        }
+    }
+}
+
+/// Is this the type of a number, or a variable for one?
+fn numberish(t: &Type) -> bool {
+    match t {
+        Type::Var(x) => kind_of(x) != 0,
+        Type::Atom(n) => INTEGERS.contains(&&**n),
+        _ => false,
+    }
+}
+
 fn set_types(
     node: &mut Node,
     types: &HashMap<String, Option<Type>>,
     resolved: &HashMap<String, String>,
     entry: Option<&str>,
 ) -> Result<(), String> {
+    let mut bad: Option<(i64, i64)> = None;
     let mut work = vec![node];
     while let Some(node) = work.pop() {
+        // the number types that were found (see `Checker::note_number`)
+        let number = match &*node {
+            Node::Literal(Literal { val: Lit::Num(_), .. }) | Node::Word(_) => match types.get(&number_key(node)) {
+                Some(Some(Type::Atom(name))) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Node::Literal(Literal { val: Lit::Num(n), .. }), Some(ty)) = (&*node, &number) {
+            if let Some((least, most)) = range_of(ty) {
+                // (of several, the least is the one that is said, and of
+                // one written at several types the first of the types:
+                // whichever way the program is gone through)
+                let this = (*n, crate::types::code_of(ty).unwrap_or(0));
+                if !(least..=most).contains(n) && bad.map_or(true, |b| this < b) {
+                    bad = Some(this);
+                }
+            }
+        }
         match node {
             // the words that the parser put into the program
             Node::Word(w) if w.val.starts_with(ENTRY) => {
@@ -5970,7 +6238,10 @@ fn set_types(
             }
             Node::Typed(t) => work.push(&mut t.node),
             Node::Word(w) if crate::alphavary::overloaded(&w.val) => match resolved.get(&w.val) {
-                Some(name) => w.val = name.clone(),
+                Some(name) => {
+                    w.val = name.clone();
+                    narrow(w, number.as_deref());
+                }
                 None => {
                     return Err(format!(
                         "Internal compiler error: the overloaded word {} was not settled",
@@ -5978,8 +6249,14 @@ fn set_types(
                     ))
                 }
             },
-            Node::Word(_) | Node::Literal(_) | Node::Build(_) => {}
+            Node::Word(w) => narrow(w, number.as_deref()),
+            Node::Literal(_) | Node::Build(_) => {}
         }
+    }
+    if let Some((n, code)) = bad {
+        let ty = crate::types::coded(code).unwrap_or(DEFAULT_NUMBER);
+        let (least, most) = range_of(ty).unwrap_or((0, 0));
+        return Err(format!("The number {} is not {}: {} to {}", n, article(ty), least, most));
     }
     Ok(())
 }

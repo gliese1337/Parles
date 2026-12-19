@@ -870,6 +870,8 @@ op!(parles_op_args, |rt, a, b| {
     Value::None
 });
 op!(parles_op_exit, |rt, a, b| finish(int(a)? as i32));
+op!(parles_op_fit, |rt, a, b| Value::Int(fit(int(a)?, int(b)?, false)?));
+op!(parles_op_to, |rt, a, b| Value::Int(fit(int(a)?, int(b)?, true)?));
 
 /// The items of the literal that ends here, the first written first.
 fn literal(rt: &mut Runtime) -> Result<Vec<Value>, String> {

@@ -100,3 +100,8 @@ Initialisation error: only main, and what it calls, can capture	\quiet [capture 
 Initialisation error: only main, and what it calls, can captured	\x length captured ; \main [argv argc -> x]
 Initialisation error: only main, and what it calls, can native	\x native "file" "code" "name" 1 #t ; \main [argv argc -> length x]
 status 3	\said [capture ; print "ab" ; captured] ; \main [argv argc -> length said]
+status 44	\a 200 : u8 ; \b - a 156 ; \main [argv argc -> i64 b]
+status 194	\a 30000 : i16 ; \q \r /% a 7 ; \main [argv argc -> + (i64 r) (i64 u8 % q 256)]
+Initialisation error: integer overflow	\a 200 : u8 ; \b + a 56 ; \main [argv argc -> i64 b]
+Initialisation error: integer overflow	\a -128 : i8 ; \b / a -1 ; \main [argv argc -> i64 b]
+Initialisation error: i8: 128 is not one (-128 to 127)	\a 128 ; \b i8 a ; \main [argv argc -> i64 b]

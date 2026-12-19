@@ -1,0 +1,22 @@
+#; "The integer types: a number written is of the type its use needs, arithmetic is on two
+    numbers of one type and stays in it, and the name of a type converts to it."
+\double [x -> + x x];
+\limit 4000000000 : u32;
+\main [argv argc ->
+    \a 200 : u8; \b 55 : u8;
+    print "%d %d" (+ a b) - a b;
+    \c -128 : i8;
+    print "%d %d" c + c 127;
+    \d 30000 : i16;
+    print "%d %d" (/ d 7) % d -7;
+    print "%d %x" limit limit;
+    \r \q /% (17 : i32) 5;
+    print "%d %d" q r;
+    \wide i64 limit;
+    print "%d" * wide 2;
+    print "%d" u8 - wide 3999999745;
+    print "%d" double 100 : i16;
+    \v #[1 2 (3 : u16)];
+    print "%d" + v.at 0 v.at 2;
+    print "%d" i8 c;
+    if < a b [1] [i64 - a b]]

@@ -18,6 +18,51 @@ use std::rc::Rc;
 /// The name of a type variable, row variable, rigid type or atom.
 pub type Name = Rc<str>;
 
+/// The types of integers, in the order of the numbers that the machine
+/// knows them by (`code_of`): the first is 1.
+pub const INTEGERS: [&str; 7] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32"];
+
+/// The least and the greatest number of an integer type.
+pub fn range_of(name: &str) -> Option<(i64, i64)> {
+    Some(match name {
+        "i8" => (i8::MIN as i64, i8::MAX as i64),
+        "i16" => (i16::MIN as i64, i16::MAX as i64),
+        "i32" => (i32::MIN as i64, i32::MAX as i64),
+        "i64" => (i64::MIN, i64::MAX),
+        "u8" => (0, u8::MAX as i64),
+        "u16" => (0, u16::MAX as i64),
+        "u32" => (0, u32::MAX as i64),
+        _ => return None,
+    })
+}
+
+/// The number that the machine knows an integer type by, and the type of a
+/// number.
+pub fn code_of(name: &str) -> Option<i64> {
+    INTEGERS.iter().position(|t| *t == name).map(|at| at as i64 + 1)
+}
+
+pub fn coded(code: i64) -> Option<&'static str> {
+    usize::try_from(code - 1).ok().and_then(|at| INTEGERS.get(at)).copied()
+}
+
+/// What kind of type a type variable can stand for, which is in the first
+/// character of its name: 0 any type, 1 the type of a number (`%`), 2 the
+/// type of an integer (`$`).  A variable of a kind is given no type that is
+/// not of the kind; of two variables, the one that can stand for more is
+/// given the other as its value.  (All the number types are integers so
+/// far, so the two kinds differ in name only.)
+pub fn kind_of(name: &str) -> u8 {
+    match name.as_bytes().first() {
+        Some(b'%') => 1,
+        Some(b'$') => 2,
+        _ => 0,
+    }
+}
+
+/// The type that a variable of a kind of number is if nothing says.
+pub const DEFAULT_NUMBER: &str = "i64";
+
 /// What a variable named in a set of variables stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {

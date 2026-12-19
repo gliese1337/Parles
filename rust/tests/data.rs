@@ -205,6 +205,11 @@ fn cases() -> Vec<(String, Want)> {
         (p(&[], r##"\x : foo 5; x"##), Fails("Type error: Unknown type: foo")),
         (p(&[], r##"[x : foo -> x]"##), Fails("Type error: Unknown type: foo")),
         (p(&[], r##"5 : foo"##), Fails("Type error: Unknown type: foo")),
+        // the types of integers: a number written must be one of its type
+        (p(&[], r##"\x 300 : u8; x"##), Fails("Type error: The number 300 is not a u8: 0 to 255")),
+        (p(&[], r##"\x -129 : i8; \y 70000 : i16; 1"##), Fails("Type error: The number -129 is not an i8: -128 to 127")),
+        (p(&[], r##"+ (1 : u8) (2 : i8)"##), Fails("Type error: Cannot unify i8 with u8")),
+        (p(&[], r##"\double [x -> + x x]; double (5 : u8); double (7 : i16)"##), Fails("Type error: Cannot unify i16 with u8")),
         // what the type of numbers was called
         (
             p(&[], r##"5 : num"##),

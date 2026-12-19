@@ -1,7 +1,7 @@
 A foreign function interface for Parles: design
 =====
 
-Status: a proposal, of which the first stage of step 1 is built: `num` is called `i64` everywhere, and `rust/tools/numtypes.py` converts a program (see "Stacks in types" in `rust/README.md`). The other nine number types, and everything after, are not. Written against 0885e14 ("Reduce linked runtime size"). Types are written as they are at that commit, bottom of the stack first and the top last; argument lists and calls with the first argument on top.
+Status: a proposal, of which part of step 1 is built: `num` is called `i64` everywhere (`rust/tools/numtypes.py` converts a program), and the integer types `i8 i16 i32 i64 u8 u16 u32` are there, with literals, arithmetic and conversions as Part 1 says (see "Number types" in `rust/README.md` for what was built and measured). `u64`, the floating-point types, suffixes on literals, and everything after step 1 are not. Written against 0885e14 ("Reduce linked runtime size"). Types are written as they are at that commit, bottom of the stack first and the top last; argument lists and calls with the first argument on top.
 
 What was asked
 -----

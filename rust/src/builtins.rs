@@ -24,8 +24,35 @@ fn offset(n: i64) -> Arg {
     Arg::Const(Lit::Num(n))
 }
 
+/// The words of arithmetic whose result may not fit the type of what they
+/// are given: the type checker says which type that is (`+:u8`) where it
+/// is not the machine's own.
+pub const ARITHMETIC: [&str; 6] = ["+", "-", "*", "/", "%", "/%"];
+
 /// The instructions a built-in word expands to, if `name` is one.
 pub fn ops(name: &str) -> Option<Vec<Instr>> {
+    // arithmetic on a narrow type: the machine's, and then the result must
+    // be a number of the type
+    let narrow = name.rsplit_once(':').filter(|(word, _)| ARITHMETIC.contains(word));
+    if let Some((word, ty)) = narrow {
+        let fit = Instr::new(Dest::Stack, Op::Fit, Arg::Reg(0), offset(crate::types::code_of(ty)?));
+        return Some(if word == "/%" {
+            // (the remainder always fits; the quotient is on top)
+            let mut code = ops(word)?;
+            code.extend([pop(Dest::Reg(0)), fit]);
+            code
+        } else {
+            let op = match ops(word)?.pop()?.op {
+                op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod) => op,
+                _ => return None,
+            };
+            vec![pop(Dest::Reg(0)), pop(Dest::Reg(1)), Instr::new(Dest::Reg(0), op, Arg::Reg(0), Arg::Reg(1)), fit]
+        });
+    }
+    // the name of an integer type is the word that converts to it
+    if let Some(code) = crate::types::code_of(name) {
+        return Some(vec![pop(Dest::Reg(0)), Instr::new(Dest::Stack, Op::To, Arg::Reg(0), offset(code))]);
+    }
     Some(match name {
         "+" => binary(Dest::Stack, Op::Add),
         "-" => binary(Dest::Stack, Op::Sub),
@@ -137,8 +164,12 @@ fn func(inrow: &str, intop: Vec<Type>, outrow: &str, outtop: Vec<Type>) -> FuncT
 pub fn typetable() -> Vec<(&'static str, FuncType)> {
     let num = || Type::atom("i64");
     let boolean = || Type::atom("bool");
-    let arith = || func("a", vec![num(), num()], "a", vec![num()]);
-    let compare = || func("a", vec![num(), num()], "a", vec![boolean()]);
+    // the two numbers of arithmetic are of one type, whichever it is (the
+    // name of the variable says that it is a number's: `types::kind_of`)
+    let any = || Type::var("%n");
+    let integer = || Type::var("$n");
+    let arith = || func("a", vec![any(), any()], "a", vec![any()]);
+    let compare = || func("a", vec![any(), any()], "a", vec![boolean()]);
     let branch = || Type::func(func("a", vec![], "b", vec![]));
     let vector = |of: Type| Type::app("vec", vec![of]);
     let map = || Type::app("map", vec![Type::var("b"), Type::var("c")]);
@@ -149,7 +180,15 @@ pub fn typetable() -> Vec<(&'static str, FuncType)> {
         ("*", arith()),
         ("/", arith()),
         ("%", arith()),
-        ("/%", func("a", vec![num(), num()], "a", vec![num(), num()])),
+        ("/%", func("a", vec![integer(), integer()], "a", vec![integer(), integer()])),
+        // the name of a number type converts a number of any type to it
+        ("i8", func("a", vec![integer()], "a", vec![Type::atom("i8")])),
+        ("i16", func("a", vec![integer()], "a", vec![Type::atom("i16")])),
+        ("i32", func("a", vec![integer()], "a", vec![Type::atom("i32")])),
+        ("i64", func("a", vec![integer()], "a", vec![Type::atom("i64")])),
+        ("u8", func("a", vec![integer()], "a", vec![Type::atom("u8")])),
+        ("u16", func("a", vec![integer()], "a", vec![Type::atom("u16")])),
+        ("u32", func("a", vec![integer()], "a", vec![Type::atom("u32")])),
         ("<", compare()),
         (">", compare()),
         // any two values of one type can be compared

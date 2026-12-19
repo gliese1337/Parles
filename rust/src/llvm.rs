@@ -175,11 +175,11 @@ declare i32 @parles_run(ptr, i32, ptr)
 
 /// The operations that are functions of the library, in the order of
 /// `program::Op`.
-const OPS: [&str; 43] = [
+const OPS: [&str; 45] = [
     "mov", "add", "sub", "mul", "div", "mod", "lt", "gt", "eq", "not", "dmod", "clos", "print", "pop",
     "and", "or", "fmt", "new", "get", "fld", "read", "file", "len", "char", "fail", "slice", "mark",
     "tup", "vec", "map", "at", "key", "has", "put", "size", "iter", "done", "next", "args", "exit",
-    "keep", "kept", "native",
+    "keep", "kept", "native", "fit", "to",
 ];
 
 /// The operations that the code does by itself, each a function that

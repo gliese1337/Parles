@@ -46,7 +46,8 @@
     "+" #t  "-" #t  "*" #t  "/" #t  "%%" #t  "/%%" #t  "<" #t  ">" #t  "=" #t  "not" #t  "and" #t  "or" #t
     "#t" #t  "#f" #t  "if" #t  "swap" #t  "dup" #t  "call" #t  "drop" #t  "print" #t  "read" #t  "read-file" #t
     "length" #t  "char-at" #t  "fail" #t  "slice" #t  "at" #t  "get" #t  "has" #t  "put" #t
-    "done" #t  "next" #t  "size" #t  "iter" #t  "capture" #t  "captured" #t  "native" #t};
+    "done" #t  "next" #t  "size" #t  "iter" #t  "capture" #t  "captured" #t  "native" #t
+    "i8" #t  "i16" #t  "i32" #t  "i64" #t  "u8" #t  "u16" #t  "u32" #t};
 #; "the character that a letter after a backslash stands for in a string"
 \escapes #{110 10  116 9  114 13  48 0  92 92  34 34};
 #; "the operations that LLVM code does by itself, each a function of the
@@ -141,6 +142,31 @@
 \internal [msg -> fail "Internal compiler error: %s" msg];
 
 \is-digit [c -> if > c 47 [< c 58] [#f]];
+
+#; "The types of integers, by the numbers that the machine knows them by
+    (types.rs): 0 if the name is none of them.  The least and the greatest
+    number of each."
+\int-code [a ->
+    if = a "i64" [4] [if = a "i8" [1] [if = a "i16" [2] [if = a "i32" [3]
+    [if = a "u8" [5] [if = a "u16" [6] [if = a "u32" [7] [0]]]]]]]];
+\is-int-type [a -> > (int-code a) 0];
+\int-types [cons "i8" cons "i16" cons "i32" cons "i64" cons "u8" cons "u16" cons "u32" nil];
+\int-least [a ->
+    if = a "i8" [-128] [if = a "i16" [-32768] [if = a "i32" [-2147483648]
+    [if = a "i64" [- -9223372036854775807 1] [0]]]]];
+\int-most [a ->
+    if = a "i8" [127] [if = a "i16" [32767] [if = a "i32" [2147483647]
+    [if = a "u8" [255] [if = a "u16" [65535] [if = a "u32" [4294967295] [9223372036854775807]]]]]]];
+#; "the words of arithmetic whose result may not fit the type of what they
+    are given (builtins.rs)"
+\is-arith [w -> or = w "+" or = w "-" or = w "*" or = w "/" or = w "%%" = w "/%%"];
+#; "A use of one of them is given a number before the types are found, after
+    a dot, which no word is written with, so that the type found for it can
+    be noted (number-uses, note-use); and the name of the type after a
+    colon when that is known and is not the machine's own (settled-node)."
+\dot-at [s i -> if < i s.length [if = 46 s.char-at i [i] [dot-at s + i 1]] [-1]];
+\is-numbered [s -> > (dot-at s 0) 0];
+\num-base [s -> s.slice 0 dot-at s 0];
 
 #; "An integer: a sign, then digits, which single underscores may separate.
     The digits are added up below zero, where there is room for one more."
@@ -1191,7 +1217,7 @@
     as written: without modules they are the same; a name that is not in
     scope becomes one that no type has"
 \type-name [tname pm ->
-    if or (is-value-var tname) or (= tname "any") or (= tname "i64") or (= tname "str") or (= tname "bool")
+    if or (is-value-var tname) or (= tname "any") or (is-int-type tname) or (= tname "str") or (= tname "bool")
        or (= tname "tuple") or (= tname "vec") or (= tname "map") = tname "cursor" [tname]
     [#match {some [e -> e.en-val] | none [cat tname "::"]} tb-get tname pm.pm-tab]];
 \canon-ty [pm -> #match {
@@ -1690,7 +1716,7 @@
                               fmap fcount d.d-access d.d-tctors d.d-decls) t]
             } first-dup nil names]]} v]}];
 \data-decl [d -> #match {decl [name params variants ->
-    if or = name "i64" or = name "str" or = name "bool" or = name "tuple" or = name "vec"
+    if or (is-int-type name) or = name "str" or = name "bool" or = name "tuple" or = name "vec"
        or = name "map" or = name "cursor" or = name "any" = name "forall"
         [type-error "%s cannot be declared as a type" name]
     [if d.d-types.has name [type-error "Type declared twice: %s" name]
@@ -2558,8 +2584,27 @@
 \guessing [st -> not = "" st.tc-guess.g-stuck];
 \outgrown [st -> type-error "Cannot infer a type for the recursive word(s) %s; declare one" st.tc-guess.g-stuck];
 
+#; "The type of a number that is not known yet is written here as a type
+    named %% of one variable: so it is no type but a number's, two of them
+    are one when their variables are, a variable that can be anything is
+    given it as any type, and a copy of it is one too.  It is the type that
+    its variable stands for once that is known (numvar-of), and the one that
+    numbers have if nothing says once the program has been gone through:
+    the variable called never then stands for the last variable that was
+    made by then (close-numbers).  (typechecker.rs, Number types: there the
+    name of the variable says that it is one.)"
+\numvar [v -> c-app "%%" cons (c-var v) nil];
+\is-numapp [#match {c-app [name args -> = name "%%"] | #else [x -> #f]}];
+\num-inner [#match {c-app [name args -> #match {c-var [v -> v] | #else [x -> 0]} nth 0 args] | #else [x -> 0]}];
+\is-int-atom [#match {c-atom [a -> is-int-type a] | #else [x -> #f]}];
+\closed-num [v st ->
+    if st.tc-vsub.has never [#match {c-var [last -> not > v last] | #else [x -> #f]} st.tc-vsub.get never] [#f]];
 \vprune [t st -> #match {
     c-var [v -> if st.tc-vsub.has v [vprune (st.tc-vsub.get v) st] [t]]
+  | c-app [name args ->
+        if = name "%%" [#match {
+            c-var [v -> if closed-num v st [c-atom "i64"] [numvar v]]
+          | #else [x -> x]} vprune (nth 0 args) st] [t]]
   | #else [x -> x]} t];
 \sprune [s st -> #match {cstk [row items ->
     if st.tc-rsub.has row
@@ -2618,7 +2663,7 @@
         \qs set-of vars;
         if any-bound st vars [minus acc qs iter ftv-stack b st ftv-stack a st #{}]
                              [fw-stack b qs st fw-stack a qs st acc]]
-  | c-app [name args -> ftv-list args st acc]} vprune t st];
+  | c-app [name args -> if = name "%%" [acc] [ftv-list args st acc]]} vprune t st];
 \ftv-list [items st acc -> #match {nil [acc] | cons [h t -> ftv-list t st ftv h st acc]} items];
 \ftv-stack [s st acc -> #match {cstk [row items -> ftv-list items st (acc.put row #t)]} sprune s st];
 \ftv-eff [e st acc -> #match {eff [a b -> ftv-stack b st ftv-stack a st acc]} e];
@@ -2630,7 +2675,7 @@
   | c-atom [a -> acc]
   | c-func [a b -> fw-stack b qs st fw-stack a qs st acc]
   | c-all [vars a b -> \q2 add-all qs vars; fw-stack b q2 st fw-stack a q2 st acc]
-  | c-app [name args -> fw-list args qs st acc]} t];
+  | c-app [name args -> if = name "%%" [acc] [fw-list args qs st acc]]} t];
 \fw-list [items qs st acc -> #match {nil [acc] | cons [h t -> fw-list t qs st fw h qs st acc]} items];
 \fw-stack [s qs st acc -> #match {cstk [row items ->
     fw-list items qs st (if qs.has row [acc] [ftv-stack (cstk row nil) st acc])]} s];
@@ -2646,6 +2691,19 @@
   | c-app [name args -> closed-list args qs]} t];
 \closed-list [items qs -> #match {nil [#t] | cons [h t -> if closed h qs [closed-list t qs] [#f]]} items];
 \closed-stack [s qs -> #match {cstk [row items -> if qs.has row [closed-list items qs] [#f]]} s];
+#; "The same, but for the types of numbers that are not known yet: a type
+    that is open only for those has no variable that could be generalised,
+    here or anywhere (see ftv), so it need not be looked through when
+    something is (env-bind)."
+\settled [t qs -> #match {
+    c-var [v -> qs.has v]
+  | c-rigid [n -> #f]
+  | c-atom [a -> #t]
+  | c-func [a b -> if settled-stack a qs [settled-stack b qs] [#f]]
+  | c-all [vars a b -> \q2 add-all qs vars; if settled-stack a q2 [settled-stack b q2] [#f]]
+  | c-app [name args -> if = name "%%" [#t] [settled-list args qs]]} t];
+\settled-list [items qs -> #match {nil [#t] | cons [h t -> if settled h qs [settled-list t qs] [#f]]} items];
+\settled-stack [s qs -> #match {cstk [row items -> if qs.has row [settled-list items qs] [#f]]} s];
 
 #; "the variables vars in the order they are first met in a function
     type, each with whether it is a row; the last first.  The items of a
@@ -2713,7 +2771,10 @@
         \qs named-qs nm2 qorder #t vars a b st;
         (if empty qs [cat "(" s] ["(forall %s . %s" (join " " qs) s]) nm2]
   | c-app [name args ->
-        if empty args [name nm] [sh-items args st nm; \s; \nm2; ("(%s%s)" name s) nm2]]} t];
+        #; "(the type of a number that is not known yet is shown as what it
+            is if nothing says)"
+        if = name "%%" ["i64" nm]
+        [if empty args [name nm] [sh-items args st nm; \s; \nm2; ("(%s%s)" name s) nm2]]]} t];
 \sh-inside [a b st nm ->
     sh-stack a st nm; \sa; \nm2;
     sh-stack b st nm2; \sb; \nm3;
@@ -2839,7 +2900,22 @@
                 [shared-maps t t2 mva (mra.put (qk-num x) (- 0 n)) mvb (mrb.put (qk-num y) (- 0 n)) st2]
                 [shared-maps t t2 (mva.put (qk-num x) (c-rigid n)) mra
                                   (mvb.put (qk-num y) (c-rigid n)) mrb st2]]} ys]} xs];
+#; "the type of a number that is not known yet: with another, with the
+    type of a number, and with anything else, of which is said what was
+    said when numbers had the one type"
+\unify-num [a b jobs st ->
+    #; "(of two, the later made is given the earlier: the many numbers of a
+        long piece of arithmetic then each stand for one variable, and not
+        each for the one before it)"
+    if and (is-numapp a) is-numapp b [
+        if < (num-inner a) num-inner b [unify (c-var num-inner b) (c-var num-inner a) jobs st]
+                                       [unify (c-var num-inner a) (c-var num-inner b) jobs st]]
+    [if is-numapp a
+        [if is-int-atom b [solve jobs bind-var (num-inner a) b st] [unify2 (c-atom "i64") b jobs st]]
+        [if is-int-atom a [solve jobs bind-var (num-inner b) a st] [unify2 a (c-atom "i64") jobs st]]]];
 \unify2 [a b jobs st ->
+    if or (is-numapp a) is-numapp b [unify-num a b jobs st] [unify3 a b jobs st]];
+\unify3 [a b jobs st ->
     if or is-rigid a is-rigid b [
         if = a b [solve jobs st] [
             showall a b st; \sa; \sb;
@@ -2873,10 +2949,14 @@
           | #else [x -> mismatch a b jobs st]} b]
       | #else [x -> mismatch a b jobs st]} a]];
 
+\num-other [t -> not or (is-var t) or (is-numapp t) is-int-atom t];
 \subsume [a0 e0 jobs st0 ->
-    \a vprune a0 st0;
-    \e vprune e0 st0;
-    \st shorten e0 e shorten a0 a st0;
+    \a1 vprune a0 st0;
+    \e1 vprune e0 st0;
+    \st shorten e0 e1 shorten a0 a1 st0;
+    #; "(the type of a number that is not known yet: see unify-num)"
+    \a if and (is-numapp a1) num-other e1 [c-atom "i64"] [a1];
+    \e if and (is-numapp e1) num-other a1 [c-atom "i64"] [e1];
     #match {
         c-all [ve ie oe -> if is-var a [unify a e jobs st] [check-poly a e jobs st]]
       | #else [x -> #match {
@@ -3012,7 +3092,9 @@
 \b-varies [#match {binding [t w qs varies id -> varies]}];
 \new-binding [t word qs -> binding t word qs (not closed t set-of qs) 0];
 \add-binding [name b en ->
-    env (en.e-table.put name b) (if b-varies b [cons b en.e-open] [en.e-open]) en.e-di];
+    env (en.e-table.put name b)
+        (if b-varies b [#match {binding [type w qs v id ->
+            if settled type set-of qs [en.e-open] [cons b en.e-open]]} b] [en.e-open]) en.e-di];
 
 #; "---------------------------------------------------------------- written types
 
@@ -3021,7 +3103,7 @@
     the foralls around it (a map)."
 
 \named [name nargs di ->
-    \builtin or = name "i64" or = name "str" = name "bool";
+    \builtin or (is-int-type name) or = name "str" = name "bool";
     #; "(a tuple is of any number of types)"
     \params if builtin [0] [if = name "tuple" [nargs] [if = name "vec" [1] [if or = name "map" = name "cursor" [2] [#match {
         some [number -> len dt-params type-of number di]
@@ -3096,13 +3178,19 @@
     \vec c-app "vec" one a;
     \m c-app "map" cons a one b;
     \cur c-app "cursor" cons a one b;
-    \arith b-word 1 (two num) 1 (one num) one 1;
-    \compare b-word 1 (two num) 1 (one bool) one 1;
+    #; "the two numbers of arithmetic are of one type, whichever it is"
+    \n numvar 2;
+    \arith b-word 1 (two n) 1 (one n) cons 1 one 2;
+    \compare b-word 1 (two n) 1 (one bool) cons 1 one 2;
+    \to [name -> b-word 1 (one n) 1 (one c-atom name) cons 1 one 2];
     \logic b-word 1 (two bool) 1 (one bool) one 1;
     \truth b-word 1 nil 1 (one bool) one 1;
     #{
         "+" arith  "-" arith  "*" arith  "/" arith  "%%" arith
-        "/%%" (b-word 1 (two num) 1 (two num) one 1)
+        "/%%" (b-word 1 (two n) 1 (two n) cons 1 one 2)
+        #; "the name of a number type converts a number of any type to it"
+        "i8" (to "i8")  "i16" (to "i16")  "i32" (to "i32")  "i64" (to "i64")
+        "u8" (to "u8")  "u16" (to "u16")  "u32" (to "u32")
         "<" compare  ">" compare
         "=" (b-word 1 (two a) 1 (one bool) cons 1 one 2)
         "not" (b-word 1 (one bool) 1 (one bool) one 1)
@@ -3287,6 +3375,10 @@
 \l-set [v t flag l -> loc (l.lo-vals.put v t) l.lo-rows l.lo-from (or l.lo-bound flag)];
 \l-prune [t l st -> #match {
     c-var [v -> if l.lo-vals.has v [l-prune (l.lo-vals.get v) l st] [c-var v]]
+  | c-app [name args ->
+        if = name "%%" [#match {
+            c-var [v -> numvar v]
+          | #else [x -> x]} l-prune (nth 0 args) l st] [c-app name args]]
   | #else [x -> x]} vprune t st];
 #; "a stack with no items known, as what its row stands for here"
 \l-local [s l -> #match {cstk [row items ->
@@ -3380,7 +3472,17 @@
         if not ok2 [#f l3 st] [l-run work2 l3 st]]];
 #; "(a polymorphic function is whichever of its types is wanted; where a
     polymorphic one is wanted, it must be at least that)"
-\l-same [a b rest l st -> #match {
+#; "(the type of a number that is not known yet is known to be one: a
+    number fits it as things are)"
+\l-num [a b rest l st ->
+    if and (is-numapp a) is-numapp b [
+        if = (num-inner a) num-inner b [l-run rest l st]
+           [l-run rest (l-set (num-inner a) (c-var num-inner b) #f l) st]]
+    [if is-numapp a
+        [if is-int-atom b [l-run rest (l-set (num-inner a) b #f l) st] [#f l st]]
+        [if is-int-atom a [l-run rest (l-set (num-inner b) a #f l) st] [#f l st]]]];
+\l-same [a b rest l st -> if or (is-numapp a) is-numapp b [l-num a b rest l st] [l-same2 a b rest l st]];
+\l-same2 [a b rest l st -> #match {
     c-atom [m -> #match {c-atom [n -> if = m n [l-run rest l st] [#f l st]] | #else [x -> #f l st]} b]
   | c-rigid [m -> #match {c-rigid [n -> if = m n [l-run rest l st] [#f l st]] | #else [x -> #f l st]} b]
   | c-app [name args -> #match {
@@ -3846,12 +3948,15 @@
     none [e st]
   | some [written -> declared-as e written runs en st]} type];
 
-\kinds-to-types [#match {
-    nil [nil]
-  | cons [k t -> cons (c-atom if = k 0 ["i64"] ["str"]) kinds-to-types t]}];
+\kinds-to-types [ks st -> #match {
+    nil [nil st]
+  | cons [k t ->
+        kinds-to-types t st; \rest; \st2;
+        if = k 0 [tc-fresh st2; \n; \st3; (cons (numvar n) rest) st3] [(cons (c-atom "str") rest) st2]]} ks];
 \format-effect [s st -> #match {fmt [plain args ->
     tc-fresh st; \r; \st2;
-    (eff (cstk r kinds-to-types args) (cstk r cons (c-atom "str") nil)) st2]} fmt-parse s];
+    kinds-to-types args st2; \types; \st3;
+    (eff (cstk r types) (cstk r cons (c-atom "str") nil)) st3]} fmt-parse s];
 
 #; "The position that a word takes from a tuple, if it is such a word: #0
     is the first item, #1 the second, and so on.  (The number is written as
@@ -4102,14 +4207,29 @@
     if is-literal kind [collect kind e st3] [(scope-exit kind argtypes e st3) st3]];
 \infer-opt [body en st -> #match {none [identity st] | some [node -> infer node en st]} body];
 \is-quote [#match {n-scope [kind args body -> = kind 0] | #else [x -> #f]}];
+#; "Notes the type of what a word of arithmetic leaves, by the name that its
+    use has: with the types of the words that were found, where no word has
+    such a name.  (typechecker.rs, note_number)"
+\note-use [w e st -> #match {
+    nil [st]
+  | cons [result t -> set-solved (st.tc-solved.put (cat "#u " w) some binding result #t nil #f 0) st]
+  } stack-items eff-out e];
 
 \infer [node en st -> #match {
     n-word [w type ->
         if st.tc-ov.ov-table.has w [
             overloaded w type (st.tc-ov.ov-table.get w) en st; \e; \st2;
-            declared-opt e type #t en st2
-        ] [leaf-word w en st; \e; \runs; \st2; declared-opt e type runs en st2]]
-  | n-num [v type -> produce (c-atom "i64") st; \e; \st2; declared-opt e type #f en st2]
+            #; "(if it turns out to be the word of arithmetic of its name)"
+            declared-opt e type #t en (if is-arith src-name w [note-use w e st2] [st2])
+        ] [if is-numbered w [
+            leaf-word (num-base w) en st; \e; \runs; \st2;
+            declared-opt e type runs en note-use w e st2
+        ] [leaf-word w en st; \e; \runs; \st2; declared-opt e type runs en st2]]]
+  | n-num [v type ->
+        #; "an integer of whatever integer type its use needs"
+        tc-fresh st; \n; \st1;
+        produce (numvar n) (set-solved (st1.tc-solved.put ("#l %d %d" n v) some binding (numvar n) #t nil #f 0) st1);
+        \e; \st2; declared-opt e type #f en st2]
   | n-str [s type -> produce (c-atom "str") st; \e; \st2; declared-opt e type #f en st2]
   | n-fmt [s type -> format-effect s st; \e; \st2; declared-opt e type #t en st2]
   | n-seq [kind l r ->
@@ -4606,15 +4726,82 @@
     \di; \table; \st1;
     add-forward fwd table di st1; \table2; \st1b;
     infer-opt code (env table2 nil di) st1b; \e; \st2;
-    \st3 grounded #t settle-fields 0 #t (env table2 nil di) grounded #f st2;
-    st3.tc-top.tp-entry st3.tc-ov.ov-res];
+    \en env table2 nil di;
+    \st3 grounded #t close-numbers settle-fields 0 #t en close-all -1 -1 en grounded #f st2;
+    st3.tc-top.tp-entry number-results (iter st3.tc-solved) none st3.tc-ov.ov-res st3];
+#; "What no use has given a number type is given the one that numbers have
+    if nothing says: all the variables made so far (see numvar).  That can
+    settle a use of a field or of an overloaded word, which can make more."
+\close-numbers [st -> bind-var never (c-var st.tc-count) st];
+\close-all [left waiting en st0 ->
+    \st settle-fields 0 #f en st0;
+    \n len st.tc-pending;
+    \w st.tc-ov.ov-waiting;
+    #; "(again for as long as something comes of it)"
+    if and (= n left) = w waiting [st] [close-all n w en close-numbers st]];
+#; "The number types that were found: for each use of a word of arithmetic
+    on a type that is not the machine's own, the name of the type, by the
+    name of the use and a dot.  A number that its type does not have stops
+    the compiler: of several, the least, and of one written at several
+    types the first of the types (bad: the number and its type)."
+#; "(the number at the end of such a name; one below zero is put together
+    below zero, since the least of all has no opposite)"
+\to-neg [s i v -> if < i s.length [to-neg s (+ i 1) - (* v 10) - (s.char-at i) 48] [v]];
+\lit-value [k i -> if = 32 k.char-at i [
+        if = 45 k.char-at + i 1 [to-neg k (+ i 2) 0] [to-num k (+ i 1) 0]
+    ] [lit-value k - i 1]];
+#type badlit {badlit i64 str};
+\worse-lit [v a bad -> #match {
+    none [some badlit v a]
+  | some [b -> #match {badlit [v2 a2 ->
+        if or (< v v2) and (= v v2) < (int-code a) int-code a2 [some badlit v a] [bad]]} b]} bad];
+\number-results [c bad res st ->
+    if done c [#match {
+        none [res]
+      | some [b -> #match {badlit [v a ->
+            type-error "The number %d is not %s %s: %d to %d" v (if = 105 a.char-at 0 ["an"] ["a"]) a (int-least a) int-most a]} b]
+    } bad] [
+        next c; \k; \found; \rest;
+        if not = 35 k.char-at 0 [number-results rest bad res st] [#match {
+            none [number-results rest bad res st]
+          | some [b -> #match {binding [type word qs varies id -> #match {
+                c-atom [a ->
+                    if = 117 k.char-at 1 [
+                        number-results rest bad
+                            (if or (= a "i64") not is-int-type a [res] [res.put (cat (k.slice 3 k.length) ".") a]) st
+                    ] [
+                        \v lit-value k - k.length 1;
+                        number-results rest
+                            (if and (is-int-type a) or (< v int-least a) > v int-most a [worse-lit v a bad] [bad]) res st]]
+              | #else [x -> number-results rest bad res st]} vprune type st]} b]} found]]];
+#; "Each use of a word of arithmetic is given a number (see is-numbered)."
+\number-uses [node k -> #match {
+    n-word [w type -> if is-arith w [(n-word ("%s.%d" w k) type) + k 1] [node k]]
+  | n-seq [kind l r ->
+        number-uses l k; \l2; \k2;
+        number-uses r k2; \r2; \k3;
+        (n-seq kind l2 r2) k3]
+  | n-scope [kind args body -> number-opt body k; \b2; \k2; (n-scope kind args b2) k2]
+  | n-match [arms -> number-arms arms k; \a2; \k2; (n-match a2) k2]
+  | n-typed [inner type -> number-uses inner k; \i2; \k2; (n-typed i2 type) k2]
+  | #else [x -> x k]} node];
+\number-opt [body k -> #match {
+    none [none k]
+  | some [b -> number-uses b k; \b2; \k2; (some b2) k2]} body];
+\number-arms [arms k -> #match {
+    nil [nil k]
+  | cons [a t -> #match {arm [ctor args body ->
+        number-opt body k; \b2; \k2;
+        number-arms t k2; \t2; \k3;
+        (cons (arm ctor args b2) t2) k3]} a]} arms];
 #; "each overloaded reference becomes the word it means"
+\narrowed [w use res -> if and (is-arith w) res.has cat use "." ["%s:%s" w res.get cat use "."] [w]];
 \settled-node [res node -> #match {
     n-word [w type ->
         if is-over w [
-            if res.has w [n-word (res.get w) type]
+            if res.has w [n-word (narrowed (res.get w) w res) type]
                [type-error "Internal compiler error: the overloaded word %s was not settled" w]
-        ] [node]]
+        ] [if is-numbered w [n-word (narrowed (num-base w) w res) type] [node]]]
   | n-seq [kind l r -> n-seq kind (settled-node res l) settled-node res r]
   | n-scope [kind args body -> n-scope kind args settled-opt res body]
   | n-match [arms -> n-match settled-arms res arms]
@@ -4820,7 +5007,25 @@
             arguments and the arguments itself"
         ":args" (cons (ins d-none "args" a-none a-none) nil)
         ":exit" un d-none "exit"
-    }];
+    }; \plain;
+    narrow-ops int-types conv-ops int-types plain];
+#; "the name of an integer type is the word that converts to it"
+\conv-ops [types table -> #match {
+    nil [table]
+  | cons [a t -> conv-ops t table.put a cons (i-pop d-reg 0) cons (ins d-stack "to" (a-reg 0) (a-num int-code a)) nil]} types];
+#; "arithmetic on a narrow type: the machine's, and then the result must be
+    a number of the type (builtins.rs)"
+\narrow-ops [types table -> #match {
+    nil [table]
+  | cons [a t ->
+        if = a "i64" [narrow-ops t table] [
+            \fit ins d-stack "fit" (a-reg 0) (a-num int-code a);
+            \one [name op -> ("%s:%s" name a)
+                cons (i-pop d-reg 0) cons (i-pop d-reg 1) cons (ins (d-reg 0) op (a-reg 0) (a-reg 1)) cons fit nil];
+            narrow-ops t ((((((table.put one "+" "add").put one "-" "sub").put one "*" "mul").put one "/" "div").put
+                one "%%" "mod").put ("/%%:%s" a)
+                    cons (i-pop d-reg 0) cons (i-pop d-reg 1) cons (ins d-none "dmod" (a-reg 0) (a-reg 1))
+                    cons (i-pop d-reg 0) cons fit nil)]]} types];
 
 #; "---------------------------------------------------------------- code generation
     (codegen.rs)
@@ -5099,7 +5304,7 @@
     o-mov | o-add | o-sub | o-mul | o-div | o-mod | o-lt | o-gt | o-eq | o-not | o-dmod | o-jz | o-jmp
   | o-clos | o-print | o-call | o-pop | o-and | o-or | o-fmt | o-new | o-get | o-fld | o-jtag | o-read
   | o-len | o-char | o-fail | o-slice | o-mark | o-tup | o-vec | o-map | o-at | o-key | o-has | o-put
-  | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file | o-keep | o-kept | o-native};
+  | o-size | o-iter | o-done | o-next | o-args | o-exit | o-file | o-keep | o-kept | o-native | o-fit | o-to};
 #type xins {xins dst xop arg arg};
 #type xquot {xquot i64 i64 i64 (list xins)};
 #; "a call that is under way: the code still to run, the registers and
@@ -5190,6 +5395,14 @@
 \x-find-pairs [c f -> if done c [f] [next c; \k; \v; \rest; x-find-pairs rest x-find v x-find k f]];
 
 #; "arithmetic that stops where the machine's does"
+#; "the number, if it is one of the integer type that the machine knows by
+    this number: the result of arithmetic on the type, or a number that is
+    converted to it (vm.rs, fit)"
+\x-fit [n code converted ->
+    \a nth (- code 1) int-types;
+    if or (< n int-least a) > n int-most a [
+        if converted [x-stop "%s: %d is not one (%d to %d)" a n (int-least a) int-most a] [x-stop "integer overflow"]
+    ] [n]];
 \x-add [a b ->
     if (if > b 0 [> a - x-max b] [if < b 0 [< a - x-min b] [#f]]) [x-stop "integer overflow"] [+ a b]];
 \x-sub [a b ->
@@ -5343,7 +5556,8 @@
     "fld" o-fld  "jtag" o-jtag  "read" o-read  "len" o-len  "char" o-char  "fail" o-fail
     "slice" o-slice  "mark" o-mark  "tup" o-tup  "vec" o-vec  "map" o-map  "at" o-at  "key" o-key
     "has" o-has  "put" o-put  "size" o-size  "iter" o-iter  "done" o-done  "next" o-next
-    "args" o-args  "exit" o-exit  "file" o-file  "keep" o-keep  "kept" o-kept  "native" o-native}];
+    "args" o-args  "exit" o-exit  "file" o-file  "keep" o-keep  "kept" o-kept  "native" o-native
+    "fit" o-fit  "to" o-to}];
 \x-decode [ops -> #match {
     nil [nil]
   | cons [i t -> #match {ins [d op a1 a2 ->
@@ -5489,6 +5703,8 @@
   | o-jz [x-run (if = v1 v-int 0 [x-skip (x-num v2) code] [code]) regs eid stack m p]
   | o-jmp [x-run (x-skip (x-num v1) code) regs eid stack m p]
   | o-add [x-out d (v-int x-add (x-num v1) x-num v2) code regs eid stack m p]
+  | o-fit [x-out d (v-int x-fit (x-num v1) (x-num v2) #f) code regs eid stack m p]
+  | o-to [x-out d (v-int x-fit (x-num v1) (x-num v2) #t) code regs eid stack m p]
   | o-sub [x-out d (v-int x-sub (x-num v1) x-num v2) code regs eid stack m p]
   | o-mul [x-out d (v-int x-mul (x-num v1) x-num v2) code regs eid stack m p]
   | o-div [x-divmod (x-num v1) (x-num v2); \q; \r; x-out d (v-int q) code regs eid stack m p]
@@ -5845,7 +6061,7 @@
         "mov" "add" "sub" "mul" "div" "mod" "lt" "gt" "eq" "not" "dmod" "clos" "print" "pop"
         "and" "or" "fmt" "new" "get" "fld" "read" "file" "len" "char" "fail" "slice" "mark"
         "tup" "vec" "map" "at" "key" "has" "put" "size" "iter" "done" "next" "args" "exit"
-        "keep" "kept" "native"];
+        "keep" "kept" "native" "fit" "to"];
     ll-inline];
 \ll-declare [c ->
     if done c [] [
@@ -6569,7 +6785,8 @@
                 (vst #{} #{} 0 amods pm.pm-on nil #{} #{} tb-new nil byname pm.pm-imports);
             \renamed; \counts;
             #; "(a program of modules may be marks and nothing else)"
-            (if is-gone renamed [none] [some merge renamed]) fwd counts.vs-over]} code); \merged0; \fwd; \over;
+            (if is-gone renamed [none] [number-uses (merge renamed) 0; \numbered; \k; some numbered])
+                fwd counts.vs-over]} code); \merged0; \fwd; \over;
     typecheck merged0 d fwd over; \entry; \res;
     \merged #match {none [none] | some [node -> some settled-node res node]} merged0;
     #match {

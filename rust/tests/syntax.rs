@@ -84,12 +84,13 @@ fn cases() -> Vec<(&'static str, Want)> {
         (r##"#; #; ; x 1"##, Gives("(R -> R i64)", "[1]", "")),
         (r##"#; #; x ; 1"##, Gives("(R -> R i64)", "[1]", "")),
         (r##"#; #; \ x 5"##, Gives("(R -> R i64)", "[5]", "")),
-        (r##"#; x #; : i64 1"##, Fails("Type error: Unbound word: i64")),
+        // (the name of a number type is a word: it converts to the type)
+        (r##"#; x #; : i64 1"##, Gives("(R -> R i64)", "[1]", "")),
         // ---- which leaves code that may be wrong without it
         (r##"#; \x 5"##, Fails("Type error: Unbound word: x")),
         (r##"\x 5 #; ; x"##, Fails("Type error: Unbound word: x")),
         (r##"call [x #; -> 1]"##, Fails("Type error: Unbound word: x")),
-        (r##"1 #; : i64"##, Fails("Type error: Unbound word: i64")),
+        (r##"1 #; : i64"##, Gives("(R i64 -> R i64 i64)", "VM: stack underflow", "")),
         (r##"\f : (A i64 #; -> A i64) [+ 1]; f 1"##, Fails("Type error: Unknown type: A")),
         (r##"\f : (forall A . A i64 #; -> A i64) [+ 1]; f 1"##, Fails("Syntax error: Invalid type declaration: expected '->'")),
         // ---- comments that comment nothing out, or do not end

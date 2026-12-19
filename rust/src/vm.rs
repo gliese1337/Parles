@@ -988,6 +988,21 @@ fn native(file: &Value, code: &Value, name: &Value, level: &Value, linked: &Valu
     Ok(Value::Str(Text::new(made.err().unwrap_or_default())))
 }
 
+/// The number, if it is one of the integer type that the machine knows by
+/// `code`; or what stops the program: the result of arithmetic overflowed,
+/// or a number was to be `converted` to a type that does not have it.
+fn fit(n: i64, code: i64, converted: bool) -> Result<i64, String> {
+    let ty = crate::types::coded(code).ok_or_else(|| format!("no number type {}", code))?;
+    let (least, most) = crate::types::range_of(ty).expect("the type has a range");
+    if (least..=most).contains(&n) {
+        Ok(n)
+    } else if converted {
+        Err(format!("{}: {} is not one ({} to {})", ty, n, least, most))
+    } else {
+        Err("integer overflow".to_string())
+    }
+}
+
 fn truth(b: bool) -> Value {
     Value::Int(b as i64)
 }
@@ -1536,6 +1551,8 @@ fn execute<W: Write>(
                 Value::None
             }
             Op::Exit => return Ok(End::Exit(int(&v1)?)),
+            Op::Fit => Value::Int(fit(int(&v1)?, int(&v2)?, false)?),
+            Op::To => Value::Int(fit(int(&v1)?, int(&v2)?, true)?),
             Op::Tup | Op::Vec | Op::Map => {
                 let at = marks.pop().ok_or("the end of a literal that was not begun")?;
                 if at > stack.len() {
