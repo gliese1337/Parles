@@ -271,6 +271,13 @@ struct Runtime {
     /// call under way is given
     c: super::ffi::State,
     strings: Vec<std::ffi::CString>,
+    /// the functions of the program that C was given for the calls under
+    /// way, and for each call under way how many strings and how many
+    /// functions there were when it began
+    functions: Vec<*mut super::ffi::Entry>,
+    calls: Vec<(usize, usize)>,
+    /// calls a quotation: the code and the environment
+    call: unsafe extern "C" fn(Code, *const Env),
 }
 
 static mut RT: *mut Runtime = std::ptr::null_mut();
@@ -442,7 +449,12 @@ unsafe fn start(desc: &ProgramDesc, args: Vec<String>, floor: usize) -> ! {
         none: Value::None,
         c: super::ffi::State::default(),
         strings: Vec::new(),
+        functions: Vec::new(),
+        calls: Vec::new(),
+        call: desc.call,
     }));
+    // (the functions of the program that C calls are run here: see `run_for_c`)
+    super::ffi::runner(Some(super::ffi::Runner { with: std::ptr::null_mut(), run: run_for_c, stop: stop_for_c }));
     (desc.call)(code, Rc::into_raw(genv));
     let rt = rt();
     if fragment {
@@ -939,6 +951,51 @@ pub unsafe extern "C" fn parles_c_begin() {
     if rt.out.flush().is_err() {
         fault("cannot write what the program printed");
     }
+    rt.calls.push((rt.strings.len(), rt.functions.len()));
+}
+
+/// Runs a function of the program for C (`ffi::Runner`): the arguments go
+/// on the stack, the last parameter first, the closure is called as any
+/// is, and what it leaves on top is what C is given.
+unsafe fn run_for_c(_: *mut (), closure: &Value, args: Vec<Value>, gives: bool) -> Option<Value> {
+    for arg in args {
+        push(arg);
+    }
+    let mut env: *const Env = std::ptr::null();
+    let code = parles_callee(closure, &mut env);
+    (rt().call)(code, env);
+    if !gives {
+        return None;
+    }
+    match pop() {
+        Ok(value) => Some(value),
+        Err(message) => fault(&message),
+    }
+}
+
+unsafe fn stop_for_c(_: *mut (), message: String) {
+    fault(&message)
+}
+
+/// The closure on top of the stack as a function that C can call, which
+/// `shape` says the type of (`ffi::Shape`, as a string of C's).
+///
+/// # Safety
+/// The program is running.
+#[no_mangle]
+pub unsafe extern "C" fn parles_c_fn(shape: *const c_char) -> usize {
+    let shape = CStr::from_ptr(shape).to_string_lossy();
+    let made = match pop() {
+        Ok(closure) => super::ffi::function(&closure, &shape),
+        Err(message) => Err(message),
+    };
+    match made {
+        Ok((address, entry)) => {
+            rt().functions.extend(entry);
+            address
+        }
+        Err(message) => fault(&message),
+    }
 }
 
 /// The integer or the boolean on top of the stack.
@@ -1007,7 +1064,13 @@ pub unsafe extern "C" fn parles_c_end() {
     let rt = rt();
     rt.c.errno = errno;
     rt.c.called = true;
-    rt.strings.clear();
+    // (what this call was given, and not what the calls around it were:
+    // a function of the program that C called may have called C)
+    let (strings, functions) = rt.calls.pop().unwrap_or((0, 0));
+    rt.strings.truncate(strings);
+    for entry in rt.functions.split_off(functions.min(rt.functions.len())) {
+        super::ffi::forget(entry);
+    }
 }
 
 /// The integer that C gave, of the type whose number is `code` (0: a

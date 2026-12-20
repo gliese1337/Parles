@@ -96,7 +96,9 @@ impl Func {
             ty => Some(ty.to_string()),
         };
         let args: Vec<String> = parts.map(str::to_string).collect();
-        let known = |ty: &String| TYPES.contains(&ty.as_str());
+        // (a function of the program that C calls says what it takes and
+        // gives itself: `vm::ffi::Shape`)
+        let known = |ty: &String| TYPES.contains(&ty.as_str()) || crate::vm::ffi::Shape::parse(ty).is_some();
         if symbol.is_empty() || !args.iter().all(known) || !result.iter().all(known) {
             return None;
         }
@@ -399,8 +401,8 @@ fn structure(toks: &[Tok], mut i: usize, out: &mut Vec<Tok>) -> Result<usize, Er
 
 fn only_pointers(name: &str) -> String {
     format!(
-        "#foreign {}: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C \
-         (callbacks are to come)",
+        "#foreign {}: a type in brackets is a pointer, as (ptr u8), or a function that C calls, as (A i32 -> A i32), \
+         which a foreign word takes and does not give",
         name
     )
 }
@@ -477,6 +479,62 @@ fn function(name: &str, symbol: &str, inside: &[Tok]) -> Result<(Func, String, V
     };
     let dot = |item: &[Tok]| item == [Tok::Method];
     let once = || syntax(format!("#foreign {}: ... is written once, among what the word takes", name));
+    // A function of the program that C calls: a function type in brackets
+    // of its own, on one stack, that takes and gives what C has types for
+    // (a string only taken) and at most one thing.  What says it for the
+    // machine: `&` (or `@` if C keeps it), the result or `-`, and the
+    // arguments, C's first parameter first, with commas between.
+    let calls = |item: &[Tok]| {
+        matches!(item, [Tok::OpenParen, first, ..] if !matches!(first, Tok::Word(ptr) if ptr == "ptr"))
+            && item[1..item.len() - 1].contains(&Tok::ArgArrow)
+    };
+    let called = |item: &[Tok], kept: bool| -> Result<String, Error> {
+        let wrong = || {
+            syntax(format!(
+                "#foreign {}: a function that C calls is written as a function type on one stack, of numbers, pointers, \
+                 bool and (taken only) str, with at most one result: (A i32 i32 -> A i32)",
+                name
+            ))
+        };
+        let inner = &item[1..item.len() - 1];
+        let mut depth = 0;
+        let mut arrows = Vec::new();
+        for (at, tok) in inner.iter().enumerate() {
+            match tok {
+                Tok::OpenParen => depth += 1,
+                Tok::CloseParen => depth -= 1,
+                Tok::ArgArrow if depth == 0 => arrows.push(at),
+                _ => {}
+            }
+        }
+        let [arrow] = arrows[..] else { return wrong() };
+        let (takes, leaves) = (&inner[..arrow], &inner[arrow + 1..]);
+        let (Some(under), Some(left)) = (row(takes), row(leaves)) else { return wrong() };
+        let (takes, leaves) = (items(&takes[1..]), items(&leaves[1..]));
+        if under != left || leaves.len() > 1 {
+            return wrong();
+        }
+        let simple = |item: &[Tok]| match item {
+            [Tok::Word(ty)] if ty != "ptr" && TYPES.contains(&ty.as_str()) => Some(ty.clone()),
+            [Tok::OpenParen, Tok::Word(ptr), ..] if ptr == "ptr" => Some("ptr".to_string()),
+            _ => None,
+        };
+        let mut said = vec![match leaves.first() {
+            None => "-".to_string(),
+            Some(item) => match simple(item) {
+                Some(ty) if ty != "str" => ty,
+                _ => return wrong(),
+            },
+        }];
+        for item in takes.iter().rev() {
+            match simple(item) {
+                Some(ty) => said.push(ty),
+                None => return wrong(),
+            }
+        }
+        Ok(format!("{}{}", if kept { '@' } else { '&' }, said.join(",")))
+    };
+    let keeps = |item: &[Tok]| matches!(item, [Tok::Word(kept)] if kept == "kept");
     // what it takes, the top last, and where the dots are
     let mut args: Vec<String> = Vec::new();
     let mut written: Vec<Tok> = Vec::new();
@@ -490,6 +548,25 @@ fn function(name: &str, symbol: &str, inside: &[Tok]) -> Result<(Func, String, V
             }
             dots = Some(args.len());
             at += 3;
+        } else if keeps(takes[at]) {
+            // (C keeps the function that is written next)
+            match takes.get(at + 1) {
+                Some(item) if calls(item) => {
+                    args.push(called(item, true)?);
+                    written.extend(item.iter().cloned());
+                }
+                _ => {
+                    return syntax(format!(
+                        "#foreign {}: kept is written before a function that C keeps, as kept (A i32 -> A)",
+                        name
+                    ))
+                }
+            }
+            at += 2;
+        } else if calls(takes[at]) {
+            args.push(called(takes[at], false)?);
+            written.extend(takes[at].iter().cloned());
+            at += 1;
         } else {
             args.push(known(takes[at])?);
             written.extend(takes[at].iter().cloned());
@@ -504,7 +581,8 @@ fn function(name: &str, symbol: &str, inside: &[Tok]) -> Result<(Func, String, V
         None => None,
     };
     if let Some(dots) = dots {
-        if let Some(narrow) = args[..dots].iter().find(|ty| !WIDE.contains(&ty.as_str())) {
+        let wide = |ty: &&String| WIDE.contains(&ty.as_str()) || ty.starts_with(['&', '@']);
+        if let Some(narrow) = args[..dots].iter().find(|ty| !wide(ty)) {
             return syntax(format!(
                 "#foreign {}: where C names no parameter it takes no {} (the types there are {}, and pointers)",
                 name,
@@ -524,14 +602,26 @@ fn function(name: &str, symbol: &str, inside: &[Tok]) -> Result<(Func, String, V
 ///
 /// (A pointer is one to anything, each with a variable of its own that
 /// `fresh` makes: the type written for the foreign word says to what.)
+///
+/// A function that C calls is a function on a stack of its own, whatever
+/// is under what it takes.
 pub fn effect(word: &str, row: &str, fresh: &mut dyn FnMut() -> crate::types::Name) -> Option<FuncType> {
     let func = Func::parse(word.strip_prefix(WORD)?)?;
-    let mut ty = |ty: &String| {
+    fn plain(ty: &str, fresh: &mut dyn FnMut() -> crate::types::Name) -> Type {
         if ty == "ptr" {
             Type::app("ptr", vec![Type::Var(fresh())])
         } else {
             Type::atom(ty)
         }
+    }
+    let mut ty = |ty: &String| match crate::vm::ffi::Shape::parse(ty) {
+        Some(shape) => {
+            let under = fresh();
+            let top: Vec<Type> = shape.args.iter().rev().map(|ty| plain(ty, fresh)).collect();
+            let left: Vec<Type> = shape.result.iter().map(|ty| plain(ty, fresh)).collect();
+            Type::func(FuncType { input: StackType::new(&under, top), output: StackType::new(&under, left) })
+        }
+        None => plain(ty, fresh),
     };
     let top: Vec<Type> = func.args.iter().rev().map(&mut ty).collect();
     let left: Vec<Type> = func.result.iter().map(&mut ty).collect();

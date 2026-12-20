@@ -233,6 +233,68 @@ fn what_stops_a_call() {
     assert_eq!(errors, "parlesvm: the library m is asked for as an archive; the machine uses the shared library\n");
 }
 
+/// What stops a function of the program that C calls, and how many there
+/// can be: on the machine, and compiled where there is a clang.
+#[test]
+fn functions_that_c_calls() {
+    let Some(cc) = cc() else { return };
+    let dir = scratch("called");
+    let source = here().join("tests/ffi");
+    must(Command::new(&cc).args(["-O2", "-fPIC", "-shared"]).arg(source.join("ffitest.c")).arg("-o").arg(dir.join("libffitest.so")));
+    let head = "#library \"ffitest\";
+        #foreign t_apply : (A i32 i32 (A i32 i32 -> A i32) -> A i32);
+        #foreign t_hold : (A kept (A i32 i32 -> A i32) -> A);
+        #foreign lend \"t_hold\" : (A (A i32 i32 -> A i32) -> A);
+        #foreign t_held : (A i32 i32 -> A i32);
+        #foreign puts : (A str -> A i32);\n";
+    let late = "a C function called a function of the program that it was given for one call only, after that call (the type of the foreign word says kept before a function that C keeps)";
+    let cases: Vec<(&str, &str, String, i32)> = vec![
+        // the program is stopped inside a function that C called
+        (r#"\main [argv argc -> print "before"; \r t_apply [a b -> fail "the function says no"] 1 2; print "after"; 0]"#, "before\n", "the function says no".to_string(), 1),
+        (r#"\main [argv argc -> \r t_apply [a b -> / a - b b] 1 2; print "after"; 0]"#, "", "* division by zero".to_string(), 1),
+        // C calls a function that it was given for one call, after the call
+        (r#"\main [argv argc -> lend [a b -> + a b]; print "%d" t_held 1 2; 0]"#, "", format!("* {}", late), 1),
+        // a function that C keeps; the same one kept twice; a hundred thousand of them
+        (r#"\add [a b -> + a b]; \main [argv argc -> t_hold [add]; t_hold [add]; print "%d" t_held 1 2; 0]"#, "3\n", String::new(), 0),
+        (r#"\keep [i n -> if < i n [t_hold [a b -> + i + a b]; keep (+ i 1) n] []]; \main [argv argc -> keep 0 100000; print "%d" t_held 1 2; 0]"#, "100002\n", String::new(), 0),
+        // three hundred thousand given for one call each
+        (r#"\go [i n acc -> if < i n [go (+ i 1) n + acc i64 t_apply [a b -> + (i32 i) + a b] 1 2] [acc]]; \main [argv argc -> print "%d" go 0 300000 0; 0]"#, "90001500000\n", String::new(), 0),
+        // a function that C calls calls C, which calls a function
+        (r#"\main [argv argc -> \r t_apply [a b -> drop puts "inside"; drop t_apply [c d -> * c d] a b; + a b] 3 4; print "%d" r; 0]"#, "inside\n14\n", String::new(), 0),
+    ];
+    let clang = clang();
+    for (n, (src, printed, said, status)) in cases.iter().enumerate() {
+        let text = format!("{}{}", head, src);
+        let program = dir.join(format!("p{}.code", n));
+        std::fs::write(&program, parles::compile(&text).expect("the program compiles").serialize()).unwrap();
+        let (code, out, errors) = ran(Command::new(env!("CARGO_BIN_EXE_parlesvm")).arg(&program).env("PARLES_LIBRARY_PATH", &dir));
+        // (what the machine itself says begins with `VM:`, and what a compiled program says with `Run-time error:`)
+        let wanted = |own: &str| match said.strip_prefix("* ") {
+            Some(message) => format!("{}: {}\n", own, message),
+            None if said.is_empty() => String::new(),
+            None => format!("{}\n", said),
+        };
+        assert_eq!((code, out.as_str(), errors), (Some(*status), *printed, wanted("VM")), "on the machine: {}", src);
+        if let Some((clang, library)) = &clang {
+            let compiled = parles::compile(&text).unwrap();
+            let ll = dir.join("p.ll");
+            std::fs::write(&ll, llvm(&compiled, false).unwrap()).unwrap();
+            let made = dir.join("p");
+            must(Command::new(clang)
+                .args(["-O1", "-Wno-override-module"])
+                .arg(&ll)
+                .arg(library)
+                .arg(dir.join("libffitest.so"))
+                .arg("-o")
+                .arg(&made)
+                .args(["-lpthread", "-ldl", "-lm"]));
+            let (code, out, errors) = ran(Command::new(&made).env("LD_LIBRARY_PATH", &dir));
+            assert_eq!((code, out.as_str(), errors), (Some(*status), *printed, wanted("Run-time error")), "compiled: {}", src);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The compiler in Parles, compiled by the one in Rust.
 fn compiler() -> Program {
     let source = std::fs::read_to_string(here().join("../selfhost/parlesc.par")).unwrap();
@@ -263,6 +325,7 @@ fn rust(src: &str, as_llvm: bool) -> Result<String, String> {
     }
 }
 
+const CALLED: &str = "Syntax error: #foreign f: a function that C calls is written as a function type on one stack, of numbers, pointers, bool and (taken only) str, with at most one result: (A i32 i32 -> A i32)";
 const FITS: &str = "(the types are i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool str, and pointers)";
 
 /// What is said of a program that is refused, and programs that are not.
@@ -283,9 +346,8 @@ fn cases() -> Vec<(&'static str, Option<String>)> {
         ("#foreign f : (A -> A i32 i32)", no("Syntax error: #foreign f: a foreign word leaves the stack that it takes from, and at most one result on it")),
         ("#foreign f : (A num -> A)", Some(format!("Syntax error: #foreign f: C has no type num {}", FITS))),
         ("#foreign f : (A -> A 'a)", Some(format!("Syntax error: #foreign f: C has no type 'a {}", FITS))),
-        ("#foreign f : (A (vec u8) -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C (callbacks are to come)")),
-        ("#foreign f : (A [u8] -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C (callbacks are to come)")),
-        ("#foreign f : (A (A -> A) -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C (callbacks are to come)")),
+        ("#foreign f : (A (vec u8) -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8), or a function that C calls, as (A i32 -> A i32), which a foreign word takes and does not give")),
+        ("#foreign f : (A [u8] -> A)", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8), or a function that C calls, as (A i32 -> A i32), which a foreign word takes and does not give")),
         ("#foreign f : (A ptr -> A)", Some(format!("Syntax error: #foreign f: C has no type ptr {}", FITS))),
         ("#foreign f : (A (ptr) -> A); \\main [argv argc -> 0]", no("Type error: The type ptr takes 1 argument, and is given 0")),
         ("#foreign f : (A (ptr u8) -> A); \\main [argv argc -> f (null : (ptr i32)); 0]", no("Type error: Cannot unify i32 with u8")),
@@ -320,6 +382,21 @@ fn cases() -> Vec<(&'static str, Option<String>)> {
         ("#foreign printf : (A ... str -> A i32); #foreign printf : (A i64 ... str -> A i32); #foreign printf : (A f64 str ... str -> A i32); \\main [argv argc -> drop printf \"a\\n\"; drop printf \"%%ld\\n\" 5; drop printf \"%%s %%g\\n\" \"x\" 2.5; 0]", None),
         ("#foreign f : (A bool i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 str -> A bool); #foreign g \"f\" : (A -> A str); #foreign h : (A -> A); \\main [argv argc -> h; print g; if f \"s\" 2.5 1.5 8 7 6 5 4 3 2 1 #t [1] [0]]", None),
         ("\\e errno; \\main [argv argc -> i64 e]", None),
+        // functions of the program that C calls
+        ("#foreign f : (A -> A (A i32 -> A))", no("Syntax error: #foreign f: a type in brackets is a pointer, as (ptr u8), or a function that C calls, as (A i32 -> A i32), which a foreign word takes and does not give")),
+        ("#foreign f : (A kept i32 -> A)", no("Syntax error: #foreign f: kept is written before a function that C keeps, as kept (A i32 -> A)")),
+        ("#foreign f : (A kept -> A)", no("Syntax error: #foreign f: kept is written before a function that C keeps, as kept (A i32 -> A)")),
+        ("#foreign f : (A (A i32 -> A i32 i32) -> A)", no(CALLED)),
+        ("#foreign f : (A (A i32 -> B i32) -> A)", no(CALLED)),
+        ("#foreign f : (A (A (A -> A) -> A) -> A)", no(CALLED)),
+        ("#foreign f : (A (A -> A str) -> A)", no(CALLED)),
+        ("#foreign f : (A (A ... i32 -> A) -> A)", no(CALLED)),
+        ("#foreign f : (A kept (i32 -> i32) -> A)", no(CALLED)),
+        ("#foreign f : (A (A i32 -> A i32) -> A); \\main [argv argc -> f [x : str -> 1]; 0]", no("Type error: Cannot unify i32 with str")),
+        ("#foreign f : (A (A i32 -> A i32) -> A); \\main [argv argc -> f [x y -> x]; 0]", no("Type error: Stack depth mismatch: R 'a would have to contain itself")),
+        ("#foreign f : (A (A i32 -> A i32) -> A); \\main [argv argc -> f 5; 0]", no("Type error: Cannot unify i64 with (R i32 -> R i32)")),
+        ("#foreign f : (A (A i32 -> A i32) -> A i32); \\x f [+ 1]; \\main [argv argc -> 0]", no("Initialisation error: only main, and what it calls, can call C functions")),
+        ("#foreign sort \"qsort\" : (A (A (ptr i32) (ptr i32) -> A i32) u64 u64 (ptr i32) -> A); #foreign signal : (A kept (A i32 -> A) i32 -> A (ptr u8)); #foreign v : (A kept (A (ptr u8) bool str f32 -> A f64) (A -> A) ... i32 -> A); \\cmp [a b -> - a.load b.load]; \\main [argv argc -> \\xs (alloc 2) : (ptr i32); sort xs 2 4 [cmp]; \\k 3; sort xs 2 4 [a b -> * k cmp a b]; drop signal 10 [n -> xs.store n]; v 1 [] [x s b p -> f64 x]; 0]", None),
         // structs of C's
         ("#foreign #struct", no("Syntax error: #foreign #struct: expected the name of the struct, saw 'EOF'")),
         ("#foreign #struct 5 {}", no("Syntax error: #foreign #struct: expected the name of the struct, saw '5'")),

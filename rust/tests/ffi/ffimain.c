@@ -45,6 +45,37 @@ int64_t t_size(void);
 double t_area(const struct t_shape *);
 void t_grow(struct t_shape *, int32_t);
 int64_t t_chain(const struct t_shape *);
+int32_t t_apply(int32_t (*)(int32_t, int32_t), int32_t, int32_t);
+double t_fold(double (*)(double, double), const double *, int32_t, double);
+int64_t t_twice(int64_t (*)(int64_t), int64_t);
+void t_each(void (*)(const char *, int32_t));
+double t_wide(double (*)(int64_t, double, int64_t, double, int64_t, double, int64_t, double, int64_t, double, int64_t,
+                         double, int64_t, double, int64_t, double, double, float, uint8_t, const char *, bool, int32_t *));
+float t_half(float (*)(float), float);
+int32_t t_vowels(bool (*)(uint8_t), const char *);
+int32_t *t_pick(int32_t *(*)(int32_t *, int32_t *), int32_t *, int32_t *);
+void t_hold(int32_t (*)(int32_t, int32_t));
+void t_hold_too(void (*)(int32_t));
+int32_t t_held(int32_t, int32_t);
+static int32_t minus(int32_t a, int32_t b) { return a - b; }
+static int32_t scale = 3;
+static int32_t scaled(int32_t a, int32_t b) { return scale * (a + b); }
+static double larger(double a, double b) { return a > b ? a : b; }
+static int64_t square(int64_t x) { return x * x; }
+static int64_t applied(int64_t x) { return t_apply(minus, (int32_t)x, 1) + t_twice(square, x); }
+static void each(const char *s, int32_t n) { printf("%s is %d\n", s, n); }
+static double widest(int64_t a, double p, int64_t b, double q, int64_t c, double r, int64_t d, double s, int64_t e, double t,
+                   int64_t f, double u, int64_t g, double v, int64_t h, double w, double x, float y, uint8_t z,
+                   const char *text, bool flag, int32_t *out) {
+    *out += 2;
+    printf("%s %d %d\n", text, z, flag);
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + p + q + r + s + t + u + v + w + x + y;
+}
+static float thrice(float x) { return x * 3; }
+static bool vowel(uint8_t c) { return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'; }
+static int32_t *less(int32_t *a, int32_t *b) { return *a < *b ? a : b; }
+static int32_t total;
+static void note(int32_t n) { total += n; }
 
 int main(void) {
     printf("%d %d %d %d\n", t_i8(5), t_i8(127), t_i8(-128), t_i8(-1));
@@ -113,6 +144,19 @@ int main(void) {
     printf("%d %d %g %s %d %g\n", shapes[1].at[1].x, shapes[1].at[1].y, shapes[1].scale, shapes[1].name, shapes[1].tail,
            t_area(shapes + 1));
     free(shapes);
+    printf("%d %d\n", t_apply(minus, 10, 3), t_apply(scaled, 10, 3));
+    double reals[4] = {1.5, -2.0, 9.25, 3.0};
+    printf("%g %" PRId64 " %" PRId64 "\n", t_fold(larger, reals, 4, 0.0), t_twice(square, 7), t_twice(applied, 3));
+    t_each(each);
+    printf("%.17g\n", t_wide(widest));
+    printf("%g %d\n", t_half(thrice, 2.5f), t_vowels(vowel, "a function of the program"));
+    int32_t two[2] = {8, 5};
+    printf("%d\n", *t_pick(less, two, two + 1));
+    t_hold(minus);
+    t_hold_too(note);
+    int32_t first = t_held(9, 4);
+    int32_t second = t_held(1, 2);
+    printf("%d %d %d\n", first, second, total);
     free(xs);
     free(ds);
     free(pair);

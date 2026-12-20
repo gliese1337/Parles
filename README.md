@@ -810,6 +810,7 @@ The type is written as every type is, the top of the stack last, and C's first p
 | `str`, given | `const char *`: a copy that ends in a 0, there until the function returns; a string with a 0 character in it stops the program |
 | `str`, given back | `char *` that C keeps: it is copied; a null pointer, or bytes that are not UTF-8, stop the program |
 | `(ptr u8)`, `(ptr (ptr i32))`, `(ptr 'a)` | any pointer: the address (see "Pointers" below) |
+| `(A i32 i32 -> A i32)`, taken only | a pointer to a function: C calls a function of the program (see "Functions that C calls" below) |
 | no result | `void` |
 
 `...` stands where C's own `...` is: after it (nearer the top) are the parameters that C names, before it one shape of what follows, of the types `i32 i64 u32 u64 f64 str` and pointers (C would make anything smaller one of these). Another shape is another foreign word of the same C function, which can have the same name, as any two words of different types can (see "Overloaded Words"):
@@ -825,7 +826,7 @@ A foreign word is a definition like any other: it is in scope from its statement
 
 Where a library is looked for: `parlesvm` loads the shared library when the program first calls a C function, from the directories that the environment variable `PARLES_LIBRARY_PATH` names (separated by colons) and then from the system's; `parlesc -o` links the program with it, looking in the same places; and with `parlesc --llvm` the libraries are named to `clang` as for a C program (`-lname`). `parlesvm` calls C on x86-64 Linux only, for now.
 
-Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. A function given to C (a callback) is not there yet. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
+Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
 
 Pointers
 -----
@@ -862,6 +863,30 @@ Pointers
 `load`, `store`, `ptr-str` and `ptr-str-n` stop the program at a null pointer; any other address they take on trust. A `str` that a foreign word gives back is copied and never freed; where C says who frees, or may give a null pointer, declare the result `(ptr u8)` and read it with `ptr-str`.
 
 Before `main` is called there are no pointers but `null`: `cast`, `item-size` and `byte-length` can be used there, and each of the other words is an error (`Initialisation error: only main, and what it calls, can alloc`).
+
+Functions that C calls
+-----
+
+Where a C function takes a pointer to a function, the foreign word takes a function, and its type says so with a function type among what the word takes:
+
+    #foreign qsort  : (A (A (ptr i32) (ptr i32) -> A i32) u64 u64 (ptr i32) -> A);
+    #foreign signal : (A kept (A i32 -> A) i32 -> A (ptr u8));
+
+    \compare [a b -> - a.load b.load];
+
+    \main [argv argc ->
+        \xs (alloc 100) : (ptr i32);
+        qsort xs 100 4 [compare];                           _a word_
+        \sign -1;
+        qsort xs 100 4 [a b -> * sign - a.load b.load];     _a closure, with the variables it uses_
+        drop signal 10 [n -> print "signal %d" n];
+        0]
+
+The function type is written as any is, on one stack and with at most one result, and C's first parameter is the top of the stack, as for the foreign word itself: the first argument of the quotation is C's first. What it takes and gives are numbers, pointers and `bool`, and a `str` taken (C's string is copied for it). Any function of that type can be given: a word in a quote, a quotation written there, a closure.
+
+How long C can call it is said by the type. A function written plainly is for the call that it is given to: when the C function returns, C has no use for it, and if C calls it after that the program is stopped (`a C function called a function of the program that it was given for one call only, after that call`). `kept` before the function type says that C keeps it (a handler, something called back from a loop of events): it then stays for the rest of the run, and the same closure kept again is the same function to C. There is no limit on how many functions C holds at a time, or keeps.
+
+A function of the program runs when C calls it, in the middle of the C function, and what it prints comes where it should. If it stops the program (`fail`, a division by zero), the program stops: a compiled one at once, and on `parlesvm` when the C function returns, with nothing more of the program run for C in between. C must call it from where the program called C: not from another thread, and not after `main` has ended.
 
 Structs of C
 -----

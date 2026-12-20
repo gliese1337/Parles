@@ -669,6 +669,16 @@ null : (ptr f64) ; = null null ; address null ; pointer 0
 #foreign #struct s {x : i32} ; \x [v : str -> v] ; \p (alloc 1) : (ptr s) ; x "a" ; p.x.load ; address p.x
 #foreign #struct s {m : (array (ptr s) 3) n : u16} ; item-size null : (ptr s) ; (null : (ptr s)).n
 """,
+    # functions of the program that C calls (for the compilers only, as the groups before)
+    'callbacks': r"""
+#foreign qsort : (A (A (ptr i32) (ptr i32) -> A i32) u64 u64 (ptr i32) -> A) ; \cmp [a b -> - a.load b.load] ; qsort null 0 4 [cmp]
+#foreign signal : (A kept (A i32 -> A) i32 -> A (ptr u8)) ; \n 3 ; signal 10 [s -> drop + s n]
+#foreign f : (A i32 (A f64 bool str -> A f32) -> A f64) ; f [s b x -> f32 x] 1
+#foreign each : (A (A -> A) kept (A u8 -> A bool) ... i32 -> A) ; each 2 [c -> > c 0] []
+#foreign map : (A (ptr u8) (A (ptr u8) -> A (ptr u8)) -> A (ptr u8)) ; \id [p -> p] ; map [id] null ; map [p -> p.offset 1] null
+#foreign twice : (A i64 (A i64 -> A i64) -> A i64) ; \sq [x -> * x x] ; twice [sq] twice [x -> + x 1] 3
+#foreign f : (A (A i32 -> A i32) -> A i32) ; \f [s : str -> s] ; f [+ 1] ; f "a"
+""",
 }
 
 # the groups whose seeds are programs and not fragments

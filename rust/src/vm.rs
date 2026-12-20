@@ -1399,29 +1399,114 @@ fn execute<W: Write>(
     failed: &mut bool,
     mode: Mode,
 ) -> Result<End, String> {
-    // the C side of the program
-    let mut c = ffi::State::default();
-    // a program is being initialised until it comes to its `args`
-    let mut init = !matches!(mode, Mode::Fragment);
-    // what the program has printed since it said `capture`
-    let mut kept: Option<Vec<u8>> = None;
     let ctors: Vec<Rc<CtorDef>> = ctors.iter().cloned().map(Rc::new).collect();
     let ends: Vec<Vec<bool>> = prog.iter().map(|q| endings(&q.instrs)).collect();
     // set up the global environment
     let genv = Rc::new(Env::new(None, None, 0, 0, (0..prog.len()).map(Value::Quot).collect()));
     // the values that the program starts with, and how many environments
     // have been made
-    let (objects, mut made) = restore(image, prog.len(), &ctors, &genv)?;
+    let (objects, made) = restore(image, prog.len(), &ctors, &genv)?;
+    let mut shared = Shared {
+        prog,
+        ends,
+        ctors,
+        objects,
+        foreign,
+        mode,
+        made,
+        c: ffi::State::default(),
+        init: !matches!(mode, Mode::Fragment),
+        kept: None,
+        formats: HashMap::new(),
+        input,
+        out,
+        failed,
+        stopped: None,
+    };
     // start up the main function
-    let mut frames = vec![Frame::new(prog, entry, genv, 0, &mut made)?];
+    let frames = vec![Frame::new(prog, entry, genv, 0, &mut shared.made)?];
+    unsafe { run_calls(&mut shared, frames, Vec::new()) }
+}
+
+/// What a run of the machine has in common with the runs inside it: a
+/// function of the program that a C function calls is run by a run of its
+/// own (`reenter`), with its own calls under way and its own stack, on the
+/// same program, with the same output, the same count of environments.
+struct Shared<'a, W: Write> {
+    prog: &'a [Quotation],
+    ends: Vec<Vec<bool>>,
+    ctors: Vec<Rc<CtorDef>>,
+    /// the values that the program starts with
+    objects: Vec<Value>,
+    foreign: &'a crate::foreign::Table,
+    mode: Mode<'a>,
+    /// how many environments have been made
+    made: u64,
+    /// the C side of the program
+    c: ffi::State,
+    /// a program is being initialised until it comes to its `args`
+    init: bool,
+    /// what the program has printed since it said `capture`
+    kept: Option<Vec<u8>>,
+    /// the format strings met so far, parsed, by quotation and instruction
+    formats: HashMap<(usize, usize), Vec<Piece>>,
+    input: &'a mut dyn Read,
+    out: &'a mut W,
+    failed: &'a mut bool,
+    /// what stopped a function of the program that C called: the program
+    /// is stopped with it when C returns to the machine
+    stopped: Option<String>,
+}
+
+/// A function of the program that C calls (`ffi::Runner`): the machine
+/// that made the call of the C function runs it, with the arguments as its
+/// stack, and what it leaves on top is what C is given.  If it stops the
+/// program, that is kept until C returns, and nothing more is run for C.
+unsafe fn reenter<W: Write>(with: *mut (), closure: &Value, args: Vec<Value>, gives: bool) -> Option<Value> {
+    let shared = with as *mut Shared<W>;
+    if (*shared).stopped.is_some() {
+        return None;
+    }
+    let Value::Clos(quot, env) = closure else { return None };
+    let ended = match Frame::new((*shared).prog, *quot, env.clone(), 0, &mut (*shared).made) {
+        Ok(frame) => run_calls(shared, vec![frame], args),
+        Err(message) => Err(message),
+    };
+    match ended {
+        // (the stack that is left, top first)
+        Ok(End::Stack(stack)) if gives => stack.into_iter().next(),
+        Ok(_) => None,
+        Err(message) => {
+            (*shared).stopped = Some(message);
+            None
+        }
+    }
+}
+
+unsafe fn stopped<W: Write>(with: *mut (), message: String) {
+    let shared = with as *mut Shared<W>;
+    (*shared).stopped.get_or_insert(message);
+}
+
+/// Runs the calls `frames`, the innermost last, on the stack `stack`,
+/// until the first of them returns.
+///
+/// # Safety
+/// `shared` is what `execute` made, and nothing else is using it.  (It is a
+/// pointer and no reference because a run inside this one uses it while
+/// this one waits for a C function: see `Op::Ccall`.)
+unsafe fn run_calls<W: Write>(shared: *mut Shared<W>, mut frames: Vec<Frame>, mut stack: Vec<Value>) -> Result<End, String> {
     let mut ip: usize = 0;
-    let mut stack: Vec<Value> = Vec::new();
     // how high the stack was at the start of each literal under way
     let mut marks: Vec<usize> = Vec::new();
-    // the format strings met so far, parsed, by quotation and instruction
-    let mut formats: HashMap<(usize, usize), Vec<Piece>> = HashMap::new();
+    let (prog, mode, foreign) = ((*shared).prog, (*shared).mode, (*shared).foreign);
 
     while let Some(frame) = frames.last_mut() {
+        // (found again at each instruction, and not kept over a call of a
+        // C function)
+        let Shared { ends, ctors, objects, made, c, init: initialising_now, kept, formats, input, out, failed, .. } =
+            &mut *shared;
+        let init = *initialising_now;
         let instrs = &prog[frame.quot].instrs;
         // implicit return
         if ip >= instrs.len() {
@@ -1502,7 +1587,7 @@ fn execute<W: Write>(
                 }
             }
             Op::Fail => {
-                *failed = true;
+                **failed = true;
                 return Err(text(&v1)?.to_string());
             }
             Op::Not => truth(matches!(v1, Value::Int(0))),
@@ -1562,7 +1647,7 @@ fn execute<W: Write>(
                     c.called = false;
                     ffi::flush_c();
                 }
-                match &mut kept {
+                match kept {
                     Some(kept) => writeln!(kept, "{}", v1),
                     None => writeln!(out, "{}", v1),
                 }
@@ -1583,7 +1668,18 @@ fn execute<W: Write>(
                 args.reverse();
                 // (what the program printed before this comes before what C prints)
                 out.flush().map_err(|e| e.to_string())?;
-                stack.extend(c.call(foreign, at, &args)?);
+                let call = c.prepare(foreign, at, &args)?;
+                // C may call a function of the program, which this machine
+                // then runs (`reenter`): nothing of what the runs share is
+                // held on to while C runs
+                let before = ffi::runner(Some(ffi::Runner { with: shared as *mut (), run: reenter::<W>, stop: stopped::<W> }));
+                let given = ffi::make(&foreign.funcs[at], &call);
+                ffi::runner(before);
+                let shared = &mut *shared;
+                if let Some(message) = shared.stopped.take() {
+                    return Err(message);
+                }
+                stack.extend(shared.c.finish(foreign, at, call, given?)?);
                 Value::None
             }
             Op::Errno => Value::Int(c.errno as i64),
@@ -1622,9 +1718,9 @@ fn execute<W: Write>(
                 };
                 if ends[frame.quot][ip] {
                     // tail call- don't save the current frame
-                    *frame = Frame::new(prog, quot, penv, frame.r_ip, &mut made)?;
+                    *frame = Frame::new(prog, quot, penv, frame.r_ip, made)?;
                 } else {
-                    frames.push(Frame::new(prog, quot, penv, ip, &mut made)?);
+                    frames.push(Frame::new(prog, quot, penv, ip, made)?);
                 }
                 ip = 0;
                 // (nothing is stored: the destination of a call is `n`)
@@ -1743,7 +1839,7 @@ fn execute<W: Write>(
                         return Ok(End::Main(image, main));
                     }
                 };
-                init = false;
+                *initialising_now = false;
                 stack.push(Value::Int(args.len() as i64));
                 let items = args.iter().map(|arg| Value::Str(Text::new(arg.as_str()))).collect();
                 stack.push(Value::Group(Rc::new(Group { shape: Shape::Vector, items })));

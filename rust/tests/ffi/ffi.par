@@ -56,6 +56,22 @@
     this.tail.store 7;
     this.next.store if < i 2 [s.offset + i 1] [null];
     shape s + i 1] []];
+#; "functions of the program that C calls: for the call, or kept"
+#foreign t_apply : (A i32 i32 (A i32 i32 -> A i32) -> A i32);
+#foreign t_fold : (A f64 i32 (ptr f64) (A f64 f64 -> A f64) -> A f64);
+#foreign t_twice : (A i64 (A i64 -> A i64) -> A i64);
+#foreign t_each : (A (A i32 str -> A) -> A);
+#foreign t_wide : (A (A (ptr i32) bool str u8 f32 f64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 f64 i64 -> A f64) -> A f64);
+#foreign t_half : (A f32 (A f32 -> A f32) -> A f32);
+#foreign t_vowels : (A str (A u8 -> A bool) -> A i32);
+#foreign t_pick : (A (ptr i32) (ptr i32) (A (ptr i32) (ptr i32) -> A (ptr i32)) -> A (ptr i32));
+#foreign t_hold : (A kept (A i32 i32 -> A i32) -> A);
+#foreign t_hold_too : (A kept (A i32 -> A) -> A);
+#foreign t_held : (A i32 i32 -> A i32);
+\minus [a b -> - a b];
+\square [x -> * x x];
+\applied [x -> + (i64 t_apply [minus] (i32 x) 1) t_twice [square] x];
+\vowel [c -> or = c 97 or = c 101 or = c 105 or = c 111 = c 117];
 \fill [p i n -> if < i n [(p.offset i).store i32 * (+ i 1) -1000000; fill p (+ i 1) n] []];
 \b [x -> if x [1] [0]];
 \main [argv argc ->
@@ -116,5 +132,27 @@
     print "%d %d %g %s %d %g" (second.at.offset 1).x.load (second.at.offset 1).y.load second.scale.load
         (ptr-str second.name.load) second.tail.load t_area second;
     free shapes;
+    \scale 3;
+    print "%d %d" (t_apply [minus] 10 3) t_apply [a b -> * scale + a b] 10 3;
+    \reals (alloc 4) : (ptr f64);
+    reals.store 1.5; (reals.offset 1).store -2.0; (reals.offset 2).store 9.25; (reals.offset 3).store 3.0;
+    print "%g %d %d" (t_fold [a b -> if > a b [a] [b]] reals 4 0.0) (t_twice [square] 7) t_twice [applied] 3;
+    t_each [s n -> print "%s is %d" s n];
+    print "%.17g" t_wide [a p b q c r d s e t f u g v h w x y z text flag out ->
+        out.store + out.load 2;
+        print "%s %d %d" text z if flag [1] [0];
+        + (f64 + a + (* 2 b) + (* 3 c) + (* 4 d) + (* 5 e) + (* 6 f) + (* 7 g) * 8 h)
+            + p + q + r + s + t + u + v + w + x f64 y];
+    print "%g %d" (t_half [x -> * x 3.0] 2.5) t_vowels [vowel] "a function of the program";
+    \two (alloc 2) : (ptr i32);
+    two.store 8; (two.offset 1).store 5;
+    print "%d" (t_pick [a b -> if < a.load b.load [a] [b]] two two.offset 1).load;
+    \total (alloc 1) : (ptr i32);
+    t_hold [minus];
+    t_hold_too [n -> total.store + total.load n];
+    \first t_held 9 4;
+    \second t_held 1 2;
+    print "%d %d %d" first second total.load;
+    free reals; free two; free total;
     free xs; free ds; free pair; free wide;
     3]

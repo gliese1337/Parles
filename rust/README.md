@@ -2060,9 +2060,8 @@ What was measured (against cb1caba, "FLoating-point support"):
 Not built, and said in `ffi-design.md`: the options of "Static linking"
 (`-L`, `--static-library`, `-static`, `--shared-library`: with clang a
 whole static program was made and ran, see above, and `PARLES_LIBRARY_PATH`
-does what `-L` would); the machine calling C on AArch64 and on Windows;
-callbacks. Not measured: anything on another system
-than x86-64 Linux.
+does what `-L` would); the machine calling C on AArch64 and on Windows.
+Not measured: anything on another system than x86-64 Linux.
 
 ## Pointers
 
@@ -2276,6 +2275,125 @@ Not built: unions, bit-fields, packed structs; a struct given to C or had
 from it other than by pointer; `bool` as the type of a field (`u8` is its
 layout). Not measured: any other machine than x86-64 Linux, though the rule
 of the layout is said to be the same on the others of 64 bits.
+
+## Functions that C calls
+
+A foreign word can take a function of the program, which C calls
+(`ffi-design.md` left this for later, as "callbacks"; the language is
+described in "Functions that C calls" in the README at the top). Two
+things were decided when it was built: a function is C's for the call that
+it is given to, unless the type says `kept` before it, and there is no
+limit on how many C holds.
+
+**In the compilers** nothing is new but in `foreign.rs` and the section
+"foreign words" of `parlesc.par`: among what a foreign word takes, a type
+in brackets that does not begin with `ptr` and has an arrow in it is a
+function that C calls (`called`, `fx-called`). The tokens of the type stay
+in the type of the word, so the type checker checks what is given as it
+checks any function given to a word; and in the word that says the C
+function, the argument is said as `&` (or `@` after `kept`), what the
+function gives (`-` for nothing) and what it takes, C's first parameter
+first, with commas between:
+
+    #foreign qsort : (A (A (ptr i32) (ptr i32) -> A i32) u64 u64 (ptr i32) -> A);
+    \qsort : (...) [:c qsort - - ptr u64 u64 &i32,ptr,ptr]
+
+**How C calls it** (`src/vm/ffi.rs`, "Callbacks"; the same code on the
+machine and in the library of a compiled program). When the foreign word
+is called, the closure is given a place in a table (`Entry`), and C is
+given the address of 24 bytes of code made for that place, a _thunk_: it
+loads the address of the entry and jumps to one piece of code that every
+thunk shares (`parles_callback_entry`, in assembly), which puts the six
+registers of integers and the eight of numbers with a fraction in a row and
+calls `parles_callback` with the entry, the row, and where the arguments
+are that found no register. That takes each argument from where C puts one
+of its type, as the entry's types say, has the closure run, and gives back
+what it left in both of the registers where C looks for a result, so that
+one piece of code serves functions that give an integer and functions that
+give a number with a fraction.
+
+The thunks are in memory that can be both written and run, which is asked
+of the system (`mmap`) 64 KiB at a time, as they are needed: that is what
+"no limit" costs, and it is why nothing here is a fixed table of functions
+compiled in advance. A system that gives no such memory gives the program
+an error that says so.
+
+**For how long.** A function given plainly is let go of when the call
+that it was given to returns (`State::finish`; in a compiled program
+`parles_c_end`, which lets go of what was given since the `parles_c_begin`
+of the same call, so that a call of C made by a function that C called
+does not let go of the outer call's): the closure is dropped, and the
+entry is free for another. Its thunk stays where it is, and if C calls it
+before the entry has been given to another function, the program is
+stopped with a message. The free entries are used again oldest first, so
+that this is likely; once an entry has another function, a late call would
+call that one. A function that is `kept` has an entry for the rest of the
+run, found again by its quotation and the environment it was made in, so
+keeping the same closure a second time makes nothing new.
+
+**Who runs it.** On the machine, the run that called the C function is in
+the middle of an instruction. `execute` was made into two parts for this:
+what a run has in common with the runs inside it (`Shared`: the program,
+the values it starts with, the count of environments, the output, what is
+captured, the C side) and `run_calls`, which has the calls under way and
+the stack to itself. A function that C calls is run by a `run_calls` of
+its own (`reenter`), with the arguments as its stack. The parts in common
+are behind a pointer and are found again at each instruction, never held
+across a call of C; the machine is as fast as it was (the compiler in
+Parles compiling itself takes the same time to within what the timings
+vary by). If the function stops the program, that cannot be passed up
+through C: it is kept (`stopped`), every later call from C returns at once
+with nothing run, and the machine stops with it when C returns. In a
+compiled program the library pushes the arguments, calls the closure as
+any closure is called, and pops the result (`run_for_c`); what stops the
+program stops it there.
+
+Who runs the functions is said for the thread, around each call of C
+(`ffi::runner`). C calling a function of the program when no call of C is
+under way (from another thread, or after the machine has ended) cannot be
+served: the process says so and ends.
+
+What was measured (against 62044d7, "Basic structs"):
+
+* `tests/ffi/`: C functions that take functions of every kind (two
+  integers; numbers with a fraction; an `f32`; a `bool` from a `u8`;
+  strings; pointers taken and given back; 22 arguments of both kinds, some
+  of which find no register; a function that calls C, which calls a
+  function; two that C keeps), given words, quotations and closures: the
+  program prints what the C program prints, on the machine and compiled at
+  `-O0` and `-O2`, and made by `parlesc -o`.
+* `tests/ffi.rs`, `functions_that_c_calls`, on the machine and compiled: a
+  function that stops the program (`fail`, a division by zero); C calling
+  a function after the call it was given for; 100,000 different closures
+  kept at once, and the right one called; 300,000 given for one call each.
+* `tools/fuzz/gen_ffi.py`, which now gives one argument in eight of its
+  random C functions the type of a function that C calls (up to 20 numbers
+  and booleans taken, any number type, `bool` or nothing given, `kept` or
+  not), called once by the C function: 2,560 functions on the machine and
+  440 compiled (`-O0` and `-O2`), all printing what C prints.
+* The two compilers write the same program and the same LLVM code for the
+  test program and for two of those sets, and the same program or message
+  for all but 1 of 7,850 mutations of seeds about such functions
+  (`gen_mutate.py`, group `callbacks`, alone and mixed with the groups
+  about structs, pointers, foreign words and overloaded words); the 1 has
+  no C in it and is one of the differences in `No ... fits` that were
+  there before.
+* The compiler of before and this one write the same code and say the same
+  of 38,008 fragments of the collections of before; of 26,092 mutations
+  about foreign words, pointers and structs they differ on 774, all of them
+  syntax errors of `#foreign` whose wording changed.
+* A debug build on the 7,850 mutations: no panic.
+* How long: a call by C of a function of the program takes about 280 ns on
+  the machine and 150 ns in a compiled program (a C function that calls
+  one 1,000,000 times); giving C a new closure for one call, the call and
+  the function called once, about 1.4 µs and 0.5 µs.
+
+Not built: a function that C calls taking or giving another function, or
+taking `...`; a C function giving a function (it gives a pointer, and the
+program cannot call that); any of this on a system other than x86-64 Linux,
+where the program is told that it cannot be done. Not measured: a system
+that refuses memory that is both written and run (the error is written,
+and has not been seen).
 
 ## The Python implementation
 

@@ -6,7 +6,8 @@ makes the same calls: what the three print must be the same.
                                                                         and builds and runs them
 
 COUNT functions are made.  Each takes up to 22 arguments of the types that a foreign word can
-have, pointers among them, in any order (so more than the registers hold, of either kind, by turns), some after `...`,
+have, pointers and functions of the program that C calls among them (each of those takes up to 20 numbers and
+booleans, is called once with numbers of the function's own, and what it gives counts), in any order (so more than the registers hold, of either kind, by turns), some after `...`,
 and gives back a number worked out from all of them, as one of those types.  Each is called
 with what the edges of its types are, and with numbers taken at random.
 
@@ -59,33 +60,79 @@ def in_parles(t, v):
     if t == 'ptr': return '(boxed %d)' % v
     return repr(v) if any(c in repr(v) for c in '.e') else repr(v) + '.0'
 
+NUMBERS = [t for t in TYPES if t in INTS or t in ('f32', 'f64')]
+
+def called(rnd):
+    """a function of the program that C calls: whether C is said to keep it, the types of what it takes (numbers
+    and booleans, up to 20 of them, so that some find no register), what C gives it, and the type of what it
+    gives (or None)"""
+    args = [rnd.choice(NUMBERS + ['bool']) for _ in range(rnd.choice([0, 1, 2, 3, 6, 10, 20]))]
+    given = [value(rnd, 'bool') if t == 'bool' else rnd.randint(0, 50) if t in INTS else float(rnd.randint(-40, 40)) / 4
+             for t in args]
+    return rnd.random() < 0.3, args, given, rnd.choice(NUMBERS + ['bool', None])
+
+def c_called(name, shape):
+    """the function as C would write it, for the C program: what it works out is what the program's does"""
+    kept, args, given, result = shape
+    params = ', '.join('%s a%d' % (C[t], i) for i, t in enumerate(args)) or 'void'
+    lines = ['static %s %s(%s) {' % (C[result] if result else 'void', name, params), '    double s = 0;']
+    for i, t in enumerate(args):
+        lines.append('    s += %d * (double)%s;' % (i + 1, '(a%d ? 1 : 0)' % i if t == 'bool' else 'a%d' % i))
+    if result is None: lines.append('    seen += s;')
+    elif result == 'bool': lines.append('    return s > 0;')
+    elif result in ('f32', 'f64'): lines.append('    return (%s)(s / 3);' % C[result])
+    else:
+        lines.append('    int64_t r = (int64_t)s % 100;')
+        lines.append('    return (%s)(r < 0 ? r + 100 : r);' % C[result])
+    return '\n'.join(lines + ['}'])
+
+def parles_called(shape):
+    """the same as a quotation: the first argument is C's first parameter"""
+    kept, args, given, result = shape
+    terms = ['* %d.0 %s' % (i + 1, 'if a%d [1.0] [0.0]' % i if t == 'bool' else 'f64 a%d' % i) for i, t in enumerate(args)]
+    s = '0.0'
+    for term in terms: s = '+ (%s) %s' % (term, s)
+    names = ' '.join('a%d' % i for i in range(len(args)))
+    if result is None: body = 'seen.store + seen.load %s' % s
+    elif result == 'bool': body = '> (%s) 0.0' % s
+    elif result in ('f32', 'f64'): body = '%s / (%s) 3.0' % (result, s)
+    else: body = '%s %% (i64 %s) 100' % (result, s)
+    return '[%s -> %s]' % (names, body) if args else '[%s]' % body
+
 def function(rnd, n):
-    """its name, the types of its arguments, how many of them C names (or None), the type of its result"""
+    """its name, the types of its arguments, how many of them C names (or None), the type of its result; an
+    argument can be a function of the program that C calls (`called`)"""
     count = rnd.choice([0, 1, 2, 3, 5, 8, 12, 16, 22])
     while True:
         fixed = None
-        args = [rnd.choice(TYPES) for _ in range(count)]
+        args = [called(rnd) if rnd.random() < 0.12 else rnd.choice(TYPES) for _ in range(count)]
         if count and rnd.random() < 0.25:
             fixed = rnd.randint(1, count)
-            args = args[:fixed] + [rnd.choice(WIDE) for _ in range(count - fixed)]
+            args = args[:fixed] + [called(rnd) if rnd.random() < 0.12 else rnd.choice(WIDE) for _ in range(count - fixed)]
         # (the machine has 16 places for what finds no register)
-        floats = sum(t in ('f32', 'f64') for t in args)
+        floats = sum(t in ('f32', 'f64') for t in args if not isinstance(t, tuple))
         if max(0, floats - 8) + max(0, count - floats - 6) <= 16: break
     result = rnd.choice(TYPES + [None])
     return 'f%d' % n, args, fixed, result
 
 def c_function(name, args, fixed, result):
     named = args if fixed is None else args[:fixed]
-    params = ', '.join('%s a%d' % (C[t], i) for i, t in enumerate(named)) or 'void'
+    params = ', '.join(c_param(t, 'a%d' % i) for i, t in enumerate(named)) or 'void'
     if fixed is not None: params += ', ...'
     lines = ['%s %s(%s) {' % (C[result] if result else 'void', name, params), '    double acc = 0;']
     if fixed is not None:
         lines.append('    va_list rest;')
         lines.append('    va_start(rest, a%d);' % (fixed - 1))
         for i in range(fixed, len(args)):
-            lines.append('    %s a%d = va_arg(rest, %s);' % (C[args[i]], i, C[args[i]]))
+            lines.append('    %s = va_arg(rest, %s);' % (c_param(args[i], 'a%d' % i), c_param(args[i], '')))
         lines.append('    va_end(rest);')
     for i, t in enumerate(args):
+        if isinstance(t, tuple):
+            # (the function is called, with what it is to be given, and what it gives counts)
+            call = 'a%d(%s)' % (i, ', '.join(in_c(at, v) for at, v in zip(t[1], t[2])))
+            if t[3] is None: lines.append('    %s;' % call)
+            else: lines.append('    acc += %d * (double)%s;' % (i + 1, call))
+            continue
         term = 'strlen(a%d)' % i if t == 'str' else '(a%d ? 1 : 0)' % i if t == 'bool' else '*a%d' % i if t == 'ptr' else 'a%d' % i
         lines.append('    acc += %d * (double)%s;' % (i + 1, term))
     if result is None: lines.append('    noted = acc;')
@@ -104,25 +151,36 @@ def c_function(name, args, fixed, result):
     lines.append('}')
     return '\n'.join(lines)
 
+def c_param(t, name):
+    """a parameter of C's: of a plain type, or a pointer to a function"""
+    if not isinstance(t, tuple): return ('%s %s' % (C[t], name)).strip()
+    return '%s (*%s)(%s)' % (C[t[3]] if t[3] else 'void', name, ', '.join(C[a] for a in t[1]) or 'void')
+
 def prototype(name, args, fixed, result):
     named = args if fixed is None else args[:fixed]
-    params = ', '.join(C[t] for t in named) or 'void'
+    params = ', '.join(c_param(t, '') for t in named) or 'void'
     if fixed is not None: params += ', ...'
     return '%s %s(%s);' % (C[result] if result else 'void', name, params)
 
 def foreign(name, args, fixed, result):
-    listed = ['(ptr i64)' if t == 'ptr' else t for t in reversed(args)]
+    def written(t):
+        if not isinstance(t, tuple): return '(ptr i64)' if t == 'ptr' else t
+        kept, takes, given, gives = t
+        return '%s(%s -> A%s)' % ('kept ' if kept else '', ' '.join(['A'] + list(reversed(takes))), ' ' + gives if gives else '')
+    listed = [written(t) for t in reversed(args)]
     if result == 'ptr': result = '(ptr i64)'
     if fixed is not None: listed.insert(len(args) - fixed, '...')
     return '#foreign %s : (%s -> A%s);' % (name, ' '.join(['A'] + listed), ' ' + result if result else '')
 
 def calls(rnd, name, args, fixed, result):
     """a call in C and the same in Parles, each a statement that prints what is given back"""
-    values = [value(rnd, t) for t in args]
+    values = [None if isinstance(t, tuple) else value(rnd, t) for t in args]
     # (where C names no parameter, what is given must be of the very type that is taken)
-    cast = lambda i, t: '(%s)%s' % (C[t], in_c(t, values[i])) if fixed is not None and i >= fixed else in_c(t, values[i])
+    def cast(i, t):
+        if isinstance(t, tuple): return '%s_%d' % (name, i)
+        return '(%s)%s' % (C[t], in_c(t, values[i])) if fixed is not None and i >= fixed else in_c(t, values[i])
     c = '%s(%s)' % (name, ', '.join(cast(i, t) for i, t in enumerate(args)))
-    p = ' '.join([name] + [in_parles(t, v) for t, v in zip(args, values)])
+    p = ' '.join([name] + [parles_called(t) if isinstance(t, tuple) else in_parles(t, v) for t, v in zip(args, values)])
     if result is None: return '%s; printf("%%.17g\\n", noted_now());' % c, '%s; print "%%.17g" noted_now' % p
     if result == 'str': return 'printf("%%s\\n", %s);' % c, 'print %s' % p
     if result == 'ptr': return 'printf("%%lld\\n", (long long)*%s);' % c, 'print "%%d" load %s' % p
@@ -138,16 +196,19 @@ def write(dir, count, seed):
     head = '#include <math.h>\n#include <stdarg.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n'
     lib = [head, 'static double noted;', 'double noted_now(void) { return noted; }'] + [c_function(*f) for f in funcs]
     box = '#include <stdlib.h>\nstatic int64_t *boxed(int64_t v) { int64_t *p = malloc(sizeof *p); *p = v; return p; }'
-    main = [head, box, 'double noted_now(void);'] + [prototype(*f) for f in funcs] + ['int main(void) {']
+    main = [head, box, 'double noted_now(void);', 'static double seen;'] + [prototype(*f) for f in funcs]
+    for name, args, fixed, result in funcs:
+        main += [c_called('%s_%d' % (name, i), t) for i, t in enumerate(args) if isinstance(t, tuple)]
+    main.append('int main(void) {')
     prog = ['#library "gen";', '#foreign noted_now : (A -> A f64);'] + [foreign(*f) for f in funcs]
-    prog += ['\\boxed [v -> \\p (alloc 1) : (ptr i64); p.store v; p];', '\\main [argv argc ->']
+    prog += ['\\boxed [v -> \\p (alloc 1) : (ptr i64); p.store v; p];', '\\main [argv argc ->', '    \\seen (alloc 1) : (ptr f64);']
     for f in funcs:
         for _ in range(4):
             c, p = calls(rnd, *f)
             main.append('    ' + c)
             prog.append('    ' + p + ';')
-    main += ['    return 0;', '}']
-    prog.append('    0]')
+    main += ['    printf("%.17g\\n", seen);', '    return 0;', '}']
+    prog += ['    print "%.17g" seen.load;', '    0]']
     for name, lines in (('lib.c', lib), ('main.c', main), ('prog.par', prog)):
         with open(os.path.join(dir, name), 'w') as out: out.write('\n'.join(lines) + '\n')
 

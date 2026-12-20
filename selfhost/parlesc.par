@@ -491,7 +491,7 @@
 \fx-blank [s i -> if < i s.length [if or (< (s.char-at i) 33) = 127 s.char-at i [#t] [fx-blank s + i 1]] [#f]];
 \fx-show-next [#match {nil ["EOF"] | cons [t rest -> tok-show t]}];
 \fx-only-pointers [name -> syntax
-    "#foreign %s: a type in brackets is a pointer, as (ptr u8); nothing else in brackets can be given to C (callbacks are to come)"
+    "#foreign %s: a type in brackets is a pointer, as (ptr u8), or a function that C calls, as (A i32 -> A i32), which a foreign word takes and does not give"
     name];
 #; "The types among the tokens of one side of a function type, after its
     row: each is a list of tokens, one token or a bracket with all that is
@@ -549,8 +549,61 @@
                     cons [i2 r2 -> if fx-is-dot i2 [#match {cons [i3 r3 -> fx-is-dot i3] | nil [#f]} r2] [#f]]
                   | nil [#f]} rest] [#f])
                 [fx-takes name args (len args) written tail tail rest] [fx-once name]
-        ] [fx-takes name (cons (fx-known name item) args) dots (rev-onto written item) rest]]}];
-\fx-narrow [#match {nil [none] | cons [a t -> if or (= a "ptr") fx-wide a [fx-narrow t] [some a]]}];
+        ] [if fx-is-kept item [
+            #; "(C keeps the function that is written next)"
+            #match {
+                cons [i2 r2 ->
+                    if fx-calls i2 [fx-takes name (cons (fx-called name i2 #t) args) dots (rev-onto written i2) r2]
+                                   [fx-kept-bad name]]
+              | nil [fx-kept-bad name]} rest
+        ] [if fx-calls item [fx-takes name (cons (fx-called name item #f) args) dots (rev-onto written item) rest]
+        [fx-takes name (cons (fx-known name item) args) dots (rev-onto written item) rest]]]]}];
+\fx-narrow [#match {
+    nil [none]
+  | cons [a t -> if or (= a "ptr") or (fx-wide a) fx-is-called a [fx-narrow t] [some a]]}];
+#; "A function of the program that C calls (foreign.rs, called): a function
+    type in brackets of its own, on one stack, that takes and gives what C
+    has types for (a string only taken) and at most one thing.  What says
+    it for the machine: & (or @ if C keeps it), the result or -, and the
+    arguments, C's first parameter first, with commas between."
+\fx-is-called [a -> if > a.length 0 [or (= 38 a.char-at 0) = 64 a.char-at 0] [#f]];
+\fx-is-kept [item -> #match {cons [t rest -> and (= t t-word "kept") empty rest] | nil [#f]} item];
+\fx-kept-bad [name -> syntax "#foreign %s: kept is written before a function that C keeps, as kept (A i32 -> A)" name];
+\fx-calls [item -> #match {
+    cons [t rest -> if and (= t t-op) not head-is (t-word "ptr") rest [among t-arrow fx-but-last rest] [#f]]
+  | nil [#f]} item];
+\fx-simple [item -> #match {
+    cons [t rest -> #match {
+        t-word [w -> if and (empty rest) among w fx-types [some w] [none]]
+      | t-op [if head-is (t-word "ptr") rest [some "ptr"] [none]]
+      | #else [x -> none]} t]
+  | nil [none]} item];
+\fx-called [name item kept ->
+    \wrong [syntax
+        "#foreign %s: a function that C calls is written as a function type on one stack, of numbers, pointers, bool and (taken only) str, with at most one result: (A i32 i32 -> A i32)"
+        name];
+    #match {
+        none [wrong]
+      | some [sides -> #match {
+            none [wrong]
+          | some [under -> #match {
+                none [wrong]
+              | some [left ->
+                    \given fx-items tail #0 sides;
+                    \back fx-items tail #1 sides;
+                    if or (not = under left) > (len back) 1 [wrong] [
+                        \result #match {
+                            nil ["-"]
+                          | cons [r t -> #match {none [wrong] | some [ty -> if = ty "str" [wrong] [ty]]} fx-simple r]} back;
+                        "%s%s" (if kept ["@"] ["&"]) join "," cons result fx-called-args [wrong] nil given]]
+            } fx-row #1 sides]
+        } fx-row #0 sides]
+    } fx-split nil 0 none fx-but-last tail item];
+#; "(the types of what it takes: the items are as they are written, the
+    top last, and what is made is the top first)"
+\fx-called-args [wrong acc -> #match {
+    nil [acc]
+  | cons [item t -> fx-called-args wrong (cons (#match {none [call wrong] | some [ty -> ty]} fx-simple item) acc) t]}];
 #; "the word that says what a foreign word is, from the tokens of its type
     between the brackets; the row, and the tokens of the types of what it
     takes, the last first, and of what it leaves"
@@ -4575,8 +4628,20 @@
     nil [nil st]
   | cons [a t ->
         fx-atoms t st; \rest; \st2;
-        if = a "ptr" [tc-fresh st2; \v; \st3; (cons (c-app "ptr" cons (c-var v) nil) rest) st3]
-                     [(cons (c-atom a) rest) st2]]} names];
+        #; "(a function that C calls is a function on a stack of its own)"
+        if fx-is-called a [
+            \said split-at 44 (a.slice 1 a.length) 0 0;
+            \result nth 0 said;
+            tc-fresh st2; \under; \st3;
+            fx-atoms (tail said) st3; \takes; \st4;
+            fx-atoms (if = result "-" [nil] [cons result nil]) st4; \leaves; \st5;
+            (cons (c-func (cstk under takes) cstk under leaves) rest) st5
+        ] [if = a "ptr" [tc-fresh st2; \v; \st3; (cons (c-app "ptr" cons (c-var v) nil) rest) st3]
+                        [(cons (c-atom a) rest) st2]]]} names];
+\split-at [c s i from ->
+    if < i s.length [
+        if = c s.char-at i [cons (s.slice from i) split-at c s (+ i 1) + i 1] [split-at c s (+ i 1) from]
+    ] [cons (s.slice from i) nil]];
 \own-word2 [w kind t en st ->
     if = kind 94 [
         #; "(also what the first statement after a definition starts with:
@@ -7626,7 +7691,8 @@
     integer narrower than a register where it is handed over."
 \ll-c-type [a ->
     if or = a "i8" = a "u8" ["i8"] [if or = a "i16" = a "u16" ["i16"] [if or = a "i32" = a "u32" ["i32"]
-    [if = a "bool" ["i1"] [if = a "f32" ["float"] [if = a "f64" ["double"] [if or = a "str" = a "ptr" ["ptr"] ["i64"]]]]]]]];
+    [if = a "bool" ["i1"] [if = a "f32" ["float"] [if = a "f64" ["double"]
+    [if or = a "str" or = a "ptr" fx-is-called a ["ptr"] ["i64"]]]]]]]];
 \ll-c-said [a ->
     if or = a "i8" or = a "i16" = a "i32" ["signext "]
     [if or = a "u8" or = a "u16" or = a "u32" = a "bool" ["zeroext "] [""]]];
@@ -7640,18 +7706,28 @@
             ll-c-declare (seen.put symbol #t) t]]}];
 #; "takes each argument from the stack, C's first parameter first: what
     the function is then given, the last first"
-\ll-c-args [k given -> #match {
+\ll-c-args [n k given -> #match {
     nil [given]
   | cons [a t ->
         \c ll-c-type a;
         if = c "double" [print "  %%a%d = call double @parles_c_f64()" k]
         [if = c "float" [print "  %%a%d = call float @parles_c_f32()" k]
+        [if fx-is-called a [print "  %%a%d = call ptr @parles_c_fn(ptr @f%d.%d)" k n k]
         [if = a "ptr" [print "  %%a%d = call ptr @parles_c_ptr()" k]
         [if = c "ptr" [print "  %%a%d = call ptr @parles_c_str()" k]
         [if = c "i64" [print "  %%a%d = call i64 @parles_c_int()" k] [
             print "  %%v%d = call i64 @parles_c_int()" k;
-            print "  %%a%d = trunc i64 %%v%d to %s" k k c]]]]];
-        ll-c-args (+ k 1) (cons ("%s %s%%a%d" c (ll-c-said a) k) given) t]}];
+            print "  %%a%d = trunc i64 %%v%d to %s" k k c]]]]]];
+        ll-c-args n (+ k 1) (cons ("%s %s%%a%d" c (ll-c-said a) k) given) t]}];
+#; "what says each function of the program that C calls, for the library"
+\ll-c-shapes [n k -> #match {
+    nil []
+  | cons [a t ->
+        if fx-is-called a [print "@f%d.%d = private constant [%d x i8] c\"%s\\00\"" n k (+ a.length 1) a] [];
+        ll-c-shapes n (+ k 1) t]}];
+\ll-c-all-shapes [n -> #match {
+    nil []
+  | cons [f t -> ll-c-shapes n 0 tail tail tail split-words f 0 0; ll-c-all-shapes (+ n 1) t]}];
 #; "for each line of the table a function that takes the arguments, calls
     the C function, has errno noted and leaves the result on the stack"
 \ll-c-functions [n -> #match {
@@ -7664,7 +7740,7 @@
         \args tail tail tail said;
         print "define internal void @c%d() {" n;
         print "  call void @parles_c_begin()";
-        \given join ", " rev ll-c-args 0 nil args;
+        \given join ", " rev ll-c-args n 0 nil args;
         #; "(where C names not all its parameters, the type of the function
             is said: the ones it names, and dots)"
         \shape if = fixed "-" [""]
@@ -7702,7 +7778,9 @@
         print "declare void @parles_c_push_str(ptr)";
         print "declare ptr @parles_c_ptr()";
         print "declare void @parles_c_push_ptr(ptr)";
+        print "declare ptr @parles_c_fn(ptr)";
         ll-c-declare #{} funcs;
+        ll-c-all-shapes 0 funcs;
         ll-c-functions 0 funcs]];
 #; "frag: a fragment, not a program; entry: the quotation to start in"
 \ll-program [frag entry libs funcs lines quots ->

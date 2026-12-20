@@ -23,6 +23,7 @@ use super::{Text, Value};
 use crate::foreign::{Func, Table};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::rc::Rc;
 
 /// How many arguments can go on the stack.
 const STACK: usize = 16;
@@ -60,6 +61,28 @@ pub fn flush_c() {
 /// C's `errno`.
 pub fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// A call of a C function that is ready to be made (`State::prepare`): where
+/// the function is, what it is given (the bits of each argument, and
+/// whether it is a number with a fraction), and what has to be there until
+/// it returns: the strings, and the functions of the program that it is
+/// given for this call.
+pub struct Call {
+    address: *mut c_void,
+    bits: Vec<(u64, bool)>,
+    strings: Vec<CString>,
+    functions: Vec<*mut Entry>,
+}
+
+/// Makes a call that is ready.  The bits of what the function gave, and
+/// C's `errno` as it left it.  (Nothing of the machine is in use while C
+/// runs: C may call a function of the program, which the machine runs.)
+///
+/// # Safety
+/// The function is one of the type that `func` says.
+pub unsafe fn make(func: &Func, call: &Call) -> Result<(u64, i32), String> {
+    invoke(func, call.address, &call.bits)
 }
 
 /// An argument as the bits that C is given, and whether it is a number
@@ -127,9 +150,10 @@ impl State {
         Ok(())
     }
 
-    /// Calls the function of the number `at` with the arguments `args`, C's
-    /// first parameter first.  What it gave, if it gives anything.
-    pub fn call(&mut self, table: &Table, at: usize, args: &[Value]) -> Result<Option<Value>, String> {
+    /// Makes ready the call of the function of the number `at` with the
+    /// arguments `args`, C's first parameter first: finds the function,
+    /// and makes of each argument what C is given.
+    pub fn prepare(&mut self, table: &Table, at: usize, args: &[Value]) -> Result<Call, String> {
         let func = table.funcs.get(at).ok_or_else(|| format!("no C function {}", at))?;
         if args.len() != func.args.len() {
             return Err(format!("{} is given {} arguments and takes {}", func.symbol, args.len(), func.args.len()));
@@ -143,15 +167,32 @@ impl State {
                 address
             }
         };
-        let mut strings = Vec::new();
-        let mut bits = Vec::with_capacity(args.len());
+        let mut call = Call { address, bits: Vec::with_capacity(args.len()), strings: Vec::new(), functions: Vec::new() };
         for (ty, value) in func.args.iter().zip(args) {
-            bits.push(argument(ty, value, &mut strings)?);
+            if ty.starts_with(['&', '@']) {
+                // a function of the program: C is given the address of
+                // code that calls it
+                let (address, entry) = function(value, ty)?;
+                call.functions.extend(entry);
+                call.bits.push((address as u64, false));
+            } else {
+                call.bits.push(argument(ty, value, &mut call.strings)?);
+            }
         }
-        let (result, errno) = unsafe { invoke(func, address, &bits)? };
+        Ok(call)
+    }
+
+    /// The call is over: C's `errno` is noted, the functions that it was
+    /// given for this call are let go of, and what it gave is a value.
+    pub fn finish(&mut self, table: &Table, at: usize, call: Call, given: (u64, i32)) -> Result<Option<Value>, String> {
+        let (result, errno) = given;
         self.errno = errno;
         self.called = true;
-        drop(strings);
+        for entry in &call.functions {
+            forget(*entry);
+        }
+        drop(call);
+        let func = table.funcs.get(at).ok_or_else(|| format!("no C function {}", at))?;
         Ok(match func.result.as_deref() {
             None => None,
             Some("f64") => Some(Value::Float(f64::from_bits(result))),
@@ -500,4 +541,309 @@ pub fn copy(text: &Text) -> Result<Value, String> {
         *at.add(bytes.len()) = 0;
     }
     Ok(Value::Ptr(at as usize))
+}
+
+// Callbacks: a function of the program that C calls.
+//
+// Where a foreign word takes a function, C is given the address of a few
+// bytes of code that are made for the closure when the word is called (a
+// _thunk_): they load the place of the closure's entry in a table and jump
+// to one piece of code that every thunk shares (`parles_callback_entry`),
+// which puts the registers that C's arguments are in where `parles_callback`
+// can read them.  That finds what the function takes from the types that
+// the foreign word declares for it, hands the arguments to the machine
+// that is running (or to the library of a compiled program), which runs
+// the closure, and gives C back what the closure left.
+//
+// The thunks are in pages of memory that can be run, got from the system
+// as they are needed: there is no limit on how many functions C holds.
+// One that was given for a call only is let go of when the call returns
+// (its thunk then says so if C calls it all the same, until another
+// function is given its place: the places are used again oldest first);
+// one that C keeps (`kept`) stays for good, and the same closure kept
+// again has the same thunk.
+//
+// All of this is for x86-64 with the System V conventions, as the
+// machine's own calls are.
+
+/// What a function that C calls takes and gives, as the foreign word's
+/// type says it: `&i32,ptr,ptr` is one that gives an `i32` and takes two
+/// pointers, C's first parameter first, for a call only; `@-,i32` one that
+/// gives nothing and that C keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub kept: bool,
+    pub result: Option<String>,
+    pub args: Vec<String>,
+}
+
+impl Shape {
+    pub fn parse(text: &str) -> Option<Shape> {
+        let kept = match text.as_bytes().first()? {
+            b'&' => false,
+            b'@' => true,
+            _ => return None,
+        };
+        let mut parts = text[1..].split(',');
+        let result = match parts.next()? {
+            "-" => None,
+            ty => Some(ty.to_string()),
+        };
+        Some(Shape { kept, result, args: parts.map(str::to_string).collect() })
+    }
+}
+
+/// A place in the table of the functions that C can call.
+pub struct Entry {
+    /// the closure, while C may call it
+    closure: Option<Value>,
+    shape: Shape,
+    /// where its thunk is
+    thunk: usize,
+}
+
+/// How the functions of the program are run for C: by the machine that is
+/// in a call of a C function now, or by the library of a compiled program.
+/// `run` is given the closure and the arguments, the last parameter first
+/// (as they go on the stack), and whether something is given back; `stop`
+/// is given what stops the program, and may come back (the machine goes
+/// on until C returns to it).
+#[derive(Clone, Copy)]
+pub struct Runner {
+    pub with: *mut (),
+    pub run: unsafe fn(*mut (), &Value, Vec<Value>, bool) -> Option<Value>,
+    pub stop: unsafe fn(*mut (), String),
+}
+
+#[derive(Default)]
+struct Table2 {
+    /// the entries that are free, the one let go of first first
+    free: std::collections::VecDeque<*mut Entry>,
+    /// the entries that C keeps, by the closure (its quotation and where
+    /// its environment is) and what kind of function it is
+    kept: HashMap<(usize, usize, String), *mut Entry>,
+    /// where the next thunk goes, and where the page ends
+    next: usize,
+    end: usize,
+}
+
+thread_local! {
+    static ENTRIES: std::cell::RefCell<Table2> = std::cell::RefCell::new(Table2::default());
+    static RUNNER: std::cell::Cell<Option<Runner>> = const { std::cell::Cell::new(None) };
+}
+
+/// Says who runs the functions that C calls from here on; who did before.
+pub fn runner(new: Option<Runner>) -> Option<Runner> {
+    RUNNER.with(|runner| runner.replace(new))
+}
+
+
+/// The address that C is given for a closure of the program, to call it
+/// by; and the entry, if it is to be let go of when the call is over.
+pub fn function(closure: &Value, shape: &str) -> Result<(usize, Option<*mut Entry>), String> {
+    let Value::Clos(quot, env) = closure else {
+        return Err(format!("expected a function to give to a C function, found {}", closure));
+    };
+    let said = shape;
+    let shape = Shape::parse(shape).ok_or_else(|| format!("no function that C can call: {}", shape))?;
+    // (a kept closure keeps its environment, so no other is ever where it is)
+    let key = (*quot, Rc::as_ptr(env) as usize, said.to_string());
+    ENTRIES.with(|entries| {
+        let mut entries = entries.borrow_mut();
+        if shape.kept {
+            // (the same closure, kept before as the same kind of function)
+            if let Some(entry) = entries.kept.get(&key) {
+                return Ok((unsafe { (**entry).thunk }, None));
+            }
+        }
+        let entry = match entries.free.pop_front() {
+            Some(entry) => entry,
+            None => {
+                let entry = Box::into_raw(Box::new(Entry { closure: None, shape: shape.clone(), thunk: 0 }));
+                unsafe { (*entry).thunk = thunk(&mut entries, entry)? };
+                entry
+            }
+        };
+        unsafe {
+            (*entry).closure = Some(closure.clone());
+            (*entry).shape = shape;
+            if (*entry).shape.kept {
+                entries.kept.insert(key, entry);
+                Ok(((*entry).thunk, None))
+            } else {
+                Ok(((*entry).thunk, Some(entry)))
+            }
+        }
+    })
+}
+
+/// The call that a function was given for is over: C has no use for it
+/// any more.
+pub fn forget(entry: *mut Entry) {
+    // (the closure is let go of when the table is not in use: letting go
+    // of it can run no code of the program's, but it is as well)
+    let closure = unsafe { (*entry).closure.take() };
+    ENTRIES.with(|entries| entries.borrow_mut().free.push_back(entry));
+    drop(closure);
+}
+
+#[repr(C)]
+pub struct Given {
+    whole: u64,
+    fraction: f64,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod made {
+    use super::*;
+
+    extern "C" {
+        fn mmap(at: *mut c_void, length: usize, protection: c_int, flags: c_int, file: c_int, offset: i64) -> *mut c_void;
+        fn parles_callback_entry();
+    }
+
+    // What every thunk jumps to, with the place of its entry in r10: the
+    // six registers of integers and the eight of numbers with a fraction
+    // are put in a row, and `parles_callback` is given the entry, the row
+    // and where the arguments are that found no register.  What it gives
+    // back is in rax and in xmm0, where C looks for either kind.
+    std::arch::global_asm!(
+        ".text",
+        ".globl parles_callback_entry",
+        ".type parles_callback_entry,@function",
+        "parles_callback_entry:",
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 112",
+        "mov [rsp], rdi",
+        "mov [rsp + 8], rsi",
+        "mov [rsp + 16], rdx",
+        "mov [rsp + 24], rcx",
+        "mov [rsp + 32], r8",
+        "mov [rsp + 40], r9",
+        "movsd [rsp + 48], xmm0",
+        "movsd [rsp + 56], xmm1",
+        "movsd [rsp + 64], xmm2",
+        "movsd [rsp + 72], xmm3",
+        "movsd [rsp + 80], xmm4",
+        "movsd [rsp + 88], xmm5",
+        "movsd [rsp + 96], xmm6",
+        "movsd [rsp + 104], xmm7",
+        "mov rdi, r10",
+        "mov rsi, rsp",
+        "lea rdx, [rbp + 16]",
+        "call {handler}",
+        "leave",
+        "ret",
+        ".size parles_callback_entry, . - parles_callback_entry",
+        handler = sym parles_callback,
+    );
+
+    /// How many bytes a thunk is.
+    const THUNK: usize = 24;
+    const PAGE: usize = 1 << 16;
+
+    /// Makes the thunk of an entry: `mov r10, entry; mov r11, shared; jmp r11`.
+    pub(super) unsafe fn thunk(entries: &mut Table2, entry: *mut Entry) -> Result<usize, String> {
+        if entries.next + THUNK > entries.end {
+            // memory that can be written and run: PROT_READ | PROT_WRITE |
+            // PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS
+            let page = mmap(std::ptr::null_mut(), PAGE, 1 | 2 | 4, 0x02 | 0x20, -1, 0);
+            if page as isize == -1 || page.is_null() {
+                return Err("the system gives no memory that can be both written and run, which a function that C \
+                            calls needs"
+                    .to_string());
+            }
+            entries.next = page as usize;
+            entries.end = page as usize + PAGE;
+        }
+        let at = entries.next as *mut u8;
+        entries.next += THUNK;
+        let mut code = [0x90u8; THUNK];
+        code[0..2].copy_from_slice(&[0x49, 0xBA]);
+        code[2..10].copy_from_slice(&(entry as u64).to_le_bytes());
+        code[10..12].copy_from_slice(&[0x49, 0xBB]);
+        code[12..20].copy_from_slice(&(parles_callback_entry as *const () as usize as u64).to_le_bytes());
+        code[20..23].copy_from_slice(&[0x41, 0xFF, 0xE3]);
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at, THUNK);
+        Ok(at as usize)
+    }
+
+    /// What C's call of a thunk comes to: `ints` are the registers of
+    /// integers and then those of numbers with a fraction, `stack` the
+    /// arguments after them.
+    ///
+    /// # Safety
+    /// Called by `parles_callback_entry` alone.
+    #[no_mangle]
+    pub unsafe extern "C" fn parles_callback(entry: *mut Entry, row: *const u64, stack: *const u64) -> Given {
+        let nothing = Given { whole: 0, fraction: 0.0 };
+        let Some(runner) = RUNNER.with(|runner| runner.get()) else {
+            // (nothing of the program is running that could say so itself)
+            eprintln!("A C function called a function of the program when the program was not in a call of a C function");
+            std::process::abort();
+        };
+        let (closure, shape) = match &(*entry).closure {
+            Some(closure) => (closure.clone(), (*entry).shape.clone()),
+            None => {
+                (runner.stop)(
+                    runner.with,
+                    "a C function called a function of the program that it was given for one call only, after that call \
+                     (the type of the foreign word says kept before a function that C keeps)"
+                        .to_string(),
+                );
+                return nothing;
+            }
+        };
+        // each argument is where C puts one of its type
+        let (mut ni, mut nf, mut ns) = (0, 0, 0);
+        let mut args: Vec<Value> = Vec::with_capacity(shape.args.len());
+        for ty in &shape.args {
+            let float = matches!(ty.as_str(), "f32" | "f64");
+            let bits = if float && nf < 8 {
+                nf += 1;
+                *row.add(6 + nf - 1)
+            } else if !float && ni < 6 {
+                ni += 1;
+                *row.add(ni - 1)
+            } else {
+                ns += 1;
+                *stack.add(ns - 1)
+            };
+            args.push(match ty.as_str() {
+                "f64" => Value::Float(f64::from_bits(bits)),
+                "f32" => Value::Float(f32::from_bits(bits as u32) as f64),
+                "ptr" => Value::Ptr(bits as usize),
+                "str" => match string(bits as *const c_char) {
+                    Ok(text) => text,
+                    Err(message) => {
+                        (runner.stop)(runner.with, message);
+                        return nothing;
+                    }
+                },
+                ty => integer(ty, bits),
+            });
+        }
+        // (the first parameter is the top of the stack: it goes on last)
+        args.reverse();
+        let given = (runner.run)(runner.with, &closure, args, shape.result.is_some());
+        match (shape.result.as_deref(), given) {
+            (Some("f64"), Some(Value::Float(x))) => Given { whole: 0, fraction: x },
+            (Some("f32"), Some(Value::Float(x))) => {
+                Given { whole: 0, fraction: f64::from_bits((x as f32).to_bits() as u64) }
+            }
+            (Some(_), Some(Value::Int(n))) => Given { whole: n as u64, fraction: 0.0 },
+            (Some(_), Some(Value::Nat(n))) => Given { whole: n, fraction: 0.0 },
+            (Some(_), Some(Value::Ptr(at))) => Given { whole: at as u64, fraction: 0.0 },
+            _ => nothing,
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use made::thunk;
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+unsafe fn thunk(_: &mut Table2, _: *mut Entry) -> Result<usize, String> {
+    Err("a function of the program cannot be given to C on this system".to_string())
 }

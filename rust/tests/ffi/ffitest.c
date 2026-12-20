@@ -140,3 +140,38 @@ int64_t t_chain(const struct t_shape *s) {
     for (; s; s = s->next) sum = sum * 10 + s->kind;
     return sum;
 }
+
+/* functions of the program that C calls: for a call, or kept */
+int32_t t_apply(int32_t (*f)(int32_t, int32_t), int32_t a, int32_t b) { return f(a, b) * 2; }
+double t_fold(double (*f)(double, double), const double *xs, int32_t n, double start) {
+    while (n-- > 0) start = f(start, *xs++);
+    return start;
+}
+int64_t t_twice(int64_t (*f)(int64_t), int64_t x) { return f(f(x)); }
+void t_each(void (*f)(const char *, int32_t)) {
+    f("one", 1);
+    f("two", 2);
+    f("three", 3);
+}
+double t_wide(double (*f)(int64_t, double, int64_t, double, int64_t, double, int64_t, double, int64_t, double, int64_t,
+                          double, int64_t, double, int64_t, double, double, float, uint8_t, const char *, bool,
+                          int32_t *)) {
+    int32_t there = 40;
+    return f(1, 0.5, 2, 0.25, 3, 0.125, 4, 1.5, 5, 2.5, 6, 3.5, 7, 4.5, 8, 5.5, 6.5, 7.5f, 200, "nine", true, &there)
+           + there;
+}
+float t_half(float (*f)(float), float x) { return f(x) / 2; }
+int32_t t_vowels(bool (*f)(uint8_t), const char *s) {
+    int32_t n = 0;
+    for (; *s; s++) n += f((uint8_t)*s);
+    return n;
+}
+int32_t *t_pick(int32_t *(*f)(int32_t *, int32_t *), int32_t *a, int32_t *b) { return f(a, b); }
+static int32_t (*held)(int32_t, int32_t);
+static void (*held_too)(int32_t);
+void t_hold(int32_t (*f)(int32_t, int32_t)) { held = f; }
+void t_hold_too(void (*f)(int32_t)) { held_too = f; }
+int32_t t_held(int32_t a, int32_t b) {
+    if (held_too) held_too(a + b);
+    return held(a, b);
+}

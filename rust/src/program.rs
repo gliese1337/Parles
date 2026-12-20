@@ -113,6 +113,10 @@
 //! f printf 1 i32 str f64     (- for all), the result (- for none), the arguments
 //! ```
 //!
+//! An argument that is a function of the program, which C calls, is
+//! written as what the function gives (`-` for nothing) and takes, with
+//! commas between, after `&`, or after `@` if C keeps it: `&i32,ptr,ptr`.
+//!
 //! and `n = ccall #N` calls function N: it pops the arguments, C's first
 //! parameter first, and pushes the result if there is one.  `s = errno` is
 //! C's `errno` as the last such call left it.

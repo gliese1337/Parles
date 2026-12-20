@@ -778,6 +778,7 @@ declare void @parles_c_push_f32(float)
 declare void @parles_c_push_str(ptr)
 declare ptr @parles_c_ptr()
 declare void @parles_c_push_ptr(ptr)
+declare ptr @parles_c_fn(ptr)
 ";
 
 /// The type of the code that C has for a type of the language, and what is
@@ -795,6 +796,8 @@ fn c_type(ty: &str) -> (&'static str, &'static str) {
         "f32" => ("float", ""),
         "f64" => ("double", ""),
         "str" | "ptr" => ("ptr", ""),
+        // (a function of the program that C calls)
+        ty if ty.starts_with(['&', '@']) => ("ptr", ""),
         _ => ("i64", ""),
     }
 }
@@ -818,6 +821,18 @@ fn foreign(funcs: &[crate::foreign::Func], out: &mut Vec<String>) {
             out.push(format!("declare void @\"\\01{}\"(...)", func.symbol));
         }
     }
+    // what says each function of the program that C calls (`vm::ffi::Shape`)
+    for (n, func) in funcs.iter().enumerate() {
+        for (k, ty) in func.args.iter().enumerate().filter(|(_, ty)| ty.starts_with(['&', '@'])) {
+            out.push(format!(
+                "@f{}.{} = private constant [{} x i8] c\"{}\\00\"",
+                n,
+                k,
+                ty.len() + 1,
+                ty
+            ));
+        }
+    }
     for (n, func) in funcs.iter().enumerate() {
         out.push(format!("define internal void @c{}() {{", n));
         out.push("  call void @parles_c_begin()".to_string());
@@ -827,6 +842,9 @@ fn foreign(funcs: &[crate::foreign::Func], out: &mut Vec<String>) {
             match c {
                 "double" => out.push(format!("  %a{} = call double @parles_c_f64()", k)),
                 "float" => out.push(format!("  %a{} = call float @parles_c_f32()", k)),
+                "ptr" if ty.starts_with(['&', '@']) => {
+                    out.push(format!("  %a{} = call ptr @parles_c_fn(ptr @f{}.{})", k, n, k))
+                }
                 "ptr" if ty == "ptr" => out.push(format!("  %a{} = call ptr @parles_c_ptr()", k)),
                 "ptr" => out.push(format!("  %a{} = call ptr @parles_c_str()", k)),
                 "i64" => out.push(format!("  %a{} = call i64 @parles_c_int()", k)),
