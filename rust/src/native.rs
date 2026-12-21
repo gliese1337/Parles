@@ -79,6 +79,17 @@ pub fn make(code: &str, level: u8, name: &str, out: &Path, linked: bool) -> Resu
     imp::make(load, code, level, name, out, linked)
 }
 
+/// Makes the shared library `out` of the archive `archive`, with the
+/// linker that the compiler carries: so that the machine, which loads
+/// shared libraries only, can call what is in an archive.  `search` are
+/// directories to look in for the libraries that the archive uses.
+pub fn shared(archive: &Path, out: &Path, search: &[String]) -> Result<(), String> {
+    let Some(load) = LOAD.get() else {
+        return Err(NOTHING.to_string());
+    };
+    imp::shared(load, archive, out, search)
+}
+
 /// The LLVM that programs are made with and the system that they are made
 /// for (`18.1.8`, `x86_64-pc-linux-gnu`), if there is anything to make them
 /// with.
@@ -96,6 +107,10 @@ mod imp {
     const ELSEWHERE: &str = "no programs are made on this system yet: Linux only";
 
     pub fn make(_: &[u8], _: &str, _: u8, _: &str, _: &Path, _: bool) -> Result<(), String> {
+        Err(ELSEWHERE.to_string())
+    }
+
+    pub fn shared(_: &[u8], _: &Path, _: &Path, _: &[String]) -> Result<(), String> {
         Err(ELSEWHERE.to_string())
     }
 
@@ -371,19 +386,49 @@ mod imp {
         /// `wanted` are the libraries that the program names (`; library`
         /// lines at the head of its code): they are looked for where
         /// `PARLES_LIBRARY_PATH` says, and then where the system's are.
-        fn arguments(&self, objects: &[PathBuf], library: &Path, out: &Path, wanted: &[String]) -> Vec<String> {
+        ///
+        /// `link.fixed`: a program with no shared library in it at all, the
+        /// C library's included, that can still be loaded anywhere
+        /// (`-static -pie`): every library is then its archive, and the
+        /// C library's and GCC's files for such a program are needed.
+        fn arguments(&self, objects: &[PathBuf], library: &Path, out: &Path, link: &Link) -> Result<Vec<String>, String> {
             let text = |path: PathBuf| path.to_string_lossy().into_owned();
-            let mut arguments: Vec<String> = [
-                "-z", "relro", "--hash-style=gnu", "--eh-frame-hdr", "-m", self.emulation, "-pie",
-                "--gc-sections", "--strip-debug", "-dynamic-linker", self.loader, "-o",
-            ]
-            .iter()
+            let wanted = &link.libraries;
+            let fixed = link.fixed;
+            if fixed {
+                if !["rcrt1.o", "libc.a"].iter().all(|file| self.libc.join(file).is_file()) {
+                    return Err(format!(
+                        "the C library's files for a program without shared libraries (rcrt1.o, libc.a) are not in {}: \
+                         the package is libc6-dev, or glibc-static",
+                        self.libc.display()
+                    ));
+                }
+                if !self.gcc.join("libgcc_eh.a").is_file() {
+                    return Err(format!(
+                        "GCC's file for a program without shared libraries (libgcc_eh.a) is not in {}: the package is gcc",
+                        self.gcc.display()
+                    ));
+                }
+            }
+            let mut arguments: Vec<String> = if fixed {
+                vec!["-static", "-pie", "--no-dynamic-linker", "-z", "text"]
+            } else {
+                vec!["-pie", "-dynamic-linker", self.loader]
+            }
+            .into_iter()
+            .chain(["-z", "relro", "--hash-style=gnu", "--eh-frame-hdr", "-m", self.emulation])
+            .chain(["--gc-sections", "--strip-debug", "-o"])
             .map(|argument| argument.to_string())
             .collect();
             arguments.push(text(out.to_path_buf()));
-            arguments.push(text(self.libc.join("Scrt1.o")));
+            arguments.push(text(self.libc.join(if fixed { "rcrt1.o" } else { "Scrt1.o" })));
             arguments.push(text(self.libc.join("crti.o")));
             arguments.push(text(self.gcc.join("crtbeginS.o")));
+            // where libraries are looked for: where the compiler was told
+            // (`-L`), where the environment says, where the system's are
+            for dir in &link.search {
+                arguments.push(format!("-L{}", dir));
+            }
             if let Ok(list) = std::env::var("PARLES_LIBRARY_PATH") {
                 for dir in list.split(':').filter(|dir| !dir.is_empty()) {
                     arguments.push(format!("-L{}", dir));
@@ -396,24 +441,56 @@ mod imp {
                 arguments.push(text(object.clone()));
             }
             arguments.push(text(library.to_path_buf()));
-            // (after the code that uses them; a library that must be its
-            // archive is looked for as an archive only)
+            // (after the code that uses them, and as one group, so that
+            // the order they are named in does not matter; a library that
+            // must be its archive is looked for as an archive only)
+            arguments.push("--start-group".to_string());
             for line in wanted {
                 match line.split_once(' ') {
-                    Some(("static", name)) => {
+                    Some(("static", name)) if !fixed => {
                         arguments.extend(["-Bstatic".to_string(), format!("-l{}", name), "-Bdynamic".to_string()])
                     }
+                    Some(("static", name)) => arguments.push(format!("-l{}", name)),
                     Some(("file", path)) => arguments.push(path.to_string()),
                     _ => arguments.push(format!("-l{}", line)),
                 }
             }
-            let libraries = [
-                "-lpthread", "-ldl", "-lm", "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed", "-lc", "-lgcc",
-                "--as-needed", "-lgcc_s", "--no-as-needed",
-            ];
+            arguments.push("--end-group".to_string());
+            let libraries: &[&str] = if fixed {
+                &["-lpthread", "-ldl", "-lm", "--start-group", "-lgcc", "-lgcc_eh", "-lc", "--end-group"]
+            } else {
+                &[
+                    "-lpthread", "-ldl", "-lm", "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed", "-lc", "-lgcc",
+                    "--as-needed", "-lgcc_s", "--no-as-needed",
+                ]
+            };
             arguments.extend(libraries.iter().map(|argument| argument.to_string()));
             arguments.push(text(self.gcc.join("crtendS.o")));
             arguments.push(text(self.libc.join("crtn.o")));
+            Ok(arguments)
+        }
+
+        /// What the linker is told, to make a shared library of an archive:
+        /// everything that is in the archive, with what it calls of its
+        /// own bound to itself.
+        fn shared(&self, archive: &Path, out: &Path, search: &[String]) -> Vec<String> {
+            let mut arguments: Vec<String> =
+                ["-shared", "-Bsymbolic", "--error-limit=2", "--hash-style=gnu", "--eh-frame-hdr", "-m", self.emulation, "-o"]
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect();
+            arguments.push(out.to_string_lossy().into_owned());
+            arguments.push("--whole-archive".to_string());
+            arguments.push(archive.to_string_lossy().into_owned());
+            arguments.push("--no-whole-archive".to_string());
+            for dir in search {
+                arguments.push(format!("-L{}", dir));
+            }
+            for dir in &self.libraries {
+                arguments.push(format!("-L{}", dir.display()));
+            }
+            // (the C library's two halves, if the archive uses them)
+            arguments.extend(["--as-needed", "-lm", "-lc"].iter().map(|argument| argument.to_string()));
             arguments
         }
     }
@@ -477,6 +554,46 @@ mod imp {
         llvm.object(&code, 0, "load", object)
     }
 
+    /// What the lines at the head of a program's code say of how it is
+    /// linked (`llvm.rs` writes them): the libraries that it names, where
+    /// libraries are looked for, and whether the program is to have no
+    /// shared library in it.
+    #[derive(Default)]
+    pub struct Link {
+        libraries: Vec<String>,
+        search: Vec<String>,
+        fixed: bool,
+    }
+
+    impl Link {
+        pub fn of(code: &str) -> Link {
+            let mut link = Link::default();
+            for line in code.lines() {
+                if let Some(library) = line.strip_prefix("; library ") {
+                    link.libraries.push(library.to_string());
+                } else if let Some(dir) = line.strip_prefix("; search ") {
+                    link.search.push(dir.to_string());
+                } else if line == "; link static" {
+                    link.fixed = true;
+                } else {
+                    break;
+                }
+            }
+            link
+        }
+    }
+
+    /// Makes a shared library of an archive (`parlesc --shared-library`),
+    /// which the machine can then load.
+    pub fn shared(load: &[u8], archive: &Path, out: &Path, search: &[String]) -> Result<(), String> {
+        let llvm = llvm(load)?;
+        let system = Linux::find(&llvm.target())?;
+        if !archive.is_file() {
+            return Err(format!("there is no file {}", archive.display()));
+        }
+        llvm.link(&system.shared(archive, out, search))
+    }
+
     pub fn make(load: &[u8], code: &str, level: u8, name: &str, out: &Path, linked: bool) -> Result<(), String> {
         let report = std::env::var_os("PARLES_TIME").is_some();
         let mut last = std::time::Instant::now();
@@ -514,14 +631,13 @@ mod imp {
             objects.push(object);
             pass("load");
         }
-        // the libraries that the program names: the lines at the head of
-        // its code that say them (`llvm.rs`)
-        let wanted: Vec<String> = code
-            .lines()
-            .map_while(|line| line.strip_prefix("; library "))
-            .map(str::to_string)
-            .collect();
-        let linked = llvm.link(&system.arguments(&objects, &library, out, &wanted));
+        let link = Link::of(code);
+        if link.fixed && super::makes_programs(code) {
+            return Err("a program that makes programs (the word native) cannot be made without shared libraries: it loads \
+                        what it makes them with when it runs"
+                .to_string());
+        }
+        let linked = llvm.link(&system.arguments(&objects, &library, out, &link)?);
         pass("linker");
         linked
     }

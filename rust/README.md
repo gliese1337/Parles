@@ -2057,10 +2057,8 @@ What was measured (against cb1caba, "FLoating-point support"):
   compiled program. The compiler in Parles compiling itself takes 5% longer
   (14.8 s against 14.1 s).
 
-Not built, and said in `ffi-design.md`: the options of "Static linking"
-(`-L`, `--static-library`, `-static`, `--shared-library`: with clang a
-whole static program was made and ran, see above, and `PARLES_LIBRARY_PATH`
-does what `-L` would); the machine calling C on AArch64 and on Windows.
+Not built: the machine calling C on AArch64 and on Windows. (The options
+of "Static linking" are in the section of that name below.)
 Not measured: anything on another system than x86-64 Linux.
 
 ## Pointers
@@ -2394,6 +2392,98 @@ program cannot call that); any of this on a system other than x86-64 Linux,
 where the program is told that it cannot be done. Not measured: a system
 that refuses memory that is both written and run (the error is written,
 and has not been seen).
+
+## Static linking
+
+How a program of the system is linked is said to the compiler
+(`ffi-design.md`, "Static linking"; the options are described in "Calling
+C" in the README at the top, and at the head of `src/bin/parlesc.rs`).
+
+* `-L directory` adds a place to look for the libraries that the program
+  names, before those of `PARLES_LIBRARY_PATH` and the system's.
+* `--static-library name` has `libname` taken from its archive: as
+  `#library static "name"` does, whether the program says `#library
+  "name"` or does not name the library at all.
+* `-static` makes a program with no shared library in it and no need of
+  the system's loader: every library is taken from its archive, the C
+  library included.
+* `--shared-library archive.a -o library.so` makes a shared library of an
+  archive, for `parlesvm`.
+
+**Where they go.** The first three change nothing in how a program is
+compiled: they are lines at the head of the LLVM code, after the lines of
+the libraries (`llvm.rs`; `foreign::Table` has them for it, and `ll-libs`
+in `parlesc.par`), which is why they are for `-o` and `--llvm` and a usage
+error otherwise:
+
+    ; library m
+    ; library static z
+    ; search lib
+    ; link static
+
+`native.rs` reads them from the code it is given (`Link::of`) before LLVM
+sees it. So the word `native` and its five arguments are what they were,
+the compiler in Parles takes the same options after the name of the
+program and prints the same lines, and a program that it makes is the
+program that `parlesc` makes, byte for byte. With `--llvm` the lines are
+written and it is for whoever links the code to do as they say (`clang
+-static`, `-L`, `-l`).
+
+**The link.** The libraries of the program are given to the linker after
+the code, as one group (`--start-group`), so that the order they are named
+in does not matter; one that is to be its archive is between `-Bstatic`
+and `-Bdynamic`. With `-static` the program is made static and able to be
+loaded anywhere (`-static -pie --no-dynamic-linker`, with `rcrt1.o` in
+place of `Scrt1.o` and `libgcc_eh` in place of the shared `libgcc_s`): the
+code is made for that already. If the C library's files for it are not on
+the machine (`rcrt1.o`, `libc.a`; GCC's `libgcc_eh.a`), the compiler says
+which and what package has them. A library that has no archive is an error
+of the linker that names it (`unable to find library -lz`). A program
+that uses the word `native` is refused (`a program that makes programs
+(the word native) cannot be made without shared libraries`): it loads LLVM
+when it runs.
+
+**A shared library of an archive** is everything in the archive
+(`--whole-archive`) with what it calls of its own bound to itself
+(`-Bsymbolic`), and the C library's two halves named if it uses them
+(`Linux::shared`). Only `parlesc` has the option, since it compiles no
+program.
+
+What was measured:
+
+* With the linker inside the compiler (LLD 18), which `ffi-design.md` had
+  only measured GNU ld for: a static program that can be loaded anywhere
+  links and runs, with the library of this crate in it. An archive that
+  was compiled for a shared library (`-fPIC`) is made one; an archive that
+  was not is refused by LLD (`relocation R_X86_64_32 cannot be used
+  against local symbol; recompile with -fPIC`), with or without `-z
+  notext`, where GNU ld made a library of it. LLD says nothing of the C
+  library's functions that still want shared libraries in a static program
+  (looking up hosts and users), which GNU ld warns of: the warning that
+  `ffi-design.md` meant to pass on is not there to pass.
+* `tests/native.rs`, `the_libraries_of_a_program_are_linked`: the test
+  program of `tests/ffi/`, which asks for its library plainly, made with
+  `-L` (it runs with the shared library and not without), with
+  `--static-library` (it runs without), and with `-static` (it runs
+  without, and `readelf` shows no library that it needs, where the other
+  needs some; with only the shared library to be found it is not made); a
+  program that uses `native` is refused; and the shared library made of the
+  archive is what `parlesvm` then runs the same program with. All print
+  what the C program prints.
+* `tests/ffi.rs`, `how_a_program_is_linked`: both compilers write the same
+  lines for the same options, and both refuse the options without `--llvm`
+  or `-o`. The compiler in Parles, made a program, makes the same bytes as
+  `parlesc` with `-static`, with `--static-library` and with `-L`.
+* A program that prints one line is 2.0 MB made with `-static` and 0.85 MB
+  without; the test program 2.2 MB and 1.05 MB. Making either takes the
+  same time (0.7 to 0.9 s).
+* Nothing else changed: 30,812 fragments of the collections of before
+  compile to the same code with the same messages.
+
+Not built: `parlesvm` has no `-L` of its own (`PARLES_LIBRARY_PATH` is
+what it looks at); the compiler in Parles has no `--shared-library`. Not
+measured: AArch64, where the names of the files are written and nothing
+was run.
 
 ## The Python implementation
 

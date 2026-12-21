@@ -446,6 +446,48 @@ fn what_is_said_of_a_foreign_word() {
     assert!(text.contains("\nf pow - f64 f64 f64\n") && !text.contains("time"), "{}", text);
 }
 
+/// What the compilers are told of how a program is linked is at the head of
+/// the LLVM code, the same from both; and it is told for that code only.
+#[test]
+fn how_a_program_is_linked() {
+    let compiler = compiler();
+    let src = "#library \"z\"; #library \"m\"; #library static \"q\"; \\main [argv argc -> 0]";
+    let dir = scratch("linked");
+    let file = dir.join("p.par");
+    std::fs::write(&file, src).unwrap();
+    for (options, head) in [
+        (vec![], "; library m\n; library z\n; library static q\n; A Parles"),
+        (vec!["-static"], "; library m\n; library z\n; library static q\n; link static\n; A Parles"),
+        (vec!["--static-library", "z", "-L", "some where"], "; library m\n; library static q\n; library static z\n; search some where\n; A Parles"),
+        (
+            vec!["-L", "one", "--static-library", "new", "-static", "-L", "two", "--static-library", "q"],
+            "; library m\n; library z\n; library static new\n; library static q\n; search one\n; search two\n; link static\n; A Parles",
+        ),
+    ] {
+        let (status, code, errors) =
+            ran(Command::new(env!("CARGO_BIN_EXE_parlesc")).arg("--llvm").args(&options).arg(&file));
+        assert_eq!((status, errors.as_str()), (Some(0), ""), "{:?}", options);
+        assert!(code.starts_with(head), "{:?}: {}", options, &code[..code.len().min(200)]);
+        // the compiler in Parles: the options after the name of the program
+        let mut out = Vec::new();
+        let mut args = vec!["parlesc.code".to_string(), "-".to_string(), "--llvm".to_string()];
+        args.extend(options.iter().map(|option| option.to_string()));
+        assert!(matches!(run_main(&compiler, &args, &mut src.as_bytes(), &mut out), Ok(0)), "{:?}", options);
+        assert_eq!(String::from_utf8(out).unwrap(), code, "{:?}", options);
+    }
+    // not for the program that the machine runs, and not without what the option is about
+    for options in [vec!["-static"], vec!["-L", "x"], vec!["--static-library", "z"], vec!["--llvm", "-L"], vec!["--llvm", "--static-library", "a b"]] {
+        let (status, printed, errors) = ran(Command::new(env!("CARGO_BIN_EXE_parlesc")).arg(&file).args(&options));
+        assert_eq!((status, printed.as_str()), (Some(2), ""), "{:?}", options);
+        assert!(errors.starts_with("usage: parlesc "), "{:?}", options);
+        let mut args = vec!["parlesc.code".to_string(), "-".to_string()];
+        args.extend(options.iter().map(|option| option.to_string()));
+        let said = run_main(&compiler, &args, &mut src.as_bytes(), &mut Vec::new());
+        assert!(matches!(said, Err(Stop::Failed(message)) if message.starts_with("usage: parlesc ")), "{:?}", options);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_compiler_in_parles_writes_the_same() {
     let compiler = compiler();

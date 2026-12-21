@@ -7684,7 +7684,11 @@
     nil []
   | cons [l t ->
         \kind l.char-at 0;
-        print "; library %s%s" (if = kind 115 ["static "] [if = kind 102 ["file "] [""]]) l.slice 2 l.length;
+        #; "(and how the program is to be linked, if the compiler was told:
+            where libraries are looked for, and that none is to be shared)"
+        if = kind 112 [print "; search %s" l.slice 2 l.length]
+        [if = kind 120 [print "; link static"]
+        [print "; library %s%s" (if = kind 115 ["static "] [if = kind 102 ["file "] [""]]) l.slice 2 l.length]];
         ll-libs t]}];
 #; "The C functions that a program calls (llvm.rs, foreign).  The type of
     the code that C has for a type of the language, and what is said of an
@@ -7882,7 +7886,19 @@
     that may leave things on the stack.  The statements of a program are
     run here, and it is printed as it is when they have run; a fragment
     is printed as it was compiled.  ll: what is printed is LLVM code."
-\compile [src prog pth ll ->
+#; "What the compiler was told of how a program of the system is linked
+    (foreign.rs, Table; llvm.rs): the libraries that are to be their
+    archives are that, whether or not the program names them and however it
+    does; then come the directories to look for libraries in first, and
+    last that the program is to have no shared library in it."
+\fx-without [x -> #match {nil [nil] | cons [h t -> if = h x [fx-without x t] [cons h fx-without x t]]}];
+\fx-archived [names libs -> #match {
+    nil [libs]
+  | cons [n t -> fx-archived t cons (cat "s " n) fx-without (cat "d " n) libs]} names];
+\fx-linked [libs o ->
+    append (fx-unique sort-strs fx-archived o.cl-archives libs)
+        append (map [d -> cat "p " d] rev o.cl-search) if o.cl-static [cons "x" nil] [nil]];
+\compile [src prog pth ll o ->
     parse src prog pth; \code; \words; \decls; \pm;
     \d make-data decls;
     (#match {
@@ -7904,7 +7920,7 @@
     typecheck merged0 d fwd over; \entry; \res;
     #; "the libraries that the program asks for: each once, in the order of
         their kinds and names"
-    \libs fx-unique sort-strs #match {none [nil] | some [node -> fx-libs node nil]} merged0;
+    \libs fx-linked (fx-unique sort-strs #match {none [nil] | some [node -> fx-libs node nil]} merged0) o;
     \merged #match {none [none] | some [node -> some settled-node res node]} merged0;
     #match {
         f-func [vars usage access body ->
@@ -7925,7 +7941,10 @@
     for the machine, and -o that what is wanted is the program of the
     system, in the file that is named: with -c the object file and not the
     program, and with -O0 to -O3 as fast a program as that says (-O1 if
-    nothing is said).
+    nothing is said).  With --llvm or -o, how the program is linked: -L
+    and a directory to look for libraries in before the others,
+    --static-library and the name of a library that is to be its archive,
+    -static for a program with no shared library in it.
 
         parlesvm parlesc.code program.par
         parlesvm parlesc.code fragment.par --fragment
@@ -7942,30 +7961,47 @@
 
     The name of the input is where the files that the program imports are
     looked for from (not if it is -, the standard input)."
-#type cli {cl-frag : bool  cl-ll : bool  cl-obj : bool  cl-level : i64  cl-out : (opt str)};
-\bad-usage [fail "usage: parlesc program.par [--fragment] [--llvm]\n       parlesc program.par [--fragment] [-O0|-O1|-O2|-O3] [-c] -o program"];
+#type cli {
+    cl-frag : bool  cl-ll : bool  cl-obj : bool  cl-level : i64  cl-out : (opt str)
+    cl-static : bool  cl-search : (list str)  cl-archives : (list str)};
+\bad-usage [fail "usage: parlesc program.par [--fragment] [--llvm]\n       parlesc program.par [--fragment] [-O0|-O1|-O2|-O3] [-c] -o program\n       with --llvm or -o: [-L directory]... [--static-library name]... [-static]"];
 \level-of [a -> if = a "-O0" [0] [if = a "-O1" [1] [if = a "-O2" [2] [if = a "-O3" [3] [-1]]]]];
+#; "(what is written into a line of the code has no end of a line in it)"
+\cl-plain [s i -> if < i s.length [if or (< (s.char-at i) 32) = 127 s.char-at i [#f] [cl-plain s + i 1]] [> i 0]];
 \options [argv i argc o ->
     if < i argc [
         \a argv.at i;
         \more [o2 -> options argv (+ i 1) argc o2];
-        if = a "--fragment" [more cli #t o.cl-ll o.cl-obj o.cl-level o.cl-out] [
-        if = a "--llvm" [more cli o.cl-frag #t o.cl-obj o.cl-level o.cl-out] [
-        if = a "-c" [more cli o.cl-frag o.cl-ll #t o.cl-level o.cl-out] [
-        if > (level-of a) -1 [more cli o.cl-frag o.cl-ll o.cl-obj (level-of a) o.cl-out] [
+        \next if < (+ i 1) argc [argv.at + i 1] [""];
+        if = a "--fragment" [more cli #t o.cl-ll o.cl-obj o.cl-level o.cl-out o.cl-static o.cl-search o.cl-archives] [
+        if = a "--llvm" [more cli o.cl-frag #t o.cl-obj o.cl-level o.cl-out o.cl-static o.cl-search o.cl-archives] [
+        if = a "-c" [more cli o.cl-frag o.cl-ll #t o.cl-level o.cl-out o.cl-static o.cl-search o.cl-archives] [
+        if = a "-static" [more cli o.cl-frag o.cl-ll o.cl-obj o.cl-level o.cl-out #t o.cl-search o.cl-archives] [
+        if > (level-of a) -1 [more cli o.cl-frag o.cl-ll o.cl-obj (level-of a) o.cl-out o.cl-static o.cl-search o.cl-archives] [
         if and (= a "-o") and (< (+ i 1) argc) is-none o.cl-out [
-            options argv (+ i 2) argc cli o.cl-frag o.cl-ll o.cl-obj o.cl-level some argv.at + i 1
-        ] [bad-usage]]]]]
+            options argv (+ i 2) argc
+                cli o.cl-frag o.cl-ll o.cl-obj o.cl-level (some next) o.cl-static o.cl-search o.cl-archives
+        ] [if and (= a "-L") cl-plain next 0 [
+            options argv (+ i 2) argc
+                cli o.cl-frag o.cl-ll o.cl-obj o.cl-level o.cl-out o.cl-static (cons next o.cl-search) o.cl-archives
+        ] [if and (= a "--static-library") and (cl-plain next 0) not fx-blank next 0 [
+            options argv (+ i 2) argc
+                cli o.cl-frag o.cl-ll o.cl-obj o.cl-level o.cl-out o.cl-static o.cl-search cons next o.cl-archives
+        ] [bad-usage]]]]]]]]
     ] [o]];
 \main [argv argc ->
-    \o options argv 2 argc cli #f #f #f -1 none;
+    \o options argv 2 argc cli #f #f #f -1 none #f nil nil;
+    #; "(how a program is linked is said for a program of the system, or for
+        the code of one)"
+    if and (or o.cl-static or (not empty o.cl-search) not empty o.cl-archives) and (not o.cl-ll) is-none o.cl-out
+        [bad-usage] [];
     \path if > argc 1 [if = "-" argv.at 1 [""] [argv.at 1]] [""];
     #match {
-        none [if or o.cl-obj (> o.cl-level -1) [bad-usage] [compile read (not o.cl-frag) path o.cl-ll; 0]]
+        none [if or o.cl-obj (> o.cl-level -1) [bad-usage] [compile read (not o.cl-frag) path o.cl-ll o; 0]]
       | some [file ->
             if o.cl-ll [bad-usage] [
                 capture;
-                compile read (not o.cl-frag) path #t;
+                compile read (not o.cl-frag) path #t o;
                 \said native file captured (if = path "" ["-"] [path]) (if < o.cl-level 0 [1] [o.cl-level]) not o.cl-obj;
                 if = said "" [0] [fail "Cannot make %s: %s" file said]]]
     } o.cl-out]

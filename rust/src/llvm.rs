@@ -1068,6 +1068,11 @@ pub fn llvm(compiled: &Compiled, fragment: bool) -> Result<String, Error> {
             _ => format!("; library {}", name),
         });
     }
+    // and how it is to be linked, if the compiler was told
+    out.extend(compiled.foreign.search.iter().map(|dir| format!("; search {}", dir)));
+    if compiled.foreign.fixed {
+        out.push("; link static".to_string());
+    }
     out.extend(HEAD.lines().map(str::to_string));
     for op in OPS {
         out.push(format!("declare void @parles_op_{}(ptr, ptr, ptr)", op));

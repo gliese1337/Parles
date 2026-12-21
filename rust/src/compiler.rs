@@ -158,13 +158,13 @@ pub fn compile_file(
     timer.pass("link");
     let ctors = data.defs();
     if mode == Mode::Fragment {
-        let foreign = crate::foreign::Table { funcs: crate::foreign::number(&mut prog)?, libs };
+        let foreign = crate::foreign::Table { funcs: crate::foreign::number(&mut prog)?, libs, ..Default::default() };
         return Ok(Compiled { ty, prog, entry, ctors, main, image: Image::default(), foreign });
     }
     let (mut prog, entry, image) = initialised(prog, entry, &ctors)?;
     timer.pass("initialise");
     // (the C functions that what is left of the code calls)
-    let foreign = crate::foreign::Table { funcs: crate::foreign::number(&mut prog)?, libs };
+    let foreign = crate::foreign::Table { funcs: crate::foreign::number(&mut prog)?, libs, ..Default::default() };
     Ok(Compiled { ty, prog, entry, ctors, main, image, foreign })
 }
 

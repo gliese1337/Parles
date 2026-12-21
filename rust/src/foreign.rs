@@ -79,6 +79,12 @@ pub struct Func {
 pub struct Table {
     pub funcs: Vec<Func>,
     pub libs: Vec<(char, String)>,
+    /// What the compiler was told of how a program of the system is to be
+    /// linked (`parlesc -L`, `-static`): the directories to look for
+    /// libraries in first, and whether the program is to have no shared
+    /// library in it.  The machine has no use for either.
+    pub search: Vec<String>,
+    pub fixed: bool,
 }
 
 impl Func {
@@ -124,6 +130,15 @@ impl Func {
 impl Table {
     pub fn is_empty(&self) -> bool {
         self.funcs.is_empty() && self.libs.is_empty()
+    }
+
+    /// The library `name` is to be its archive, whether or not the program
+    /// names it, and however it names it (`parlesc --static-library`).
+    pub fn archive(&mut self, name: &str) {
+        self.libs.retain(|(kind, known)| !(*kind == 'd' && known == name));
+        self.libs.push(('s', name.to_string()));
+        self.libs.sort();
+        self.libs.dedup();
     }
 
     /// The lines of a program that say this, each with its end: the

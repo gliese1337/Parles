@@ -508,5 +508,83 @@ fn the_libraries_of_a_program_are_linked() {
     let (status, _, errors) = piped(parlesc(&dir).arg("-o").arg(dir.join("none")).arg(&program).env_remove("PARLES_LIBRARY_PATH"), b"");
     assert_eq!(status, Some(1));
     assert!(errors.contains("unable to find library -lffitest"), "{}", errors);
+
+    // What the compiler is told of the linking (the program asks for the
+    // library and does not say how): where to look, with `-L`; that the
+    // library is to be its archive; that nothing is to be shared.
+    let runs = |made: &Path, with: bool| {
+        let mut command = Command::new(made);
+        if with {
+            command.env("LD_LIBRARY_PATH", &dir);
+        } else {
+            command.env_remove("LD_LIBRARY_PATH");
+        }
+        let (status, printed, errors) = piped(&mut command, b"");
+        (status, printed, errors) == (Some(3), wanted.clone(), String::new())
+    };
+    let needs = |made: &Path| {
+        let out = Command::new("readelf").arg("-d").arg(made).output();
+        out.map(|out| String::from_utf8_lossy(&out.stdout).matches("(NEEDED)").count()).ok()
+    };
+    let make = |name: &str, options: &[&str]| {
+        let made = dir.join(name);
+        let mut command = parlesc(&dir);
+        command.args(options).arg("-o").arg(&made).arg(&program).env_remove("PARLES_LIBRARY_PATH");
+        let (status, _, errors) = piped(&mut command, b"");
+        (made, status, errors)
+    };
+    let here = dir.to_string_lossy().into_owned();
+    let (made, status, errors) = make("looked", &["-L", &here]);
+    assert_eq!((status, errors.as_str()), (Some(0), ""));
+    assert!(runs(&made, true) && !runs(&made, false), "-L: the shared library, found where the compiler was told");
+    let (made, status, errors) = make("archived", &["--static-library", "ffitest", "-L", &here]);
+    assert_eq!((status, errors.as_str()), (Some(0), ""));
+    assert!(runs(&made, false), "--static-library: the archive is in the program");
+    let most = needs(&made);
+    // (nothing shared at all, where the C library has its archive)
+    let (made, status, errors) = make("fixed", &["-static", "-L", &here]);
+    if status == Some(1) && errors.contains("without shared libraries") && errors.contains("are not in") {
+        eprintln!("no program without shared libraries can be made here: that is not tested");
+    } else {
+        assert_eq!((status, errors.as_str()), (Some(0), ""));
+        assert!(runs(&made, false), "-static");
+        if let (Some(most), Some(none)) = (most, needs(&made)) {
+            assert!(most > 0 && none == 0, "a program made with -static needs no shared library: {} and {}", most, none);
+        }
+        // the library has to have an archive then
+        let only = dir.join("only");
+        std::fs::create_dir_all(&only).unwrap();
+        std::fs::copy(dir.join("libffitest.so"), only.join("libffitest.so")).unwrap();
+        let (_, status, errors) = make("none", &["-static", "-L", &only.to_string_lossy()]);
+        assert_eq!(status, Some(1));
+        assert!(errors.contains("unable to find library -lffitest"), "{}", errors);
+    }
+    // a program that makes programs loads what it makes them with
+    let maker = dir.join("maker.par");
+    std::fs::write(&maker, r#"\main [argv argc -> length native "x" "" "" 0 #t]"#).unwrap();
+    let (status, _, errors) = piped(parlesc(&dir).args(["-static", "-o"]).arg(dir.join("maker")).arg(&maker), b"");
+    assert_eq!(status, Some(1));
+    assert!(errors.contains("cannot be made without shared libraries"), "{}", errors);
+
+    // A shared library made of the archive, for the machine, which loads
+    // no archive.
+    let from = dir.join("from");
+    std::fs::create_dir_all(&from).unwrap();
+    let (status, _, errors) = piped(
+        parlesc(&dir).arg("--shared-library").arg(dir.join("libffitest.a")).arg("-o").arg(from.join("libffitest.so")),
+        b"",
+    );
+    assert_eq!((status, errors.as_str()), (Some(0), ""));
+    let (status, code, errors) = piped(Command::new(env!("CARGO_BIN_EXE_parlesc")).arg(&program), b"");
+    assert_eq!(status, Some(0), "{}", errors);
+    let on_machine = dir.join("ffi.code");
+    std::fs::write(&on_machine, code).unwrap();
+    let (status, printed, errors) =
+        piped(Command::new(env!("CARGO_BIN_EXE_parlesvm")).arg(&on_machine).env("PARLES_LIBRARY_PATH", &from), b"");
+    assert_eq!((status, printed.as_str(), errors.as_str()), (Some(3), wanted.as_str(), ""), "the library made of the archive");
+    let (status, _, errors) =
+        piped(parlesc(&dir).arg("--shared-library").arg(dir.join("nothing.a")).arg("-o").arg(from.join("x.so")), b"");
+    assert_eq!(status, Some(1));
+    assert!(errors.contains("there is no file"), "{}", errors);
     let _ = std::fs::remove_dir_all(&dir);
 }

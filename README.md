@@ -826,6 +826,15 @@ A foreign word is a definition like any other: it is in scope from its statement
 
 Where a library is looked for: `parlesvm` loads the shared library when the program first calls a C function, from the directories that the environment variable `PARLES_LIBRARY_PATH` names (separated by colons) and then from the system's; `parlesc -o` links the program with it, looking in the same places; and with `parlesc --llvm` the libraries are named to `clang` as for a C program (`-lname`). `parlesvm` calls C on x86-64 Linux only, for now.
 
+How a program of the system is linked can be said when it is compiled, with `-o` (and with `--llvm`, where it is written at the head of the code for whoever links it):
+
+    parlesc -L lib -o draw draw.par                         _look for libraries in lib first_
+    parlesc --static-library z -o draw draw.par             _libz from its archive, whatever the program says_
+    parlesc -static -o draw draw.par                        _no shared library at all: the C library's archive too_
+    parlesc --shared-library lib/libfoo.a -o lib/libfoo.so  _a shared library of an archive, for parlesvm_
+
+A program made with `-static` is one file that needs nothing of the system it runs on; every library that it names must then have an archive, and a program that makes programs (one that uses `native`) cannot be made that way. `parlesvm` loads shared libraries only: for a library that there is only an archive of, the last line makes the shared library, if the archive was compiled to be put in one (`-fPIC`). The compiler in Parles takes `-L`, `--static-library` and `-static` as `parlesc` does, after the name of the program.
+
 Nothing checks that the type is the function's: the compiler does not read C. A wrong one is what a wrong prototype is in C, and the program may be stopped by the system with no message of its own. See "Foreign words" in `rust/README.md`, and `ffi-design.md`.
 
 Pointers
